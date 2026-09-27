@@ -1,0 +1,20 @@
+name: project-session-recency
+initial: diagnose
+nodes:
+  diagnose:
+    prompt: Reproduce the project time choosing an older waiting session. Confirm the user means the left project list; the isolated repro shows 2h00m despite a session updated 5m ago.
+  execute:
+    prompt: Show elapsed time since the latest use or meaningful activity among the project's open sessions. Reuse pane activity timestamps on restore and explicit terminal selection/focus. Keep each session's waiting timer and attention states. Ignore unchanged tmux polls and prompt animations. Add an isolated renderer regression before the fix.
+  verify:
+    prompt: Run renderer-session-controller.js, targeted ESLint, and git diff --check. Review correctness and scope independently. Repair failures before committing task-owned files.
+  handoff:
+    prompt: Report the local commit and verification. Push and live reload need authorization for this change; preserve the task worktree until integration.
+edges:
+  - from: diagnose
+    to: execute
+  - from: execute
+    to: verify
+  - from: verify
+    to: execute
+  - from: verify
+    to: handoff

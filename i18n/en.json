@@ -422,6 +422,7 @@
   "files.error.busy": "Too many file operations are already in progress. Try again shortly.",
   "rail.pin": "Show in the grid",
   "rail.sessions": "{n} sessions open",
+  "rail.activity": "Last session activity: {time} ago",
   "rail.state.asking": "{n} asking you something",
   "rail.state.waiting": "{n} waiting for you",
   "rail.state.working": "{n} working",

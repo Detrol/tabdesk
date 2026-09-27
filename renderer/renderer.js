@@ -134,16 +134,16 @@ function waitLabel(since) {
   return `${Math.floor(mins / 60)}h${String(mins % 60).padStart(2, '0')}m`;
 }
 
-function renderWaitEl(el, since) {
+function renderTimeEl(el, text, titleKey) {
   if (!el) return;
-  const text = since ? waitLabel(since) : '';
-  if (el.textContent === text) return;   // one DOM write a minute, not one a second
-  el.textContent = text;
-  el.title = text ? window.t('tab.waiting', { time: text }) : '';
+  if (el.textContent !== text) el.textContent = text;
+  const title = text ? window.t(titleKey, { time: text }) : '';
+  if (el.title !== title) el.title = title;
 }
 
 function renderWait(t) {
-  renderWaitEl(t.tabEl.querySelector('.wait'), t.askingAt || t.doneAt);
+  const since = t.askingAt || t.doneAt;
+  renderTimeEl(t.tabEl.querySelector('.wait'), since ? waitLabel(since) : '', 'tab.waiting');
 }
 
 // A project row stands for several sessions at once, so colour and motion
@@ -175,8 +175,8 @@ function rowTitle(p, mine) {
   return `${parts.join(' · ')}\n${p.path}`;
 }
 
-// The wait badge counts from whichever session has been waiting longest, which
-// is the one a rotation is deciding about.
+// Project time follows the latest session use or activity. Each session keeps
+// its own waiting timer, independently of the project's activity readout.
 function renderProject(cwd) {
   const p = projects.get(cwd);
   if (!p) return;
@@ -185,8 +185,9 @@ function renderProject(cwd) {
   const state = projectState(mine);
   for (const s of ROW_STATES) el.classList.toggle(s, s === state);
   el.classList.toggle('working', mine.some((t) => t.busy));
-  const waits = mine.map((t) => t.askingAt || t.doneAt).filter(Boolean);
-  renderWaitEl(el.querySelector('.wait'), waits.length ? Math.min(...waits) : 0);
+  const latest = Math.max(0, ...mine.map((t) =>
+    Math.max(t.lastUsedAt || 0, t.lastActivityAt || 0) || t.askingAt || t.doneAt || 0));
+  renderTimeEl(el.querySelector('.wait'), latest ? waitLabel(latest) || '0m' : '', 'rail.activity');
   const count = el.querySelector('.count');
   count.textContent = mine.length ? String(mine.length) : '';
   const title = rowTitle(p, mine);
@@ -200,6 +201,7 @@ function renderProject(cwd) {
 // Clear attention flags on a session when the user looks at it. Live activity
 // keeps its own timer: opening a working session must not make it look idle.
 function clearTabFlag(t) {
+  t.lastUsedAt = Date.now();
   t.flagSeq = (t.flagSeq || 0) + 1;
   t.doneAt = 0;
   t.askingAt = 0;
@@ -244,7 +246,7 @@ function hoistOnDone(t) {
 // `idleMs` is how long silence has to last to count as finished: a stream tells
 // us the moment it stops, a poll only knows what it saw last time, so the two
 // need different windows (see POLL_IDLE_MS).
-function markActivity(id, idleMs = IDLE_MS) {
+function markActivity(id, idleMs = IDLE_MS, at = Date.now()) {
   const t = tabs.get(id);
   if (!t || t.dead) return;
 
@@ -254,6 +256,7 @@ function markActivity(id, idleMs = IDLE_MS) {
   // the tab, which clears its attention flag through clearTabFlag().
   if (t.askingAt || t.titleAsking) return;
 
+  t.lastActivityAt = Math.max(t.lastActivityAt || 0, at);
   const wasBusy = t.busy;
   t.flagSeq = (t.flagSeq || 0) + 1;
   t.busy = true;
@@ -290,6 +293,10 @@ function setTitleAsking(t, asking, at = Date.now()) {
   if (!t.titleAsking) {
     if (wasAsking) markActivity(t.id);
     return;
+  }
+  if (!wasAsking) {
+    t.lastActivityAt = Math.max(t.lastActivityAt || 0, at);
+    renderProject(t.projectCwd);
   }
   if (!isWatched(t.id)) { markAsking(t, at); return; }
   if (!t.busy) return;
@@ -459,6 +466,10 @@ function applyActivity(map) {
     // it waits, and that blinking is output — counted as work it would leave a
     // blocked session pulsing away as though it were busy.
     if (before === undefined) {
+      if (Number.isFinite(at) && at > 0) {
+        t.lastActivityAt = Math.max(t.lastActivityAt || 0, at * 1000);
+        renderProject(t.projectCwd);
+      }
       // First sighting is a baseline, not news: hoisting every restored project
       // at startup would make the rail's order meaningless.
       //
@@ -469,7 +480,7 @@ function applyActivity(map) {
       if (!isWatched(t.id)) checkAsking(t, at * 1000);
       continue;
     }
-    if (at > before) markActivity(t.id, POLL_IDLE_MS);
+    if (at > before) markActivity(t.id, POLL_IDLE_MS, at * 1000);
   }
   if (placeDirty) renderPlace();
 }
@@ -509,9 +520,11 @@ function setActive(id, { skipFileGuard = false, navigationToken = null } = {}) {
   if (!t.materialized) materialize(t);
 
   activeId = id;
+  t.lastUsedAt = Date.now();
   const p = projects.get(t.projectCwd);
   if (p) p.lastId = id;                  // where this project reopens next time
   applyLayout();
+  renderProject(t.projectCwd);
   for (const vid of shownIds()) fitSoon(vid);
   scheduleSync();
   // The dock is fixed and does not belong to any one tab, so switching projects
@@ -533,7 +546,11 @@ function setActive(id, { skipFileGuard = false, navigationToken = null } = {}) {
 // without navigating away from that special view. Keep every direct panel
 // focus path on this one state transition so none of them tears down Files.
 function focusVisibleTerminal(id) {
-  if (!tabs.has(id) || activeId === id) return false;
+  const t = tabs.get(id);
+  if (!t) return false;
+  t.lastUsedAt = Date.now();
+  renderProject(t.projectCwd);
+  if (activeId === id) return false;
   navigation.next();
   activeId = id;
   applyLayout();
@@ -3565,15 +3582,14 @@ function tickClock() {
   document.getElementById('m-clock').textContent =
     `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
   tickResets();
-  // Only the rows that are counting need redrawing, and renderWaitEl writes to
+  // Only the rows that are counting need redrawing, and renderTimeEl writes to
   // the DOM once a minute rather than once a second.
-  const waiting = new Set();
+  const counting = new Set();
   for (const t of tabs.values()) {
-    if (!t.doneAt && !t.askingAt) continue;
-    renderWait(t);
-    waiting.add(t.projectCwd);
+    if (t.doneAt || t.askingAt) renderWait(t);
+    if (t.lastUsedAt || t.lastActivityAt || t.doneAt || t.askingAt) counting.add(t.projectCwd);
   }
-  for (const cwd of waiting) renderProject(cwd);
+  for (const cwd of counting) renderProject(cwd);
 }
 
 // Strings and colours baked into JS (button labels, live xterm palettes) don't

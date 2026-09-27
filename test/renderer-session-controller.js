@@ -544,6 +544,87 @@ async function runProjectStatusScenario() {
   })()`);
 }
 
+async function runProjectRecencyScenario() {
+  const window = await createRenderer('project-recency');
+  await waitFor(window, "projects.has('/fixture')", 'fixture project');
+  return window.webContents.executeJavaScript(`(async () => {
+    let now = 1800000000000;
+    Date.now = () => now;
+    const olderId = buildTab({ name: 'Older', cwd: '/fixture', projectCwd: '/fixture' });
+    const recentId = buildTab({ name: 'Recent', cwd: '/fixture', projectCwd: '/fixture' });
+    const older = tabs.get(olderId);
+    const recent = tabs.get(recentId);
+    older.doneAt = now - 120 * 60000;
+    recent.doneAt = now - 5 * 60000;
+    renderWait(older);
+    renderWait(recent);
+    renderProject('/fixture');
+    const badge = () => projects.get('/fixture').el.querySelector('.wait');
+    const latestWaiting = badge().textContent;
+    const sessionWaits = [older, recent].map(t => t.tabEl.querySelector('.wait').textContent);
+    const projectTitle = badge().title;
+    const sessionTitle = recent.tabEl.querySelector('.wait').title;
+
+    older.session = 'td-older';
+    recent.session = 'td-recent';
+    applyActivity({
+      'td-older': { at: older.doneAt / 1000 },
+      'td-recent': { at: recent.doneAt / 1000 },
+    });
+    recent.doneAt = 0;
+    renderProject('/fixture');
+    const restored = badge().textContent;
+    const baselineQuiet = !older.busy && !recent.busy;
+    applyActivity({
+      'td-older': { at: older.doneAt / 1000 },
+      'td-recent': { at: (now - 2 * 60000) / 1000 },
+    });
+    const latestOutput = badge().textContent;
+    await new Promise((resolve) => setTimeout(resolve, POLL_IDLE_MS + 100));
+    const latestQuiet = badge().textContent;
+    window.api.sessionAsking = async () => true;
+    markActivity(recentId, 20, now - 2 * 60000);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const screenAsking = badge().textContent === '2m' && !!recent.askingAt && !recent.busy;
+    window.api.sessionAsking = async () => false;
+    recent.materialized = true;
+    setActive(recentId);
+    const selected = badge().textContent;
+    now += 2 * 60000;
+    tickClock();
+    const selectedLater = badge().textContent;
+
+    older.materialized = true;
+    pinned.add(olderId);
+    applyLayout();
+    now += 3 * 60000;
+    focusVisibleTerminal(olderId);
+    const focused = badge().textContent;
+    now += 4 * 60000;
+    tickClock();
+    const token = navigation.next();
+    const refocused = !focusVisibleTerminal(olderId)
+      && badge().textContent === '0m' && navigation.isCurrent(token);
+
+    buildProject({ name: 'Blocked', path: '/blocked', worktrees: [] });
+    const blockedId = buildTab({ name: 'Blocked', cwd: '/blocked', projectCwd: '/blocked' });
+    const blocked = tabs.get(blockedId);
+    blocked.session = 'td-blocked';
+    applyActivity({ 'td-blocked': { at: (now - 20 * 60000) / 1000, asking: true } });
+    const blockedAt = blocked.askingAt;
+    now += 60000;
+    applyActivity({ 'td-blocked': { at: now / 1000, asking: true } });
+    tickClock();
+    const animationQuiet = projects.get('/blocked').el.querySelector('.wait').textContent === '21m'
+      && blocked.askingAt === blockedAt && !blocked.busy;
+    return {
+      latestWaiting, sessionWaits, projectTitle, sessionTitle,
+      restored, baselineQuiet, latestOutput, latestQuiet, screenAsking,
+      selected, selectedLater, focused, refocused, animationQuiet,
+    };
+  })()`);
+}
+
 async function runIdleActivityScenario() {
   const window = await createRenderer('idle-activity');
   return window.webContents.executeJavaScript(`(async () => {
@@ -556,13 +637,16 @@ async function runIdleActivityScenario() {
     const waitingSince = Date.now() - 600000;
     tab.doneAt = waitingSince;
     tab.tabEl.classList.add('done');
+    renderWait(tab);
     renderProject('/fixture');
     poll(100);
     const baselineQuiet = !tab.busy && tab.doneAt === waitingSince;
+    const projectTime = projects.get('/fixture').el.querySelector('.wait').textContent;
     state.dataCallbacks.get(id)('\\x1b[?25l\\x1b[HReady\\x1b[K\\r\\n\\x1b[?25h');
     poll(100);
     const redrawQuiet = !tab.busy && tab.doneAt === waitingSince
-      && projects.get('/fixture').el.querySelector('.wait').textContent === '10m';
+      && tab.tabEl.querySelector('.wait').textContent === '10m'
+      && projects.get('/fixture').el.querySelector('.wait').textContent === projectTime;
 
     poll(101);
     const newOutputBusy = tab.busy && !tab.doneAt;
@@ -887,6 +971,32 @@ app.whenReady().then(async () => {
       workspace.allocation?.[0] === '/srv/dev/trading/tradingagents'
         && workspace.allocation?.[1] === 'codex',
       JSON.stringify(workspace));
+
+    const projectRecency = await runProjectRecencyScenario();
+    ok('the project time follows the latest session while each session keeps its wait time',
+      projectRecency.latestWaiting === '5m'
+        && projectRecency.sessionWaits.join(',') === '2h00m,5m'
+        && projectRecency.projectTitle === 'rail.activity'
+        && projectRecency.sessionTitle === 'tab.waiting',
+      JSON.stringify(projectRecency));
+    ok('restored pane activity supplies project recency without marking sessions busy',
+      projectRecency.restored === '5m' && projectRecency.baselineQuiet,
+      JSON.stringify(projectRecency));
+    ok('new pane output updates the project time from its activity stamp',
+      projectRecency.latestOutput === '2m', JSON.stringify(projectRecency));
+    ok('idle completion preserves the actual activity timestamp',
+      projectRecency.latestQuiet === '2m', JSON.stringify(projectRecency));
+    ok('screen-based question detection preserves the actual activity timestamp',
+      projectRecency.screenAsking, JSON.stringify(projectRecency));
+    ok('selecting a session updates project recency and the clock keeps counting',
+      projectRecency.selected === '0m' && projectRecency.selectedLater === '2m',
+      JSON.stringify(projectRecency));
+    ok('focusing an already visible terminal updates project recency',
+      projectRecency.focused === '0m', JSON.stringify(projectRecency));
+    ok('using the already focused terminal updates recency without navigation',
+      projectRecency.refocused, JSON.stringify(projectRecency));
+    ok('prompt animation leaves the project activity time unchanged',
+      projectRecency.animationQuiet, JSON.stringify(projectRecency));
 
     const projectStatus = await runProjectStatusScenario();
     ok('current work outranks an older finished session on the project row',

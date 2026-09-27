@@ -422,6 +422,7 @@
   "files.error.busy": "För många filåtgärder pågår redan. Försök igen om en liten stund.",
   "rail.pin": "Visa i rutnätet",
   "rail.sessions": "{n} sessioner öppna",
+  "rail.activity": "Senaste sessionsaktivitet: {time} sedan",
   "rail.state.asking": "{n} har ställt en fråga",
   "rail.state.waiting": "{n} väntar på dig",
   "rail.state.working": "{n} arbetar",
