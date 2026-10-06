@@ -2,7 +2,7 @@ name: credit-balance
 initial: plan
 nodes:
   plan:
-    prompt: Add a remaining-credit readout beside the focused agent's quota meters. Reuse Codex rollout credits, Factory extraUsageBalanceCents and Kimi boosterWallet. Claude monthly_limit is a spending cap, not a wallet balance.
+    prompt: Add a remaining-credit readout beside the focused agent's quota meters. Reuse Codex rollout credits, Factory extraUsageBalanceCents, Kimi boosterWallet and Claude prepaid credits. Claude monthly_limit is a spending cap, not a wallet balance.
   execute:
     prompt: Normalize optional credits through the existing usage readers. Show the provider's credit or currency unit, zero and unlimited balances, and stale status. Hide unsupported or unavailable balances immediately on agent changes. Keep existing quota windows.
   verify:
@@ -18,3 +18,5 @@ edges:
     to: execute
   - from: verify
     to: handoff
+  - from: handoff
+    to: execute

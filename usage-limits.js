@@ -1,4 +1,4 @@
-// Plan limits as Claude Code's own /usage reports them.
+// Plan limits and prepaid credits as Claude Code reports them.
 //
 // The numbers behind /usage are not on disk anywhere — the CLI asks the API for
 // them at render time. So we do the same: borrow the OAuth access token Claude
@@ -17,7 +17,7 @@ const os = require('os');
 const path = require('path');
 
 const CREDENTIALS = path.join(os.homedir(), '.claude', '.credentials.json');
-const ENDPOINT = 'https://api.anthropic.com/api/oauth/usage';
+const API = 'https://api.anthropic.com/api/oauth';
 const BETA = 'oauth-2025-04-20';
 
 // The endpoint is rate-limited like any other; the bar refreshes far more often
@@ -30,6 +30,7 @@ const STALE_MS = 15 * 60000;
 let cache = null;      // { at, data }
 let lastGood = null;   // { at, data }
 let inFlight = null;
+let cacheToken = null;
 
 function readToken() {
   // An explicitly exported token wins — that's how you'd point TabDesk at a
@@ -133,49 +134,85 @@ function fromLegacyFields(body) {
   return windows;
 }
 
-function normalize(body) {
-  if (!body || typeof body !== 'object') return null;
+function normalize(body, prepaid = null) {
+  if (!body || typeof body !== 'object') body = {};
   const windows = Array.isArray(body.limits) && body.limits.length
     ? fromLimitsArray(body.limits)
     : fromLegacyFields(body);
+  // The wallet endpoint's amount is in cents. extra_usage.monthly_limit is a
+  // spending cap and must never be presented as a remaining balance.
+  if (prepaid && typeof prepaid.amount === 'number' && Number.isFinite(prepaid.amount)
+      && prepaid.amount >= 0 && typeof prepaid.currency === 'string' && /^[A-Z]{3}$/.test(prepaid.currency)) {
+    windows.credits = { balance: prepaid.amount / 100, currency: prepaid.currency };
+  }
   return Object.keys(windows).length ? windows : null;
+}
+
+async function requestCredits(headers, parentSignal) {
+  try {
+    const signal = AbortSignal.any([parentSignal, AbortSignal.timeout(5000)]);
+    // Resolve the organization with this token, including an environment token
+    // for a different account; a locally cached organization could be wrong.
+    const profile = await fetch(`${API}/profile`, { headers, signal, redirect: 'error' });
+    if (!profile.ok) return null;
+    const org = (await profile.json())?.organization?.uuid;
+    if (typeof org !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(org)) return null;
+    const res = await fetch(`${API}/organizations/${org}/prepaid/credits`, {
+      headers: { ...headers, 'x-organization-uuid': org, 'anthropic-version': '2023-06-01' },
+      signal, redirect: 'error',
+    });
+    return res.ok ? await res.json() : null;
+  } catch (_) {
+    // Wallet availability must not blank the account's plan meters.
+    return null;
+  }
 }
 
 async function request(token) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
-    const res = await fetch(ENDPOINT, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'anthropic-beta': BETA,
-        'Content-Type': 'application/json',
-      },
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      'anthropic-beta': BETA,
+      'Content-Type': 'application/json',
+    };
+    const credits = requestCredits(headers, controller.signal);
+    const res = await fetch(`${API}/usage`, {
+      headers,
       signal: controller.signal,
     });
     if (res.status === 401 || res.status === 403) return { ok: false, reason: 'auth' };
     if (!res.ok) return { ok: false, reason: `http:${res.status}` };
     const body = await res.json();
-    const windows = normalize(body);
+    const windows = normalize(body, await credits);
     if (!windows) return { ok: false, reason: 'shape', keys: Object.keys(body || {}) };
     return { ok: true, ...windows };
   } catch (err) {
     return { ok: false, reason: err.name === 'AbortError' ? 'timeout' : 'network' };
   } finally {
     clearTimeout(timer);
+    controller.abort();
   }
 }
 
-// Returns { ok: true, session?, week?, opus?, stale? } or { ok: false, reason }.
+// Returns { ok: true, session?, week?, scoped?, credits?, stale? } or { ok: false, reason }.
 // Never throws: the bar is a readout, not a workflow.
 async function getLimits() {
+  const token = readToken();
+  if (token !== cacheToken) {
+    cacheToken = token;
+    cache = lastGood = inFlight = null;
+  }
   const now = Date.now();
   if (cache && now - cache.at < TTL_MS) return cache.data;
   if (inFlight) return inFlight;
 
-  inFlight = (async () => {
-    const token = readToken();
-    const result = token ? await request(token) : { ok: false, reason: 'no-token' };
+  const flight = (async () => {
+    const result = await (token ? request(token) : { ok: false, reason: 'no-token' });
+    // An older read must not repopulate the cache after an account switch,
+    // including A -> B -> A while the first A read is still pending.
+    if (inFlight !== flight) return { ok: false, reason: 'account-changed' };
 
     if (result.ok) {
       lastGood = { at: Date.now(), data: result };
@@ -190,9 +227,10 @@ async function getLimits() {
     }
     cache = { at: Date.now(), data: result };
     return result;
-  })().finally(() => { inFlight = null; });
+  })().finally(() => { if (inFlight === flight) inFlight = null; });
 
-  return inFlight;
+  inFlight = flight;
+  return flight;
 }
 
 // normalize is exported so the response shape can be checked against a captured

@@ -62,7 +62,123 @@ test('Kimi reads only its booster wallet using the CLI fixed-point units', () =>
   }
   assert.equal(kimi.normalize(payload('1234', { monthlyUsed: { currency: 'invalid' } })), null);
   assert.equal(kimi.normalize({ boosterWallet: { balance: { type: 'SUBSCRIPTION', amountLeft: '1234' } } }), null);
-  assert.equal(claude.normalize({ extra_usage: { is_enabled: true, monthly_limit: 5000, used_credits: 1000 } }), null);
+});
+
+test('Claude uses the prepaid wallet, never the monthly spending cap', () => {
+  const quota = { five_hour: { utilization: 32 } };
+  const wallet = { amount: 1234, currency: 'EUR' };
+  assert.deepEqual(claude.normalize(quota, wallet).credits, { balance: 12.34, currency: 'EUR' });
+  assert.equal(claude.normalize(quota, wallet).session.pct, 32);
+  assert.deepEqual(claude.normalize(null, { amount: 0, currency: 'USD' }), {
+    credits: { balance: 0, currency: 'USD' },
+  });
+  const spendingCap = { extra_usage: { is_enabled: true, monthly_limit: 5000, used_credits: 1000 } };
+  assert.equal(claude.normalize(spendingCap), null);
+  assert.deepEqual(claude.normalize(spendingCap, wallet), { credits: { balance: 12.34, currency: 'EUR' } });
+  for (const amount of [null, '', '1234', false, -1, Infinity, NaN]) {
+    assert.equal(claude.normalize(null, { amount, currency: 'EUR' }), null);
+  }
+  for (const currency of [null, '', 'eur', 'invalid']) {
+    assert.equal(claude.normalize(null, { amount: 1234, currency }), null);
+  }
+});
+
+test('Claude resolves the token account and keeps quota meters when its wallet is unavailable', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../usage-limits.js'), 'utf8');
+  const api = 'https://api.anthropic.com/api/oauth';
+  const org = '01234567-89ab-cdef-0123-456789abcdef';
+  async function read({ profile = { organization: { uuid: org } }, status = 200, fail = false, timeout = false } = {}) {
+    const calls = [];
+    const module = { exports: {} };
+    const context = vm.createContext({
+      require, module, process: { env: { CLAUDE_CODE_OAUTH_TOKEN: 'fixture-token' } },
+      AbortController, AbortSignal: timeout ? { any: AbortSignal.any, timeout: () => AbortSignal.abort() } : AbortSignal,
+      setTimeout, clearTimeout,
+      fetch: async (url, options) => {
+        calls.push({ url, options });
+        assert.equal(options.headers.Authorization, 'Bearer fixture-token');
+        if (options.signal.aborted) throw new DOMException('aborted', 'AbortError');
+        if (url === `${api}/usage`) return { ok: true, status: 200, json: async () => ({ five_hour: { utilization: 32 } }) };
+        assert.equal(options.redirect, 'error');
+        if (url === `${api}/profile`) return { ok: true, json: async () => profile };
+        assert.equal(url, `${api}/organizations/${org}/prepaid/credits`);
+        assert.equal(options.headers['x-organization-uuid'], org);
+        if (fail) throw new Error('wallet network failure');
+        return { ok: status === 200, status, json: async () => ({ amount: 1234, currency: 'EUR' }) };
+      },
+    });
+    vm.runInContext(source, context);
+    const result = JSON.parse(JSON.stringify(await module.exports.getLimits()));
+    assert.equal(result.ok, true);
+    assert.equal(result.session.pct, 32);
+    const count = calls.length;
+    await module.exports.getLimits();
+    assert.equal(calls.length, count, 'wallet shares the existing one-minute usage cache');
+    return { result, calls };
+  }
+  const valid = await read();
+  assert.deepEqual(valid.result.credits, { balance: 12.34, currency: 'EUR' });
+  assert.equal(valid.calls.length, 3);
+  for (const options of [{ status: 403 }, { fail: true }, { timeout: true }, { profile: null },
+    { profile: { organization: { uuid: '../other-account' } } }]) {
+    assert.equal((await read(options)).result.credits, undefined);
+  }
+});
+
+test('Claude clears all cached and pending balances when the OAuth account changes', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../usage-limits.js'), 'utf8');
+  const env = { CLAUDE_CODE_OAUTH_TOKEN: 'A' };
+  const module = { exports: {} };
+  const pending = [];
+  let hold = false;
+  let calls = 0;
+  const context = vm.createContext({
+    require: (id) => id === 'fs' ? { readFileSync: () => '{}' } : require(id),
+    module, process: { env }, AbortController, AbortSignal, setTimeout, clearTimeout,
+    fetch: async (url, options) => {
+      calls++;
+      const token = options.headers.Authorization.slice('Bearer '.length);
+      if (url.endsWith('/usage')) {
+        if (token === 'C') return { ok: false, status: 500 };
+        if (hold) return new Promise(resolve => pending.push(resolve));
+        return { ok: true, json: async () => ({ five_hour: { utilization: 32 } }) };
+      }
+      if (url.endsWith('/profile')) return { ok: true, json: async () => ({
+        organization: { uuid: '01234567-89ab-cdef-0123-456789abcdef' },
+      }) };
+      return { ok: true, json: async () => ({ amount: token === 'A' ? 1234 : 99900, currency: 'EUR' }) };
+    },
+  });
+  vm.runInContext(source, context);
+  const limits = module.exports;
+  assert.equal((await limits.getLimits()).credits.balance, 12.34);
+  env.CLAUDE_CODE_OAUTH_TOKEN = 'B';
+  assert.equal((await limits.getLimits()).credits.balance, 999);
+  env.CLAUDE_CODE_OAUTH_TOKEN = 'C';
+  const failure = await limits.getLimits();
+  assert.equal(failure.ok, false);
+  assert.equal(failure.credits, undefined, 'another account must never be used as the stale fallback');
+
+  hold = true;
+  env.CLAUDE_CODE_OAUTH_TOKEN = 'A';
+  const older = limits.getLimits();
+  env.CLAUDE_CODE_OAUTH_TOKEN = 'B';
+  const abandoned = limits.getLimits();
+  env.CLAUDE_CODE_OAUTH_TOKEN = 'A';
+  const latest = limits.getLimits();
+  pending.shift()({ ok: true, json: async () => ({ five_hour: { utilization: 99 } }) });
+  assert.equal((await older).ok, false);
+  pending.shift()({ ok: true, json: async () => ({ five_hour: { utilization: 88 } }) });
+  assert.equal((await abandoned).ok, false);
+  const count = calls;
+  const joined = limits.getLimits();
+  assert.equal(calls, count, 'an old request must not clear the new account request');
+  pending.shift()({ ok: true, json: async () => ({ five_hour: { utilization: 7 } }) });
+  assert.equal((await latest).session.pct, 7);
+  assert.equal((await joined).session.pct, 7);
+  assert.equal((await limits.getLimits()).session.pct, 7);
+  delete env.CLAUDE_CODE_OAUTH_TOKEN;
+  assert.equal((await limits.getLimits()).reason, 'no-token');
 });
 
 test('the credit readout follows focus, hides while switching and drops late replies', async () => {
