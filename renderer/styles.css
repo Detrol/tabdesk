@@ -1126,7 +1126,8 @@ html, body {
   border-top: 1px solid var(--line);
   box-shadow: var(--shadow-bar);
   user-select: none;
-  overflow: hidden;
+  overflow-x: auto;
+  scrollbar-width: thin;
   white-space: nowrap;
 }
 
@@ -1191,7 +1192,7 @@ html, body {
 .stat { display: flex; align-items: center; gap: 6px; }
 .stat .m-val { color: var(--accent-2); text-shadow: var(--glow-text); }
 
-/* The bar clips instead of wrapping, and three plan windows need more room than
+/* The bar scrolls instead of wrapping, and three plan windows need more room than
    the two local meters did — at the default 1280×820 window the machine stats
    fell off the end. So give ground in order of how little each part earns its
    width, and only as far as each breakpoint actually requires:

@@ -3386,6 +3386,7 @@ const NO_QUOTA_AGENTS = new Set(['opencode', 'grok', 'antigravity']);
 let usage = null;          // last local Claude scan — Claude meters only
 let limits = { ok: false }; // last plan-limit read (claude/codex/kimi)
 let metersAgent = 'claude'; // the runtime the bar currently describes
+let limitsRequest = 0;
 
 // The runtime whose plan the meters should read: the focused session's agent.
 // Ad-hoc terminals, the overview and the empty state have no runtime of their
@@ -3488,11 +3489,31 @@ function renderNoDataMeters() {
   }
 }
 
+function renderCredits() {
+  const el = document.getElementById('m-credits');
+  const credits = limits.ok && !NO_QUOTA_AGENTS.has(metersAgent) && limits.credits;
+  el.classList.toggle('hidden', !credits);
+  if (!credits) {
+    el.querySelector('.m-val').textContent = '';
+    el.title = '';
+    return;
+  }
+  el.querySelector('.m-val').textContent = credits.unlimited ? '∞'
+    : new Intl.NumberFormat(document.documentElement.lang || 'en', {
+      ...(credits.currency ? { style: 'currency', currency: credits.currency, currencyDisplay: 'code' }
+        : { maximumSignificantDigits: 8 }),
+    }).format(credits.balance);
+  el.title = t(limits.stale ? 'bar.creditsTitleStale' : 'bar.creditsTitle', {
+    agent: agentLabelOf(metersAgent),
+  });
+}
+
 function renderMeters() {
   if (NO_QUOTA_AGENTS.has(metersAgent)) hidePlanMeters();
   else if (limits.ok) renderPlanMeters();
   else if (metersAgent === 'claude') renderLocalMeters();
   else renderNoDataMeters();
+  renderCredits();
   tickResets();
 }
 
@@ -3502,8 +3523,11 @@ function renderMeters() {
 // stale response for a tab you've already left must not repaint the bar — the
 // focus check after the await drops it.
 async function refreshLimits() {
+  const request = ++limitsRequest;
   const agent = focusedAgent();
+  if (metersAgent !== agent) limits = { ok: false };
   metersAgent = agent;
+  renderMeters();
 
   if (NO_QUOTA_AGENTS.has(agent)) {
     // Drop any previous plan payload so a later paint cannot reuse it.
@@ -3513,7 +3537,7 @@ async function refreshLimits() {
   }
 
   const result = (await window.api.getUsageLimits(agent)) || { ok: false, reason: 'network' };
-  if (focusedAgent() !== agent) return;
+  if (request !== limitsRequest || focusedAgent() !== agent) return;
   metersAgent = agent;
   limits = result;
   renderMeters();
@@ -3597,6 +3621,7 @@ function tickClock() {
 // the desktop's theme or language changes under us.
 window.ui.onChange((kind, payload) => {
   if (kind === 'language') {
+    renderMeters();
     fileView.onLanguage();
     syncGridBtn();
     renderPlace();

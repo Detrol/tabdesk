@@ -183,6 +183,18 @@ function normalize(body) {
     }
   }
 
+  const wallet = body.boosterWallet;
+  const remaining = wallet && wallet.balance && wallet.balance.type === 'BOOSTER'
+    ? toInt(wallet.balance.amountLeft) : null;
+  if (remaining !== null && remaining >= 0) {
+    const currency = wallet.monthlyChargeLimit?.currency || wallet.monthlyUsed?.currency || 'USD';
+    if (typeof currency === 'string' && /^[A-Z]{3}$/.test(currency)) {
+      // Match the CLI: 1e6 fixed-point units per cent, with sub-cent credit shown as one cent.
+      const cents = remaining / 1e6;
+      windows.credits = { balance: (cents > 0 && cents < 1 ? 1 : Math.round(cents)) / 100, currency };
+    }
+  }
+
   return Object.keys(windows).length ? windows : null;
 }
 

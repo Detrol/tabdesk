@@ -93,7 +93,7 @@ once pre-hid the non-project directories, which stay out of the rail.
 - **Follows your desktop** — colours are derived from the live GTK theme (light/dark, accent, borders) and the UI speaks your system language. Both update live when you change them in system settings.
 - **Themes** — ships the classics as presets, each in its official variants: Dracula (+ Alucard), Nord, Solarized, Gruvbox and Atom One in dark & light, Catppuccin in all four flavours, Tokyo Night as Night/Storm/Day, Monokai, plus the original neon look. The theme menu groups a family's variants together. Drop more JSON files in `themes/` to add your own.
 - **Screenshot** — capture the focused terminal panel to a PNG in `~/Pictures`.
-- **System bar** — live Claude Code token usage (daily / weekly / total with cost estimate), plus CPU, RAM, and a clock.
+- **System bar** — the focused agent's plan usage and available credit balance (Codex credits, Factory and Kimi extra-usage wallets), plus CPU, RAM, and a clock.
 - **Fullscreen** — `F11` or the toolbar button.
 
 ## Requirements

@@ -200,19 +200,22 @@ function mapWindow(raw, now) {
   };
 }
 
-// Map the full API response onto { session?, week? }. Exported so the response
+// Map the full API response onto { session?, week?, credits? }. Exported so the response
 // shape can be checked against a captured payload without going near the
 // network or the credential file.
 function normalize(body, now) {
   if (!body || typeof body !== 'object') return null;
-  const standard = body.limits && body.limits.standard;
-  if (!standard || typeof standard !== 'object') return null;
+  const standard = (body.limits && body.limits.standard) || {};
 
   const windows = {};
   const session = mapWindow(standard.fiveHour, now);
   if (session) windows.session = session;
   const week = mapWindow(standard.weekly, now);
   if (week) windows.week = week;
+  const cents = body.extraUsageBalanceCents;
+  if (typeof cents === 'number' && Number.isFinite(cents) && cents >= 0) {
+    windows.credits = { balance: cents / 100, currency: 'USD' };
+  }
 
   return Object.keys(windows).length ? windows : null;
 }
@@ -241,7 +244,7 @@ async function request(token) {
   }
 }
 
-// Returns { ok: true, session?, week?, stale? } or { ok: false, reason }.
+// Returns { ok: true, session?, week?, credits?, stale? } or { ok: false, reason }.
 // Never throws: the bar is a readout, not a workflow.
 async function getLimits() {
   const now = Date.now();

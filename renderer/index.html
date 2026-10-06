@@ -113,7 +113,7 @@
   </div>
 
   <!-- Bottom system bar: usage meters + live machine stats -->
-  <footer id="systembar">
+  <footer id="systembar" tabindex="0">
     <span class="sb-brand">⚡ TABDESK</span>
 
     <!-- Focused session's project, and its worktree branch when the cwd lives
@@ -154,6 +154,10 @@
     <!-- The plan's own limit windows, the same three /usage reports. Labels are
          set from JS: if the account's quota can't be read these fall back to
          the local token estimate and rename themselves accordingly. -->
+    <div class="meter hidden" id="m-credits">
+      <span class="m-label" data-i18n="bar.credits">Credits</span>
+      <span class="m-val">–</span>
+    </div>
     <div class="meter" id="m-session">
       <span class="m-label" data-i18n="bar.session">Session</span>
       <div class="m-track"><div class="m-fill"></div></div>

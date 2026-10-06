@@ -4,7 +4,7 @@
 // CLI appends to the session's rollout .jsonl — so the freshest rollout's last
 // snapshot is exactly what its own /status shows.
 //
-// Shape matches usage-limits.js on purpose ({ ok, session?, week?, stale? }),
+// Shape matches usage-limits.js on purpose ({ ok, session?, week?, credits?, stale? }),
 // so the renderer's plan-meter path renders either source unchanged. The
 // windows come as primary/secondary with a window_minutes each; the long one
 // is the week, a short one (5h) the session. Windows the plan doesn't meter
@@ -112,6 +112,7 @@ function toWindow(raw, now) {
 function parseRateLimits(text, now) {
   const at = text.lastIndexOf('"rate_limits"');
   if (at === -1) return null;
+  if (!/^\s*:\s*\{/.test(text.slice(at + '"rate_limits"'.length))) return null;
   const open = text.indexOf('{', at);
   if (open === -1) return null;
   const json = braceSlice(text, open);
@@ -126,6 +127,14 @@ function parseRateLimits(text, now) {
     const key = win.minutes !== null && win.minutes >= WEEK_MINUTES ? 'week' : 'session';
     delete win.minutes;
     if (!windows[key]) windows[key] = win;
+  }
+  const credits = snap.credits;
+  if (credits && credits.unlimited === true) windows.credits = { unlimited: true };
+  else if (credits) {
+    const raw = credits.balance;
+    const balance = typeof raw === 'number' || (typeof raw === 'string' && /^\d+(?:\.\d+)?$/.test(raw.trim()))
+      ? Number(raw) : NaN;
+    if (Number.isFinite(balance) && balance >= 0) windows.credits = { balance };
   }
   return Object.keys(windows).length ? windows : null;
 }
@@ -152,7 +161,7 @@ function readTail(file) {
 
 let cache = null; // { at, data }
 
-// Returns { ok: true, session?, week?, stale? } or { ok: false, reason }.
+// Returns { ok: true, session?, week?, credits?, stale? } or { ok: false, reason }.
 // Never throws — the bar is a readout, not a workflow.
 async function getLimits() {
   const now = Date.now();
