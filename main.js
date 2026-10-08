@@ -34,6 +34,7 @@ const droidLimits = require('./droid-limits');
 const activity = require('./activity');
 const asking = require('./asking');
 const instructions = require('./instructions');
+const { createExtensions } = require('./extensions');
 const tray = require('./tray');
 const syncConfig = require('./sync/config');
 const syncTransport = require('./sync/transport-sftp');
@@ -62,6 +63,31 @@ const {
 } = require('./main-lifecycle');
 
 const projectFiles = createProjectFiles();
+const extensions = createExtensions({ validProject: async (dir) => (await projectFiles.resolveOwner(dir)).ok });
+
+function registerExtensions(win) {
+  ipcMain.handle('instructions:list', (event, projectPath) => instructions.list(projectPath));
+  ipcMain.handle('instructions:read', (event, { agent, scope, projectPath } = {}) =>
+    instructions.read(agent, scope, projectPath));
+  ipcMain.handle('instructions:write', (event, { agent, scope, projectPath, content } = {}) =>
+    instructions.write(agent, scope, projectPath, content));
+  for (const [channel, method] of Object.entries({
+    list: 'list', read: 'read', write: 'write', create: 'create',
+    preview: 'preview', install: 'install', remove: 'remove', 'set-enabled': 'setEnabled',
+  })) {
+    ipcMain.handle(`extensions:${channel}`, (event, args) => {
+      if (event.sender !== win.webContents) return { ok: false, error: 'Unavailable outside the main window' };
+      return extensions[method](args);
+    });
+  }
+  ipcMain.handle('extensions:choose-source', async (event) => {
+    if (event.sender !== win.webContents) return { ok: false, error: 'Unavailable outside the main window' };
+    const result = await dialog.showOpenDialog(win, { properties: ['openDirectory'] });
+    if (result.canceled || !result.filePaths.length) return { ok: false, code: 'cancelled' };
+    try { return extensions.rememberSource(result.filePaths[0]); }
+    catch (err) { return { ok: false, error: err.message }; }
+  });
+}
 const sessionRegistry = createSessionRegistry({
   read: () => settings.get('openTabs'),
   write: (records) => settings.set('openTabs', records),
@@ -2299,11 +2325,7 @@ app.whenReady().then(async () => {
   //
   // The settings window edits them, but never names a path: it sends
   // (agent, scope, project) and instructions.js resolves and validates.
-  ipcMain.handle('instructions:list', (event, projectPath) => instructions.list(projectPath));
-  ipcMain.handle('instructions:read', (event, { agent, scope, projectPath } = {}) =>
-    instructions.read(agent, scope, projectPath));
-  ipcMain.handle('instructions:write', (event, { agent, scope, projectPath, content } = {}) =>
-    instructions.write(agent, scope, projectPath, content));
+  registerExtensions(win);
 
   ipcMain.on('term:create', async (event, { id, cols, rows, cwd, startCmd, agent, session, name }) => {
     if (terminals.has(id)) return;

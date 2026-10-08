@@ -52,6 +52,15 @@ contextBridge.exposeInMainWorld('api', {
   instructionsList: (projectPath) => ipcRenderer.invoke('instructions:list', projectPath),
   instructionsRead: (args) => ipcRenderer.invoke('instructions:read', args),
   instructionsWrite: (args) => ipcRenderer.invoke('instructions:write', args),
+  extensionsList: (args) => ipcRenderer.invoke('extensions:list', args),
+  extensionsRead: (args) => ipcRenderer.invoke('extensions:read', args),
+  extensionsWrite: (args) => ipcRenderer.invoke('extensions:write', args),
+  extensionsCreate: (args) => ipcRenderer.invoke('extensions:create', args),
+  extensionsPreview: (args) => ipcRenderer.invoke('extensions:preview', args),
+  extensionsInstall: (args) => ipcRenderer.invoke('extensions:install', args),
+  extensionsRemove: (args) => ipcRenderer.invoke('extensions:remove', args),
+  extensionsSetEnabled: (args) => ipcRenderer.invoke('extensions:set-enabled', args),
+  extensionsChooseSource: () => ipcRenderer.invoke('extensions:choose-source'),
   onGlobalModelChanged: (cb) => {
     const listener = (_event, id) => cb(id);
     ipcRenderer.on('model:global-changed', listener);

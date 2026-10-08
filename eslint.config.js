@@ -56,6 +56,7 @@ module.exports = [
     files: [
       '*.js',
       'project-files/*.js',
+      'extensions/*.js',
       'sync/*.js',
       'scripts/*.js',
     ],

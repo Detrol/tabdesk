@@ -89,11 +89,15 @@ let stripFiles = null;
 const navigation = window.TabDeskNavigation.createNavigation();
 
 if (window.api && typeof window.api.onProjectsRootLeaveRequested === 'function') {
-  window.api.onProjectsRootLeaveRequested(() => fileView.confirmLeave());
+  window.api.onProjectsRootLeaveRequested(() => {
+    if (window.TabDeskExtensions && !window.TabDeskExtensions.canClose()) return false;
+    return fileView.confirmLeave();
+  });
 }
 
 window.addEventListener('beforeunload', (event) => {
-  if (!fileView.hasUnsavedChanges()) return;
+  const extensionsBlocked = window.TabDeskExtensions && !window.TabDeskExtensions.canClose();
+  if (!extensionsBlocked && !fileView.hasUnsavedChanges()) return;
   event.preventDefault();
   event.returnValue = '';
 });
@@ -2024,7 +2028,10 @@ async function renderOverview(cwd) {
 }
 
 document.getElementById('fullscreen-btn').addEventListener('click', () => window.api.toggleFullscreen());
-document.getElementById('settings-btn').addEventListener('click', () => window.api.openSettings());
+document.getElementById('settings-btn').addEventListener('click', () => {
+  if (window.TabDeskExtensions && !window.TabDeskExtensions.close()) return;
+  window.api.openSettings();
+});
 
 // ---- Update chip ----
 // Hidden until the background check finds a release tag this checkout hasn't
@@ -2109,6 +2116,7 @@ function closeHistory() {
 }
 
 async function openHistory() {
+  if (window.TabDeskExtensions && !window.TabDeskExtensions.close()) return;
   const tab = tabs.get(activeId);
   if (!tab || !tab.materialized) { toast(window.t('toast.noTerminal')); return; }
   const res = await window.api.scrollback({ id: tab.id, cwd: tab.cwd, agentSession: tab.agentSession || null });
@@ -2256,6 +2264,7 @@ function instrGuard() {
 }
 
 async function openInstructions() {
+  if (window.TabDeskExtensions && !window.TabDeskExtensions.close()) return;
   const tab = tabs.get(activeId);
   const rows = [...projects.values()];
   if (!rows.length) return;
@@ -2276,12 +2285,28 @@ async function openInstructions() {
 }
 
 function closeInstructions() {
-  if (!instrGuard()) return;
+  if (!instrGuard()) return false;
   instrEl.classList.add('hidden');
   instrBody.value = '';
+  return true;
 }
 
 document.getElementById('instr-btn').addEventListener('click', openInstructions);
+document.getElementById('extensions-btn').addEventListener('click', () => {
+  if (!closeInstructions()) return;
+  closeHistory();
+  const tab = tabs.get(activeId);
+  const contexts = [...projects.values()].flatMap((project) => [project,
+    ...(project.worktrees || []).map((worktree) => ({ ...worktree, name: `${project.name} / ${worktree.branch || worktree.name || worktree.path.split('/').pop()}` })),
+    ...(project.repositories || []),
+  ]);
+  if (tab?.cwd && !contexts.some((project) => project.path === tab.cwd)) contexts.push({ path: tab.cwd, name: tab.cwd.split('/').pop() });
+  window.TabDeskExtensions.open({
+    projectPath: tab?.cwd || overviewWorkspacePath || overviewCwd || null,
+    agent: tab ? agentFor(tab) : null,
+    projects: contexts,
+  });
+});
 document.getElementById('instr-close').addEventListener('click', closeInstructions);
 instrEl.addEventListener('mousedown', (e) => { if (e.target === instrEl) closeInstructions(); });
 
