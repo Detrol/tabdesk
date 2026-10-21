@@ -226,7 +226,7 @@ test('the credit readout follows focus, hides while switching and drops late rep
   replies.shift()({ ok: true, credits: { balance: 1234.5 } });
   await first;
   assert.equal(credits.classList.contains('hidden'), false);
-  assert.equal(value.textContent, '1,234.5');
+  assert.equal(value.textContent, '1,235');
   assert.match(credits.title, /Codex/);
 
   const lateCodex = run('refreshLimits()');
@@ -236,17 +236,21 @@ test('the credit readout follows focus, hides while switching and drops late rep
   replies.pop()({ ok: true, stale: true, credits: { balance: 0, currency: 'USD' } });
   await next;
   assert.equal(credits.classList.contains('hidden'), false);
-  assert.equal(value.textContent, 'USD\u00a00.00');
+  assert.equal(value.textContent, 'USD\u00a00');
   assert.match(credits.title, /Droid/);
   assert.match(credits.title, /may lag/);
   replies.shift()({ ok: true, credits: { balance: 9999 } });
   await lateCodex;
-  assert.equal(value.textContent, 'USD\u00a00.00');
+  assert.equal(value.textContent, 'USD\u00a00');
 
   run("limits = { ok: true, credits: { unlimited: true } }; renderMeters()");
   assert.equal(value.textContent, '∞');
   run("limits = { ok: true, credits: { balance: 0.004 } }; renderMeters()");
-  assert.equal(value.textContent, '0.004');
+  assert.equal(value.textContent, '0');
+  run("limits = { ok: true, credits: { balance: 12.34, currency: 'USD' } }; renderMeters()");
+  assert.equal(value.textContent, 'USD\u00a012');
+  run("document.documentElement.lang = 'sv'; limits = { ok: true, credits: { balance: 12.99, currency: 'EUR' } }; renderMeters()");
+  assert.equal(value.textContent, '13\u00a0EUR');
   run("limits = { ok: false }; renderMeters()");
   assert.equal(credits.classList.contains('hidden'), true);
   assert.equal(value.textContent, '');

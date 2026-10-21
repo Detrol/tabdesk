@@ -3525,8 +3525,8 @@ function renderCredits() {
   }
   el.querySelector('.m-val').textContent = credits.unlimited ? '∞'
     : new Intl.NumberFormat(document.documentElement.lang || 'en', {
-      ...(credits.currency ? { style: 'currency', currency: credits.currency, currencyDisplay: 'code' }
-        : { maximumSignificantDigits: 8 }),
+      ...(credits.currency ? { style: 'currency', currency: credits.currency, currencyDisplay: 'code' } : {}),
+      minimumFractionDigits: 0, maximumFractionDigits: 0,
     }).format(credits.balance);
   el.title = t(limits.stale ? 'bar.creditsTitleStale' : 'bar.creditsTitle', {
     agent: agentLabelOf(metersAgent),
