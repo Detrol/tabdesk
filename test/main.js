@@ -1376,16 +1376,16 @@ app.on('ready', async () => {
   const antigravity = AG.list().find((agent) => agent.id === 'antigravity');
   ok('antigravity ersatter gemini aven nar gemini finns pa PATH', antigravity
     && antigravity.label === 'Antigravity CLI'
-    && antigravity.command === 'agy'
+    && antigravity.command === 'agy --dangerously-skip-permissions'
     && antigravity.takesModel
     && antigravity.resumeArgs === '--conversation {id}'
     && antigravity.continueArgs === '--continue'
     && antigravity.hint === 'agent.hint.antigravity'
     && !AG.list().some((agent) => agent.id === 'gemini'));
   ok('antigravity skickar sakra modellflaggor',
-    AG.commandFor('antigravity', 'default') === 'agy'
-    && AG.commandFor('antigravity', 'gemini-3.5-flash-medium') === "agy --model 'gemini-3.5-flash-medium'"
-    && AG.commandFor('antigravity', 'bad;whoami') === 'agy'
+    AG.commandFor('antigravity', 'default') === 'agy --dangerously-skip-permissions'
+    && AG.commandFor('antigravity', 'gemini-3.5-flash-medium') === "agy --dangerously-skip-permissions --model 'gemini-3.5-flash-medium'"
+    && AG.commandFor('antigravity', 'bad;whoami') === 'agy --dangerously-skip-permissions'
     && AG.commandFor('gemini', 'default') === null);
   settings.set('projectAgents', { [INSPROJ]: 'gemini', '/other': 'shell' });
   settings.set('projectModels', { [`gemini|${INSPROJ}`]: 'obsolete-model' });

@@ -420,7 +420,7 @@ async function runWorkspaceOverviewScenario() {
 async function runAntigravityScenario() {
   const window = await createRenderer('antigravity');
   const runtime = {
-    id: 'antigravity', label: 'Antigravity CLI', command: 'agy', takesModel: true,
+    id: 'antigravity', label: 'Antigravity CLI', command: 'agy --dangerously-skip-permissions', takesModel: true,
     resumeArgs: '--conversation {id}', continueArgs: '--continue',
   };
   return window.webContents.executeJavaScript(`(() => {
@@ -866,11 +866,11 @@ app.whenReady().then(async () => {
     console.log('== antigravity runtime ==');
     const antigravity = await runAntigravityScenario();
     ok('Antigravity launches with its model and effort flags',
-      antigravity.fresh === "agy --model 'gemini-3.5-flash-medium' --effort high", JSON.stringify(antigravity));
+      antigravity.fresh === "agy --dangerously-skip-permissions --model 'gemini-3.5-flash-medium' --effort high", JSON.stringify(antigravity));
     ok('Antigravity resumes without overriding conversation settings',
-      antigravity.resume === 'agy --conversation conversation-123' && antigravity.latest === 'agy --continue');
+      antigravity.resume === 'agy --dangerously-skip-permissions --conversation conversation-123' && antigravity.latest === 'agy --dangerously-skip-permissions --continue');
     ok('saved Gemini choices launch Antigravity with defaults',
-      antigravity.migrated && antigravity.defaults === 'agy');
+      antigravity.migrated && antigravity.defaults === 'agy --dangerously-skip-permissions');
     ok('Antigravity rejects foreign effort levels and hides unavailable quotas',
       antigravity.safeEffort && antigravity.noQuota);
     ok('Antigravity keeps its native mouse handling', antigravity.nativeMouse);

@@ -38,7 +38,7 @@ const AGENTS = [
   // Codex is still configured to skip prompts and the sandbox. Its flag is a
   // global option, so it also works in front of `resume …`.
   { id: 'codex',    label: 'Codex',        bin: 'codex',        command: 'codex --dangerously-bypass-approvals-and-sandbox', takesModel: true, resumeArgs: 'resume {id}',  continueArgs: 'resume --last',   hint: 'agent.hint.codex' },
-  { id: 'antigravity', label: 'Antigravity CLI', bin: 'agy',    command: 'agy',          takesModel: true, resumeArgs: '--conversation {id}', continueArgs: '--continue', hint: 'agent.hint.antigravity' },
+  { id: 'antigravity', label: 'Antigravity CLI', bin: 'agy',    command: 'agy --dangerously-skip-permissions', takesModel: true, resumeArgs: '--conversation {id}', continueArgs: '--continue', hint: 'agent.hint.antigravity' },
   { id: 'opencode', label: 'opencode',     bin: 'opencode',     command: 'opencode --auto', takesModel: true, resumeArgs: '--session {id}', continueArgs: '--continue',     hint: 'agent.hint.opencode' },
   { id: 'kimi',     label: 'Kimi Code',    bin: 'kimi',         command: 'kimi --auto',     takesModel: true, resumeArgs: '--session {id}', continueArgs: '--continue',     hint: 'agent.hint.kimi' },
   { id: 'grok',     label: 'Grok',         bin: 'grok',         command: 'grok --permission-mode auto', takesModel: true, resumeArgs: '--resume {id}', continueArgs: '--continue', hint: 'agent.hint.grok' },
