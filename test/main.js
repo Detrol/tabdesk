@@ -1194,7 +1194,7 @@ app.on('ready', async () => {
 
   console.log('== tmux-aktivitet for sessioner utan pty ==');
   const AC = require(path.join(ROOT, 'activity'));
-  const acLine = (name, at, cwd, title) => `${name}\t${at}\t${cwd}\t${title}`;
+  const acLine = (name, at, cwd, title) => `${name}\t${at}\t%1\t${cwd}\t${title}`;
   const acMap = AC.parse([
     acLine('td-claude-x', 1785835133, '/srv/dev/x', '✳ Nagot'),
     acLine('td-codex-y', 1785835091, '/srv/dev/y/.worktrees/feat', '[ ! ] Action Required | pmsystem'),

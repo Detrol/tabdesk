@@ -2126,28 +2126,20 @@ app.whenReady().then(async () => {
   // Sessions the renderer has not opened have no pty to speak for them, so
   // tmux is asked on their behalf — see activity.js. The renderer decides what
   // a moved stamp means; this only carries the numbers.
-  const readActivity = () => new Promise((resolve) => {
-    execFile('tmux', activity.ARGS, (err, stdout) => {
-      // No tmux binary at all: nothing here will ever answer.
-      if (err && err.code === 'ENOENT') return resolve(null);
-      // Any other failure is "no server running", which is a true answer —
-      // every session is gone — and not an error to swallow.
-      if (err) return resolve({});
-      // The title is read here and reduced to a verdict: the renderer needs to
-      // know that a session is waiting for an answer, not what it is called.
-      // pane_current_path is logicalized so a symlinked project keeps the rail's
-      // spelling (and so worktrees under it stay under that spelling too).
-      const spellings = projectSpellings();
-      const out = {};
-      for (const [name, rec] of Object.entries(activity.parse(stdout))) {
-        const cwd = rec.cwd
-          ? projectsRoot.logicalizeCwd(rec.cwd, spellings)
-          : null;
-        out[name] = { at: rec.at, asking: asking.fromTitle(rec.title), cwd };
-      }
-      resolve(out);
-    });
-  });
+  const readTmuxActivity = activity.createReader(execFile);
+  const readActivity = async () => {
+    const sessions = await readTmuxActivity();
+    if (!sessions) return null;
+    // pane_current_path is logicalized so a symlinked project keeps the rail's
+    // spelling (and so worktrees under it stay under that spelling too).
+    const spellings = projectSpellings();
+    const out = {};
+    for (const [name, rec] of Object.entries(sessions)) {
+      const cwd = rec.cwd ? projectsRoot.logicalizeCwd(rec.cwd, spellings) : null;
+      out[name] = { at: rec.at, asking: asking.fromTitle(rec.title), cwd };
+    }
+    return out;
+  };
 
   const pollActivity = () => readActivity().then((map) => {
     if (!map) { clearInterval(activityTimer); return; }

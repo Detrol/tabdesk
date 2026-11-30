@@ -53,7 +53,28 @@ const realExecFile = childProcess.execFile;
 const tmuxKills = [];
 let tmuxListCalls = 0;
 let nextTmuxList = null;
+let activityFixture = null;
 childProcess.execFile = function recordedExecFile(file, args, ...rest) {
+  if (file === 'tmux' && activityFixture) {
+    const callback = rest.at(-1);
+    if (args[0] === 'list-panes') {
+      const listing = ['antigravity', 'codex'].map((agent, index) => {
+        const fields = {
+          session_name: `td-${agent}-activity-test`,
+          window_activity: activityFixture.at,
+          pane_id: `%${80 + index}`,
+          pane_current_path: SOURCE,
+          pane_title: agent,
+        };
+        return args[3].replace(/#\{([^}]+)\}/g, (_, key) => fields[key] || '');
+      }).join('\n');
+      return setImmediate(() => callback(null, listing));
+    }
+    if (args[0] === 'capture-pane' && args.at(-1) === '%80') {
+      const screen = activityFixture.screen;
+      return setImmediate(() => callback(null, screen));
+    }
+  }
   if (file === 'tmux' && Array.isArray(args) && args[0] === 'kill-session') {
     tmuxKills.push(String(args[2] || '').replace(/^=/, ''));
   }
@@ -896,6 +917,31 @@ async function closePlainStarted(sender, naturalExit) {
   releaseSessions(sender, session);
 }
 
+async function checkAntigravityActivity(sender) {
+  activityFixture = { at: 100, screen: 'Antigravity input prompt\n' };
+  const read = () => waitFor(async () => {
+    const map = await sender.executeJavaScript('window.api.activityNow()');
+    return map['td-codex-activity-test']?.at === activityFixture.at ? map : null;
+  }, 'activity fixture poll');
+  try {
+    const first = await read();
+    activityFixture.at = 102;
+    const redraw = await read();
+    check('idle Antigravity redraws keep the activity timestamp steady',
+      first['td-antigravity-activity-test']?.at === 100
+        && redraw['td-antigravity-activity-test']?.at === 100,
+      JSON.stringify({ before: first['td-antigravity-activity-test']?.at,
+        after: redraw['td-antigravity-activity-test']?.at }));
+    activityFixture.at = 104;
+    activityFixture.screen = 'Antigravity is generating an answer\n';
+    const work = await read();
+    check('new Antigravity output advances activity',
+      work['td-antigravity-activity-test']?.at === 104);
+  } finally {
+    activityFixture = null;
+  }
+}
+
 async function run() {
   await app.whenReady();
   const win = await waitFor(() => BrowserWindow.getAllWindows()[0], 'main test window');
@@ -920,6 +966,7 @@ async function run() {
   };
 
   const sender = win.webContents;
+  await checkAntigravityActivity(sender);
   console.log('== projects:list Git scheduling ==');
   await win.webContents.executeJavaScript('window.api.listProjects()');
   const descriptionsBefore = describeWorktreeCalls;
