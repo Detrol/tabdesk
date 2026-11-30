@@ -78,11 +78,13 @@ function registry(initial, projectFiles, options = {}) {
 }
 
 test('tmux listing classifier trusts only complete success or stable C-locale absence', () => {
-  assert.deepEqual(classifyTmuxSessionList(null, 'td-one /one\nother /two\n', ''), {
+  assert.deepEqual(classifyTmuxSessionList(
+    null, 'td-one\t1720000000\t/one with spaces\nother session\t\t/two\n', '',
+  ), {
     known: true,
     rows: [
-      { session: 'td-one', cwd: '/one' },
-      { session: 'other', cwd: '/two' },
+      { session: 'td-one', cwd: '/one with spaces', createdAt: 1720000000000 },
+      { session: 'other session', cwd: '/two', createdAt: null },
     ],
   });
   assert.deepEqual(classifyTmuxSessionList(null, '', ''), { known: true, rows: [] });
@@ -101,12 +103,12 @@ test('tmux listing classifier trusts only complete success or stable C-locale ab
     [Object.assign(new Error('missing'), { code: 'ENOENT' }), '', ''],
     [Object.assign(new Error('denied'), { code: 'EACCES' }), '', ''],
     [Object.assign(new Error('signal'), { code: null, signal: 'SIGTERM' }), '', ''],
-    [Object.assign(new Error('partial'), { code: 1 }), 'td-one /one\n', 'transient socket error\n'],
+    [Object.assign(new Error('partial'), { code: 1 }), 'td-one\t1720000000\t/one\n', 'transient socket error\n'],
     [Object.assign(new Error('other'), { code: 1 }), '', 'failed to connect to server\n'],
-    [Object.assign(new Error('partial absence'), { code: 1 }), 'td-one /one\n',
+    [Object.assign(new Error('partial absence'), { code: 1 }), 'td-one\t1720000000\t/one\n',
       'no server running on /tmp/tmux-test/default\n'],
     [null, 'missing-path\n', ''],
-    [null, ' /missing-session\n', ''],
+    [null, '\t1720000000\t/missing-session\n', ''],
   ];
   for (const [error, stdout, stderr] of unknown) {
     assert.deepEqual(classifyTmuxSessionList(error, stdout, stderr), {
@@ -118,9 +120,9 @@ test('tmux listing classifier trusts only complete success or stable C-locale ab
 
 test('tmux listing is row-bounded and a timed-out client is killed fail-closed', async () => {
   const exact = Array.from({ length: TMUX_ROW_LIMIT }, (_, index) =>
-    `td-${index} /project/${index}\n`).join('');
+    `td-${index}\t1720000000\t/project/${index}\n`).join('');
   assert.equal(classifyTmuxSessionList(null, exact, '').known, true);
-  assert.deepEqual(classifyTmuxSessionList(null, `${exact}td-overflow /overflow\n`, ''), {
+  assert.deepEqual(classifyTmuxSessionList(null, `${exact}td-overflow\t1720000000\t/overflow\n`, ''), {
     known: false,
     rows: [],
   });
@@ -130,7 +132,7 @@ test('tmux listing is row-bounded and a timed-out client is killed fail-closed',
     timeoutMs: 15,
     execFile(file, args, options) {
       assert.equal(file, 'tmux');
-      assert.deepEqual(args, ['ls', '-F', '#S #{pane_current_path}']);
+      assert.deepEqual(args, ['ls', '-F', '#S\t#{session_created}\t#{pane_current_path}']);
       assert.equal(options.killSignal, 'SIGKILL');
       assert.equal(options.env.LC_ALL, 'C');
       return {

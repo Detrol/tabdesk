@@ -31,7 +31,7 @@ async function waitFor(window, expression, label) {
   throw new Error(`timed out waiting for ${label}`);
 }
 
-function setup(stage) {
+function setup(stage, { installedAgents, restoredTabs }) {
   return `(() => {
     const state = window.__sessionTest = {
       releases: 0,
@@ -66,6 +66,8 @@ function setup(stage) {
       rootLeaveDecision: null,
       allocations: [],
       historyRequests: [],
+      historyRows: [],
+      renames: [],
       tray: null,
     };
     const stage = ${JSON.stringify(stage)};
@@ -192,7 +194,7 @@ function setup(stage) {
               { id: 'shell', label: 'Shell', command: null },
               { id: 'codex', label: 'Codex', command: 'codex' },
             ]
-            : [{ id: 'shell', label: 'Shell', command: null }],
+            : ${JSON.stringify(installedAgents || [{ id: 'shell', label: 'Shell', command: null }])},
           byProject: {},
           fallback: 'shell',
         },
@@ -239,14 +241,15 @@ function setup(stage) {
             name: 'Daily report',
           },
         ]
-        : [],
+        : ${JSON.stringify(restoredTabs || [])},
       activityNow: async () => ({}),
       previousSessions: async (cwd) => {
         state.historyRequests.push(cwd);
         return stage === 'workspace-overview' && cwd === '/srv/dev/trading/tradingagents'
           ? [{ agent: 'codex', id: 'earlier-analysis', title: 'Earlier analysis', at: Date.now() }]
-          : [];
+          : state.historyRows;
       },
+      renameTab: (...args) => state.renames.push(args),
       allocateSession: async (...args) => {
         state.allocations.push(args);
         return { session: 'reserved-session', suffix: 0 };
@@ -312,7 +315,7 @@ function setup(stage) {
   })();`;
 }
 
-async function createRenderer(stage) {
+async function createRenderer(stage, fixture = {}) {
   const window = new BrowserWindow({
     show: false,
     webPreferences: { contextIsolation: false, nodeIntegration: false, sandbox: false },
@@ -320,7 +323,7 @@ async function createRenderer(stage) {
   windows.push(window);
   await window.loadFile(FIXTURE, { query: { stage } });
   await window.webContents.executeJavaScript([
-    setup(stage),
+    setup(stage, fixture),
     source('renderer/tab-order.js'),
     source('renderer/navigation.js'),
     source('asking.js'),
@@ -418,13 +421,23 @@ async function runWorkspaceOverviewScenario() {
 }
 
 async function runAntigravityScenario() {
-  const window = await createRenderer('antigravity');
   const runtime = {
     id: 'antigravity', label: 'Antigravity CLI', command: 'agy --dangerously-skip-permissions', takesModel: true,
     resumeArgs: '--conversation {id}', continueArgs: '--continue',
   };
-  return window.webContents.executeJavaScript(`(() => {
-    agentList = [${JSON.stringify(runtime)}, { id: 'shell', label: 'Shell', command: null }];
+  const createdAt = Date.UTC(2026, 0, 1);
+  const restoredTabs = [
+    { session: 'td-antigravity-recovered', cwd: '/fixture', agent: 'antigravity', createdAt },
+    { session: 'td-antigravity-ambiguous', cwd: '/fixture', agent: 'antigravity',
+      createdAt: createdAt + 600_000 },
+  ];
+  const window = await createRenderer('antigravity', {
+    installedAgents: [runtime, { id: 'shell', label: 'Shell', command: null }],
+    restoredTabs,
+  });
+  await waitFor(window, 'tabs.size === 2', 'restored Antigravity tabs');
+  return window.webContents.executeJavaScript(`(async () => {
+    const state = window.__sessionTest;
     agentByProject['/fixture'] = 'gemini';
     const id = buildTab({ name: 'Antigravity CLI', cwd: '/fixture', agent: 'gemini',
       model: 'gemini-3.5-flash-medium', effort: 'high' });
@@ -442,9 +455,39 @@ async function runAntigravityScenario() {
     loadTerminalAddons(terminal, tab.tabEl, document.createElement('div'), 'antigravity');
     const nativeMouse = !terminal._core._selectionService.shouldForceSelection();
     const migrated = tab.agent === 'antigravity' && agentFor({ cwd: '/fixture' }) === 'antigravity';
+
+    tab.resume = null;
+    tab.session = 'td-antigravity-fresh';
+    materialize(tab);
+    const freshRow = { agent: 'antigravity', id: 'new-conversation', born: tab.bornAt + 1000, title: null };
+    const oldRow = { agent: 'antigravity', id: 'old-conversation', born: ${createdAt} + 66_000,
+      title: 'Title from an existing conversation' };
+    state.historyRows = [
+      freshRow,
+      oldRow,
+      { ...oldRow, id: 'unrelated-later', born: ${createdAt} + 240_000 },
+      { ...oldRow, id: 'ambiguous-a', born: ${createdAt} + 601_000 },
+      { ...oldRow, id: 'ambiguous-b', born: ${createdAt} + 602_000 },
+    ];
+    await refreshTitles();
+    const rememberedWhileUntitled = tab.agentSession === freshRow.id && tab.name === 'Antigravity CLI';
+    freshRow.title = 'Generated Antigravity title';
+    await refreshTitles();
+    const freshTitle = tab.tabEl.querySelector('.label').textContent;
+    const persisted = state.renames.some(([session, name, id]) =>
+      session === tab.session && name === freshRow.title && id === freshRow.id);
+    const restored = [...tabs.values()].find((t) => t.session === 'td-antigravity-recovered');
+    const recovered = !restored.materialized && restored.name === oldRow.title
+      && restored.agentSession === oldRow.id;
+    const ambiguous = [...tabs.values()].find((t) => t.session === 'td-antigravity-ambiguous');
+    const ambiguousUntitled = !ambiguous.agentSession && ambiguous.name === 'Antigravity CLI';
+
     agentList = [{ id: 'shell', label: 'Shell', command: null }];
     const missing = agentFor({ cwd: '/fixture', agent: 'gemini' });
-    return { fresh, resume, latest, defaults, safeEffort, noQuota, nativeMouse, migrated, missing };
+    return {
+      fresh, resume, latest, defaults, safeEffort, noQuota, nativeMouse, migrated, missing,
+      rememberedWhileUntitled, freshTitle, persisted, recovered, ambiguousUntitled,
+    };
   })()`);
 }
 
@@ -875,6 +918,13 @@ app.whenReady().then(async () => {
       antigravity.safeEffort && antigravity.noQuota);
     ok('Antigravity keeps its native mouse handling', antigravity.nativeMouse);
     ok('missing Antigravity falls back to an installed runtime', antigravity.missing === 'shell');
+    ok('Antigravity remembers the conversation before the native title arrives',
+      antigravity.rememberedWhileUntitled);
+    ok('Antigravity displays and persists the native title when it arrives',
+      antigravity.freshTitle === 'Generated Antigravity title' && antigravity.persisted);
+    ok('an existing Antigravity tab recovers its title before attaching to tmux',
+      antigravity.recovered);
+    ok('an existing Antigravity tab leaves an ambiguous title unset', antigravity.ambiguousUntitled);
     console.log('== terminal addons ==');
     checkAddonScenario(await runAddonScenario(), await runAddonScenario('claude'));
 

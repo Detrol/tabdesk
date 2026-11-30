@@ -1319,6 +1319,7 @@ app.whenReady().then(async () => {
     }
     const records = prepared.records;
     const claimed = prepared.claimed;
+    const createdBySession = new Map();
     // A session is the project's own only if its name is the one that project
     // computes for itself; anything numbered belongs to an extra tab and must
     // not take the project's place in the rail (it would lose its number and
@@ -1342,7 +1343,7 @@ app.whenReady().then(async () => {
           const title = titles.get(record.agentSession);
           const named = title && title !== record.name ? { ...record, name: title } : record;
           if (named !== record) rememberTab(named);
-          return { ...named, primary: primary(named) };
+          return { ...named, primary: primary(named), createdAt: createdBySession.get(named.session) };
         });
       } catch (_) {
         projectFiles.replaceAdmissions('restored', []);
@@ -1366,9 +1367,10 @@ app.whenReady().then(async () => {
         projectFiles.replaceAdmissions('restored', []);
         return [];
       }
-      for (const { session, cwd: raw } of listing.rows) {
+      for (const { session, cwd: raw, createdAt } of listing.rows) {
         if (!session.startsWith('td-')) continue;
         live.add(session);
+        createdBySession.set(session, createdAt);
         if (!raw || !fs.existsSync(raw)) continue;
         const cwd = projectsRoot.logicalizeCwd(raw, spellings);
         liveCwds.set(session, cwd);

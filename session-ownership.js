@@ -34,12 +34,14 @@ function classifyTmuxSessionList(error, stdout, stderr) {
   for (const line of output.split('\n')) {
     if (!line) continue;
     if (rows.length >= TMUX_ROW_LIMIT) return { known: false, rows: [] };
-    const gap = line.indexOf(' ');
-    if (gap < 1) return { known: false, rows: [] };
-    const session = line.slice(0, gap);
-    const cwd = line.slice(gap + 1).trim();
-    if (!cwd || /\s/.test(session)) return { known: false, rows: [] };
-    rows.push({ session, cwd });
+    const match = /^(\S[^\t\n]*)\t(\d*)\t([^\n]+)$/.exec(line);
+    if (!match) return { known: false, rows: [] };
+    const [, session, seconds, directory] = match;
+    const cwd = directory.trim();
+    if (!cwd) return { known: false, rows: [] };
+    const timestamp = Number(seconds) * 1000;
+    const createdAt = Number.isSafeInteger(timestamp) && timestamp > 0 ? timestamp : null;
+    rows.push({ session, cwd, createdAt });
   }
   return { known: true, rows };
 }
@@ -76,7 +78,7 @@ function createTmuxSessionLister({
         finish(classifyTmuxSessionList(error, stdout, stderr));
       };
       try {
-        child = execFile('tmux', ['ls', '-F', '#S #{pane_current_path}'], {
+        child = execFile('tmux', ['ls', '-F', '#S\t#{session_created}\t#{pane_current_path}'], {
           env: { ...env, LC_ALL: 'C' },
           maxBuffer,
           killSignal: 'SIGKILL',

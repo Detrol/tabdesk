@@ -460,6 +460,49 @@ app.on('ready', async () => {
     indexedTitles.get('99999999-9999-4999-8999-999999999999') === 'Titel fran Codex index'
       && indexedTitles.size === 1);
 
+  console.log('== Antigravity samtalsindex ==');
+  const { pathToFileURL } = require('url');
+  const agyBase = path.join(STORE, 'antigravity-cli');
+  const agyProject = path.join(STORE, "project's space #1");
+  const agyAlias = path.join(STORE, 'agy-link');
+  fsx.mkdirSync(agyProject);
+  fsx.symlinkSync(agyProject, agyAlias);
+  const uri = pathToFileURL(agyProject).href.replace("'", '%27');
+  const sqlString = (str) => "'" + str.replace(/'/g, "''") + "'";
+  const workspaces = sqlString(JSON.stringify(['file:///other', uri]));
+  const agySql = (sql) => execFileSync(
+    'sqlite3', [path.join(agyBase, 'conversation_summaries.db'), sql], { encoding: 'utf8' });
+  const localConversation = (id, ext = 'db') => path.join(agyBase, 'conversations', `${id}.${ext}`);
+  for (const id of ['named', 'pending', 'child', 'foreign', 'malformed', '-unsafe']) {
+    write(localConversation(id), '');
+  }
+  write(localConversation('legacy', 'pb'), '');
+  agySql(`
+    CREATE TABLE conversation_summaries (
+      conversation_id TEXT PRIMARY KEY, title TEXT, last_modified_time TEXT,
+      workspace_uris TEXT, parent_conversation_id TEXT
+    );
+    INSERT INTO conversation_summaries VALUES
+      ('named', 'Native  title', '2026-11-30 12:00:09.123456789+00:00', ${workspaces}, ''),
+      ('pending', '', '2026-11-30 12:00:08+00:00', ${workspaces}, ''),
+      ('legacy', 'Older title', '2026-11-30 12:00:07+00:00', ${workspaces}, ''),
+      ('child', 'Subagent', '2026-11-30 12:00:10+00:00', ${workspaces}, 'named'),
+      ('foreign', 'Another workspace', '2026-11-30 12:00:10+00:00', '["file:///other"]', ''),
+      ('malformed', 'Invalid metadata', '2026-11-30 12:00:10+00:00', '', ''),
+      ('missing', 'Missing conversation', '2026-11-30 12:00:10+00:00', ${workspaces}, ''),
+      ('-unsafe', 'Unsafe id', '2026-11-30 12:00:10+00:00', ${workspaces}, '');
+  `);
+  const agyRows = await H.previousSessions(agyAlias, ['antigravity'], { antigravity: agyBase });
+  ok('Antigravity returns local top-level conversations for the linked workspace',
+    agyRows.map((row) => row.id).join(',') === 'named,pending,legacy');
+  ok('Antigravity exposes the native title and separates birth from last activity',
+    agyRows[0]?.agent === 'antigravity' && agyRows[0].title === 'Native title'
+      && agyRows[0].at === Date.parse('2026-11-30T12:00:09.123Z')
+      && agyRows[0].born === fsx.statSync(localConversation('named')).birthtimeMs
+      && agyRows[1]?.title === null);
+  ok('Antigravity store can be absent',
+    (await H.previousSessions(agyAlias, ['antigravity'], { antigravity: path.join(STORE, 'missing') })).length === 0);
+
   console.log('== opencode sessionslager ==');
   // opencode keeps everything in one SQLite file. The fixture is a minimal
   // schema the real CLI would write — enough for history, transcript and

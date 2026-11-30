@@ -14,6 +14,7 @@ const fs = require('fs');
 const fsp = fs.promises;
 const os = require('os');
 const path = require('path');
+const { pathToFileURL } = require('url');
 const opencodeStore = require('./opencode-store');
 const kimiStore = require('./kimi-store');
 
@@ -23,6 +24,7 @@ const CLAUDE_MAX_FILES = 40;    // logs to open before giving up on finding ten
 const CODEX_MAX_DAYS = 90;      // day directories to walk back through
 const CODEX_MAX_FILES = 300;    // …and rollouts to open while doing it
 const GROK_MAX_FILES = 40;      // summary.json files to inspect for ten rows
+const ANTIGRAVITY_MAX_ROWS = 40; // allow for index entries with no local conversation
 const META_BYTES = 16 * 1024;   // enough for codex's session_meta line
 const MARK_BYTES = 64 * 1024;   // …and for the record claude marks a log with
 // Both formats open with preamble — pasted diffs, project instructions, tool
@@ -582,6 +584,48 @@ async function droidSessions(cwd, root) {
   return out;
 }
 
+// ---- Antigravity CLI ------------------------------------------------------
+// The shared SQLite index contains the native picker titles and workspace URIs.
+// File birth gives the original start, which stays put when a conversation is
+// used again. The payload inside each conversation file can stay unopened.
+async function antigravitySessions(cwd, root) {
+  const base = root || path.join(os.homedir(), '.gemini', 'antigravity-cli');
+  const uris = new Set();
+  for (const spelling of spellingsOf(cwd)) {
+    const uri = pathToFileURL(spelling).href;
+    uris.add(uri);
+    // agy also escapes path characters that a WHATWG file URL can leave literal.
+    uris.add(uri.replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase()));
+  }
+  const rows = await opencodeStore.query(
+    'SELECT conversation_id, title, last_modified_time FROM conversation_summaries '
+    + "WHERE COALESCE(parent_conversation_id, '') = '' "
+    + 'AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(workspace_uris) '
+    + "THEN workspace_uris ELSE '[]' END) AS workspace "
+    + "WHERE typeof(workspace.key) = 'integer' "
+    + `AND workspace.value IN (${[...uris].map(opencodeStore.sqlString).join(', ')})) `
+    + `ORDER BY last_modified_time DESC LIMIT ${ANTIGRAVITY_MAX_ROWS}`,
+    path.join(base, 'conversation_summaries.db'));
+  const out = [];
+  for (const row of rows || []) {
+    const id = row.conversation_id;
+    if (typeof id !== 'string' || !SAFE_ID.test(id)) continue;
+    const file = path.join(base, 'conversations', id);
+    const stat = await fsp.stat(`${file}.db`).catch(() => null)
+      || await fsp.stat(`${file}.pb`).catch(() => null);
+    if (!stat?.isFile()) continue;
+    out.push({
+      agent: 'antigravity',
+      id,
+      title: clip(row.title || '') || null,
+      at: Date.parse(row.last_modified_time) || stat.mtimeMs,
+      born: stat.birthtimeMs,
+    });
+    if (out.length >= MAX_PER_AGENT) break;
+  }
+  return out;
+}
+
 // ---- what the overview asks for ------------------------------------------
 
 const PROVIDERS = {
@@ -591,6 +635,7 @@ const PROVIDERS = {
   kimi: kimiSessions,
   grok: grokSessions,
   droid: droidSessions,
+  antigravity: antigravitySessions,
 };
 
 // Opening the overview should not re-walk the codex store for every repaint,

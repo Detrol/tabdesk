@@ -1052,13 +1052,14 @@ async function run() {
     agent: 'codex',
     name: 'Moved project',
   }]);
-  nextTmuxList = { stdout: `${movedSession} ${PROJECT_PATHS[0]}\n` };
+  nextTmuxList = { stdout: `${movedSession}\t1720000000\t${PROJECT_PATHS[0]}\n` };
   const movedRestore = await sender.executeJavaScript('window.api.restoreTabs()');
   check('restore follows a live tmux pane after its stored directory moved',
     movedRestore.length === 1
       && movedRestore[0].session === movedSession
       && movedRestore[0].cwd === PROJECT_PATHS[0]
       && movedRestore[0].projectPath === PROJECT_PATHS[0]
+      && movedRestore[0].createdAt === 1720000000000
       && records()[0]?.cwd === PROJECT_PATHS[0]
       && records()[0]?.projectPath === PROJECT_PATHS[0],
     JSON.stringify({ restored: movedRestore, records: records() }));
@@ -1089,7 +1090,7 @@ async function run() {
 
   const quarantineSession = await reserveSession(sender, 'tmux overflow quarantine');
   const overflowRows = Array.from({ length: 257 }, (_, index) =>
-    `td-overflow-${index} ${PROJECT_PATHS[0]}\n`).join('');
+    `td-overflow-${index}\t1720000000\t${PROJECT_PATHS[0]}\n`).join('');
   nextTmuxList = { stdout: overflowRows };
   const overflowRestore = await sender.executeJavaScript('window.api.restoreTabs()');
   check('oversized tmux listing keeps persisted claims quarantined',

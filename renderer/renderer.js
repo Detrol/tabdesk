@@ -2869,8 +2869,10 @@ window.api.listProjects().then((list) => {
     const agent = rec.agent || undefined;
     const name = rec.name || sessionLabel(rec.cwd, agentFor({ cwd: rec.cwd, agent }), owner);
     const id = buildTab({ name, cwd: rec.cwd, projectCwd: owner, agent });
-    tabs.get(id).session = rec.session;
-    if (rec.agentSession) tabs.get(id).agentSession = rec.agentSession;
+    const tab = tabs.get(id);
+    tab.session = rec.session;
+    if (rec.agentSession) tab.agentSession = rec.agentSession;
+    if (agent === 'antigravity') tab.tmuxCreatedAt = rec.createdAt || null;
   }
   // Now that the restored tabs exist, ask tmux about them directly rather than
   // waiting for a push — pushes only carry changes, and a session sitting on a
@@ -3700,17 +3702,34 @@ setInterval(refreshLimits, 60000);  // plan quota: the number that actually move
 // stores (sessions:previous, cached a minute in main); this loop matches the
 // rows to the live tabs and lifts the names onto them.
 //
-// Matching: a resumed Codex tab knows its conversation id up front; Claude
-// forks a fresh id on resume, and a brand-new session's id exists only on
-// disk. Both are matched by birth — the store file born right after the tab
-// started is that tab's conversation, and with two fresh tabs on one project
-// the oldest tab claims the earliest birth. Once matched the id sticks and is
-// persisted on the record, so later rounds (and restarts) just follow renames.
-const TITLED_AGENTS = new Set(['claude', 'codex', 'grok', 'droid']);
+// An explicitly resumed tab knows its conversation id. Fresh tabs match on
+// birth, with the oldest tab claiming the earliest conversation. Once matched,
+// the id is persisted so later rounds and restarts can follow native renames.
+const TITLED_AGENTS = new Set(['claude', 'codex', 'grok', 'droid', 'antigravity']);
+const RESTORED_TITLE_WINDOW_MS = 120_000;
+
+function titleMatchStart(tab) {
+  return tab.tmuxCreatedAt === undefined ? tab.bornAt : tab.tmuxCreatedAt;
+}
+
+// Previously untitled Antigravity tabs have the original tmux launch time.
+// Only recover a conversation born close to that time with a single plausible owner.
+function inRestoredTitleWindow(tab, born) {
+  return tab.tmuxCreatedAt > 0 && born >= tab.tmuxCreatedAt
+    && born - tab.tmuxCreatedAt <= RESTORED_TITLE_WINDOW_MS;
+}
+
+function recoverTitleRow(tab, candidates, group) {
+  const [match, another] = candidates.filter((r) => inRestoredTitleWindow(tab, r.born));
+  if (!match || another) return null;
+  return group.some((other) => other !== tab && !other.agentSession
+    && inRestoredTitleWindow(other, match.born)) ? null : match;
+}
 
 async function refreshTitles() {
   const eligible = [...tabs.values()].filter((t) =>
-    t.session && t.cwd && !t.startCmd && t.materialized && TITLED_AGENTS.has(agentFor(t)));
+    t.session && t.cwd && !t.startCmd && TITLED_AGENTS.has(agentFor(t))
+    && (t.materialized || t.tmuxCreatedAt !== undefined));
   const byCwd = new Map();
   for (const t of eligible) {
     if (!byCwd.has(t.cwd)) byCwd.set(t.cwd, []);
@@ -3721,13 +3740,17 @@ async function refreshTitles() {
     try { rows = await window.api.previousSessions(cwd); } catch (_) { continue; }
     if (!Array.isArray(rows) || !rows.length) continue;
     const claimed = new Set([...tabs.values()].map((x) => x.agentSession).filter(Boolean));
-    for (const tab of group.slice().sort((a, b) => (a.bornAt || 0) - (b.bornAt || 0))) {
-      let row = tab.agentSession ? rows.find((r) => r.id === tab.agentSession) : null;
-      if (!row && !tab.agentSession && tab.bornAt) {
-        row = rows
-          .filter((r) => r.agent === agentFor(tab) && !claimed.has(r.id)
-            && r.born && r.born >= tab.bornAt - 5000)
-          .sort((a, b) => a.born - b.born)[0] || null;
+    for (const tab of group.sort((a, b) => (titleMatchStart(a) || 0) - (titleMatchStart(b) || 0))) {
+      if (tabs.get(tab.id) !== tab) continue;
+      const agent = agentFor(tab);
+      let row = tab.agentSession ? rows.find((r) => r.agent === agent && r.id === tab.agentSession) : null;
+      const started = titleMatchStart(tab);
+      if (!tab.agentSession && started) {
+        const candidates = rows.filter((r) => r.agent === agent && !claimed.has(r.id)
+          && r.born && r.born >= started - 5000);
+        row = tab.tmuxCreatedAt === undefined
+          ? candidates.sort((a, b) => a.born - b.born)[0]
+          : recoverTitleRow(tab, candidates, group);
         if (row) {
           tab.agentSession = row.id;
           claimed.add(row.id);
