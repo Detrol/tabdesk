@@ -482,11 +482,18 @@ async function runAntigravityScenario() {
     const ambiguous = [...tabs.values()].find((t) => t.session === 'td-antigravity-ambiguous');
     const ambiguousUntitled = !ambiguous.agentSession && ambiguous.name === 'Antigravity CLI';
 
+    const starts = state.backendStarts;
+    const oldTabCount = tabs.size;
+    window.api.allocateSession = async () => null;
+    const failedStart = await newSession('/fixture', 'antigravity');
+    const blockedUnreservedStart = failedStart === null && tabs.size === oldTabCount
+      && state.backendStarts === starts;
+
     agentList = [{ id: 'shell', label: 'Shell', command: null }];
     const missing = agentFor({ cwd: '/fixture', agent: 'gemini' });
     return {
       fresh, resume, latest, defaults, safeEffort, noQuota, nativeMouse, migrated, missing,
-      rememberedWhileUntitled, freshTitle, persisted, recovered, ambiguousUntitled,
+      rememberedWhileUntitled, freshTitle, persisted, recovered, ambiguousUntitled, blockedUnreservedStart,
     };
   })()`);
 }
@@ -925,6 +932,8 @@ app.whenReady().then(async () => {
     ok('an existing Antigravity tab recovers its title before attaching to tmux',
       antigravity.recovered);
     ok('an existing Antigravity tab leaves an ambiguous title unset', antigravity.ambiguousUntitled);
+    ok('a new Antigravity tab cannot attach to the default session after reservation failure',
+      antigravity.blockedUnreservedStart);
     console.log('== terminal addons ==');
     checkAddonScenario(await runAddonScenario(), await runAddonScenario('claude'));
 

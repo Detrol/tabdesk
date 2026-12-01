@@ -170,6 +170,7 @@
   "run.openSite": "🌐 Open the website",
   "run.openSite.hint": "Opens it in your browser",
   "toast.openProject": "Open a project first",
+  "toast.sessionStartFailed": "Could not open a new session.",
   "toast.noTerminal": "No active terminal to capture",
   "toast.saved": "📷 Saved: {file}",
   "toast.shotFailed": "Could not save screenshot",

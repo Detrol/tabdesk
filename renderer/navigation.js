@@ -41,7 +41,7 @@
 
       try {
         allocation = await allocate();
-        if (!isCurrent(token)) {
+        if (!isCurrent(token) || !allocation?.session) {
           releaseOnce();
           return null;
         }

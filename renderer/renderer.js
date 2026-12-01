@@ -1488,7 +1488,14 @@ async function newSession(cwd, agentId, { projectCwd, resume } = {}) {
     (x) => !x.session && !x.materialized && agentFor(x) === agent);
   const base = sessionLabel(cwd, agent, owner);
   return navigation.runSession(navigationToken, {
-    allocate: () => window.api.allocateSession(cwd, agent, base, basePromised),
+    allocate: async () => {
+      const reservation = await window.api.allocateSession(cwd, agent, base, basePromised)
+        .catch(() => null);
+      if (!reservation?.session && navigation.isCurrent(navigationToken)) {
+        toast(window.t('toast.sessionStartFailed'));
+      }
+      return reservation;
+    },
     // Models don't cross between agents, so ask for this agent's pick rather
     // than reusing whatever the project's default agent is set to. Effort is
     // stored the same way and asked for alongside it.
@@ -1500,7 +1507,7 @@ async function newSession(cwd, agentId, { projectCwd, resume } = {}) {
     release: (allocation) => window.api.releaseSession(allocation.session),
     create: (allocation, [model, effort, autonomy]) => {
       let name = base;
-      if (allocation && allocation.session && allocation.suffix) {
+      if (allocation.suffix) {
         name = `${base} ·${allocation.suffix}`;
       }
       const created = {
@@ -1513,7 +1520,7 @@ async function newSession(cwd, agentId, { projectCwd, resume } = {}) {
       const id = buildTab({ name, cwd, projectCwd: owner, model, effort, autonomy, agent, resume });
       created.id = id;
       const tab = tabs.get(id);
-      if (allocation && allocation.session) tab.session = allocation.session;
+      tab.session = allocation.session;
       if (resume) {
         // Both runtimes carry on in the conversation they were given: Codex
         // under the same id, and Claude appending to the same transcript file.

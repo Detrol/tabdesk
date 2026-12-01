@@ -170,6 +170,7 @@
   "run.openSite": "🌐 Öppna hemsidan",
   "run.openSite.hint": "Öppnar den i din webbläsare",
   "toast.openProject": "Öppna ett projekt först",
+  "toast.sessionStartFailed": "Kunde inte öppna en ny session.",
   "toast.noTerminal": "Ingen aktiv terminal att fånga",
   "toast.saved": "📷 Sparad: {file}",
   "toast.shotFailed": "Kunde inte spara skärmbilden",

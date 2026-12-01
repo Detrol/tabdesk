@@ -75,6 +75,22 @@ test('later navigation during session allocation releases once before loading de
   assert.equal(creates, 0);
 });
 
+test('a failed reservation never prepares or opens a new terminal', async () => {
+  const navigation = Navigation.createNavigation();
+  const effects = [];
+  const result = await navigation.runSession(navigation.next(), {
+    allocate: async () => null,
+    load: async () => { effects.push('load'); },
+    release: () => { effects.push('release'); },
+    create: () => { effects.push('create'); return { id: 'tab' }; },
+    activate: (tab) => tab.id,
+    rollback: () => { effects.push('rollback'); },
+  });
+
+  assert.equal(result, null);
+  assert.deepEqual(effects, []);
+});
+
 test('session detail failure after reservation releases exactly once', async () => {
   assert.equal(typeof Navigation.createNavigation, 'function');
   const navigation = Navigation.createNavigation();
