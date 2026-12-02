@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execFileSync } = require('child_process');
+const { execFile, execFileSync } = require('child_process');
 const { EventEmitter } = require('events');
 const { createProjectFiles } = require('../project-files');
 const {
@@ -14,6 +14,7 @@ const {
   SESSION_RECORD_LIMIT,
   TMUX_ROW_LIMIT,
 } = require('../session-ownership');
+const { isolatedTmuxEnvironment } = require('./tmux-test-environment');
 const TabOrder = require('../renderer/tab-order');
 
 function fixture() {
@@ -132,7 +133,7 @@ test('tmux listing is row-bounded and a timed-out client is killed fail-closed',
     timeoutMs: 15,
     execFile(file, args, options) {
       assert.equal(file, 'tmux');
-      assert.deepEqual(args, ['ls', '-F', '#S\t#{session_created}\t#{pane_current_path}']);
+      assert.deepEqual(args, ['-u', 'ls', '-F', '#S\t#{session_created}\t#{pane_current_path}']);
       assert.equal(options.killSignal, 'SIGKILL');
       assert.equal(options.env.LC_ALL, 'C');
       return {
@@ -158,6 +159,38 @@ test('tmux listing is row-bounded and a timed-out client is killed fail-closed',
   });
   assert.deepEqual(await expiredList({ deadline: 50 }), { known: false, rows: [] });
   assert.equal(expiredSpawns, 0);
+});
+
+test('live tmux listing preserves tab separators and UTF-8 paths under LC_ALL=C', async () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'tabdesk-tmux-list-'));
+  const tmuxRoot = path.join(scratch, 'tmux');
+  const projectDir = path.join(scratch, 'projekt åäö');
+  const socket = path.join(tmuxRoot, `tmux-${process.getuid()}`, 'default');
+  const session = 'td-codex-live-list';
+  const env = isolatedTmuxEnvironment(process.env, tmuxRoot);
+
+  try {
+    fs.mkdirSync(tmuxRoot);
+    fs.mkdirSync(projectDir);
+    const list = createTmuxSessionLister({ execFile, env });
+    assert.deepEqual(await list(), { known: true, rows: [] });
+
+    execFileSync('tmux', ['new-session', '-d', '-s', session, '-c', projectDir], {
+      env,
+      stdio: 'ignore',
+    });
+    const listing = await list();
+    assert.equal(listing.known, true);
+    const row = listing.rows.find((entry) => entry.session === session);
+    assert.ok(row, `expected ${session} in ${JSON.stringify(listing)}`);
+    assert.equal(fs.realpathSync(row.cwd), fs.realpathSync(projectDir));
+    assert.equal(Number.isSafeInteger(row.createdAt) && row.createdAt > 0, true);
+  } finally {
+    try {
+      execFileSync('tmux', ['-S', socket, 'kill-session', '-t', `=${session}`], { stdio: 'ignore' });
+    } catch (_) { /* already closed */ }
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
 });
 
 test('an oversized session registry is quarantined without mutation', () => {

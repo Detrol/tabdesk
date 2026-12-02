@@ -78,7 +78,10 @@ function createTmuxSessionLister({
         finish(classifyTmuxSessionList(error, stdout, stderr));
       };
       try {
-        child = execFile('tmux', ['ls', '-F', '#S\t#{session_created}\t#{pane_current_path}'], {
+        // -u keeps tmux in UTF-8 output mode under LC_ALL=C so tab delimiters
+        // and non-ASCII paths are not sanitized to underscores while stderr
+        // still uses stable C-locale absence diagnostics.
+        child = execFile('tmux', ['-u', 'ls', '-F', '#S\t#{session_created}\t#{pane_current_path}'], {
           env: { ...env, LC_ALL: 'C' },
           maxBuffer,
           killSignal: 'SIGKILL',

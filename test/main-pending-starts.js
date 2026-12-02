@@ -78,7 +78,8 @@ childProcess.execFile = function recordedExecFile(file, args, ...rest) {
   if (file === 'tmux' && Array.isArray(args) && args[0] === 'kill-session') {
     tmuxKills.push(String(args[2] || '').replace(/^=/, ''));
   }
-  if (file === 'tmux' && Array.isArray(args) && args[0] === 'ls') {
+  const tmuxCommand = Array.isArray(args) && args[0] === '-u' ? args[1] : args?.[0];
+  if (file === 'tmux' && tmuxCommand === 'ls') {
     tmuxListCalls += 1;
     if (nextTmuxList) {
       const result = nextTmuxList;
@@ -1172,6 +1173,27 @@ async function run() {
   releaseSessions(sender, plainAllocation?.session);
   tmuxAvailable = true;
   await settle();
+
+  const liveBaseSession = 'td-codex-project-01';
+  startLiveTmux(liveBaseSession);
+  try {
+    const liveAllocation = await sender.executeJavaScript(
+      `window.api.allocateSession(${JSON.stringify(PROJECT_PATHS[0])}, "codex", "Second", false)`);
+    check('allocation succeeds against a live tmux server and skips existing session names',
+      liveAllocation?.session === `${liveBaseSession}-2` && liveAllocation?.suffix === 2
+        && hasRecord(liveAllocation.session),
+      JSON.stringify({ allocation: liveAllocation, records: records().map((row) => row.session) }));
+    releaseSessions(sender, liveAllocation?.session);
+    await settle();
+  } finally {
+    try {
+      childProcess.execFileSync('tmux', ['kill-session', '-t', `=${liveBaseSession}`], {
+        env: process.env,
+        stdio: 'ignore',
+      });
+    } catch (_) { /* already closed */ }
+    liveTmuxSessions.delete(liveBaseSession);
+  }
 
   delayOwnership = true;
   console.log('== pending terminal starts ==');
