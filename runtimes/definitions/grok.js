@@ -1,11 +1,18 @@
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
+const toml = require('smol-toml');
 const kit = require('../kit');
 const quotaKit = require('../quota-kit');
 const sessionsKit = require('../sessions-kit');
 
 const GROK_MAX_FILES = 40;
+
+function readTomlConfig(file) {
+  const text = kit.readText(file);
+  if (text == null || !text.trim()) return {};
+  return toml.parse(text);
+}
 
 const EFFORT_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const EFFORT_CHOICES = [kit.DEFAULT_CHOICE, ...EFFORT_LEVELS.map((id) => kit.optionChoice(id))];
@@ -399,4 +406,83 @@ module.exports = {
       apply: (value) => ({ args: ['--reasoning-effort', value] }),
     },
   ],
+  extensions: {
+    envVars: ['GROK_HOME'],
+    skills: {
+      globalRoot: (ctx) => path.join(homeDir(ctx), 'skills'),
+      projectRoot: (_ctx, projectPath) => path.join(projectPath, '.grok', 'skills'),
+      sharedScopes: ['global', 'project'],
+      sharedLinkScopes: [],
+      extraRoots(ctx, { projectAncestors = [], homeDirOf, readToml, warn } = {}) {
+        const roots = [];
+        const claudeHome = typeof homeDirOf === 'function' ? homeDirOf('claude') : null;
+        if (claudeHome) {
+          roots.push({
+            path: path.join(claudeHome, 'skills'),
+            scope: 'global',
+            source: 'claude',
+          });
+        }
+        for (const base of projectAncestors) {
+          roots.push({
+            path: path.join(base, '.claude', 'skills'),
+            scope: 'project',
+            source: 'claude',
+          });
+        }
+        try {
+          const tomlFile = configFile(ctx);
+          const parsed =
+            typeof readToml === 'function' ? readToml(tomlFile) : readTomlConfig(tomlFile);
+          const extra = parsed && parsed.skills && parsed.skills.paths;
+          if (Array.isArray(extra)) {
+            const home = path.resolve(ctx.homeDir);
+            for (const value of extra) {
+              if (typeof value !== 'string' || !value.trim()) continue;
+              const expanded = value.replace(/^~(?=$|[\\/])/, home);
+              const resolved = path.resolve(expanded);
+              const isSkillFile = path.basename(resolved) === 'SKILL.md';
+              roots.push({
+                path: isSkillFile ? path.dirname(resolved) : resolved,
+                scope: 'global',
+                source: 'grok',
+                managed: false,
+                extra: true,
+                skillFile: isSkillFile ? resolved : null,
+              });
+            }
+          }
+        } catch (error) {
+          if (typeof warn === 'function') {
+            warn(`Grok skill paths were not read: ${error.message}`);
+          }
+        }
+        return roots;
+      },
+      nativeToggle: false,
+    },
+    plugins: {
+      driver: 'cli',
+      scopes: ['global', 'project'],
+      installScopes: ['global'],
+      installScopeError: 'Grok installs are user-scoped; project installation is not supported',
+      requiresTrust: true,
+      toggleSupported: true,
+      previewArgs: ['plugin', 'list', '--available', '--json'],
+      manifestFiles: ['.grok-plugin/plugin.json', '.claude-plugin/plugin.json', 'plugin.json'],
+      roots: (ctx, scope, projectPath) =>
+        scope === 'global'
+          ? [
+              path.join(homeDir(ctx), 'plugins'),
+              path.join(homeDir(ctx), 'installed-plugins'),
+              path.join(path.resolve(ctx.homeDir), '.claude', 'plugins'),
+            ]
+          : projectPath
+            ? [
+                path.join(projectPath, '.grok', 'plugins'),
+                path.join(projectPath, '.claude', 'plugins'),
+              ]
+            : [],
+    },
+  },
 };

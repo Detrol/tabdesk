@@ -189,6 +189,41 @@ function capabilitiesOf(def) {
   };
 }
 
+function extensionsDescriptorOf(def) {
+  if (!def || !def.extensions) return null;
+  const skillsSpec = def.extensions.skills || null;
+  const pluginsSpec = def.extensions.plugins || null;
+  const skillsScopes = [];
+  if (skillsSpec) {
+    if (skillsSpec.globalRoot || skillsSpec.global) skillsScopes.push('global');
+    if (skillsSpec.projectRoot || skillsSpec.project) skillsScopes.push('project');
+  }
+  const pluginsScopes =
+    pluginsSpec && Array.isArray(pluginsSpec.scopes) ? [...pluginsSpec.scopes] : [];
+  const pluginsInstallScopes =
+    pluginsSpec && Array.isArray(pluginsSpec.installScopes)
+      ? [...pluginsSpec.installScopes]
+      : [...pluginsScopes];
+  return {
+    skills: skillsSpec
+      ? {
+          scopes: skillsScopes,
+          sharedScopes: Array.isArray(skillsSpec.sharedScopes) ? [...skillsSpec.sharedScopes] : [],
+          nativeToggle: Boolean(skillsSpec.nativeToggle),
+        }
+      : null,
+    plugins: pluginsSpec
+      ? {
+          driver: pluginsSpec.driver || 'cli',
+          scopes: pluginsScopes,
+          installScopes: pluginsInstallScopes,
+          requiresTrust: Boolean(pluginsSpec.requiresTrust),
+          toggleSupported: Boolean(pluginsSpec.toggleSupported),
+        }
+      : null,
+  };
+}
+
 function normalizeLegacyRuntimeId(id) {
   if (id === 'gemini') return 'antigravity';
   if (id === 'shell') return null;
@@ -474,6 +509,7 @@ function createAgentRuntimes(options = {}) {
         dedupeRedraws: Boolean(tui.dedupeRedraws),
         askingTitlePattern,
       },
+      extensions: extensionsDescriptorOf(def),
     };
   }
 
@@ -1155,6 +1191,163 @@ function createAgentRuntimes(options = {}) {
     emit,
   });
 
+  function collectIsolatedEnvVars() {
+    const vars = new Set();
+    for (const def of definitions) {
+      const list = def.extensions && def.extensions.envVars;
+      if (Array.isArray(list)) {
+        for (const key of list) {
+          if (typeof key === 'string' && key) vars.add(key);
+        }
+      }
+    }
+    return [...vars];
+  }
+
+  function compileSkillDriver(skillsSpec, resolvedHome, runtimeCtx) {
+    if (!skillsSpec) return null;
+    const globalFn = skillsSpec.globalRoot || skillsSpec.global;
+    const projectFn = skillsSpec.projectRoot || skillsSpec.project;
+    const globalRoot =
+      typeof globalFn === 'function'
+        ? globalFn(runtimeCtx)
+        : typeof globalFn === 'string'
+          ? path.resolve(globalFn)
+          : null;
+    const trustedHomes = [];
+    if (resolvedHome) trustedHomes.push(path.resolve(resolvedHome));
+    if (typeof skillsSpec.trustedHomes === 'function') {
+      for (const h of skillsSpec.trustedHomes(runtimeCtx) || []) {
+        if (h) trustedHomes.push(path.resolve(h));
+      }
+    }
+    return {
+      globalRoot,
+      projectRoot: (projectPath) =>
+        projectPath && typeof projectFn === 'function' ? projectFn(runtimeCtx, projectPath) : null,
+      skipNames: Array.isArray(skillsSpec.skipNames) ? [...skillsSpec.skipNames] : [],
+      sharedScopes: Array.isArray(skillsSpec.sharedScopes) ? [...skillsSpec.sharedScopes] : [],
+      sharedLinkScopes: Array.isArray(skillsSpec.sharedLinkScopes)
+        ? [...skillsSpec.sharedLinkScopes]
+        : [],
+      extraRoots:
+        typeof skillsSpec.extraRoots === 'function'
+          ? (opts) => skillsSpec.extraRoots(runtimeCtx, opts)
+          : () => [],
+      nativeToggle: Boolean(skillsSpec.nativeToggle),
+      toggleDriver: skillsSpec.toggleDriver || null,
+      matchByName: Boolean(skillsSpec.matchByName),
+      configFiles:
+        typeof skillsSpec.configFiles === 'function'
+          ? (ancestors) => skillsSpec.configFiles(runtimeCtx, ancestors)
+          : () => [],
+      writeTarget:
+        typeof skillsSpec.writeTarget === 'function'
+          ? (projectPath, opts) => skillsSpec.writeTarget(runtimeCtx, projectPath, opts)
+          : () => null,
+      readInlineStatus:
+        typeof skillsSpec.readInlineStatus === 'function'
+          ? (name) => skillsSpec.readInlineStatus(runtimeCtx, name)
+          : null,
+      readSkillEnabled: skillsSpec.readSkillEnabled || null,
+      applySkillEnabled: skillsSpec.applySkillEnabled || null,
+      trustedHomes,
+    };
+  }
+
+  function compilePluginDriver(def, pluginsSpec, runtimeCtx) {
+    if (!pluginsSpec) return null;
+    const scopes = Array.isArray(pluginsSpec.scopes) ? [...pluginsSpec.scopes] : [];
+    const installScopes = Array.isArray(pluginsSpec.installScopes)
+      ? [...pluginsSpec.installScopes]
+      : [...scopes];
+    return {
+      driver: pluginsSpec.driver || 'cli',
+      bin: pluginsSpec.bin || def.bin,
+      scopes,
+      installScopes,
+      installScopeError: pluginsSpec.installScopeError || null,
+      requiresTrust: Boolean(pluginsSpec.requiresTrust),
+      toggleSupported: Boolean(pluginsSpec.toggleSupported),
+      installableWithoutCatalogue: Boolean(pluginsSpec.installableWithoutCatalogue),
+      previewArgs: Array.isArray(pluginsSpec.previewArgs) ? [...pluginsSpec.previewArgs] : null,
+      manifestFiles: Array.isArray(pluginsSpec.manifestFiles) ? [...pluginsSpec.manifestFiles] : [],
+      roots:
+        typeof pluginsSpec.roots === 'function'
+          ? (scope, projectPath) => pluginsSpec.roots(runtimeCtx, scope, projectPath)
+          : () => [],
+      configSources:
+        typeof pluginsSpec.configSources === 'function'
+          ? (ancestors) => pluginsSpec.configSources(runtimeCtx, ancestors)
+          : null,
+      configDir:
+        typeof pluginsSpec.configDir === 'function'
+          ? () => pluginsSpec.configDir(runtimeCtx)
+          : null,
+      inlineEnvVar: pluginsSpec.inlineEnvVar || null,
+    };
+  }
+
+  function extensionContext(overrides = {}) {
+    const effectiveHome = overrides.homeDir
+      ? path.resolve(overrides.homeDir)
+      : overrides.home
+        ? path.resolve(overrides.home)
+        : homeDir;
+    const effectiveEnv = overrides.env ? { ...env, ...overrides.env } : env;
+    const runtimeCtx =
+      effectiveHome === homeDir && effectiveEnv === env
+        ? ctx
+        : { ...ctx, homeDir: effectiveHome, env: effectiveEnv };
+    const installed = installedDefinitions();
+    const installedIds = new Set(installed.map((d) => d.id));
+    const drivers = definitions
+      .filter((def) => Boolean(def.extensions))
+      .map((def) => {
+        const resolvedHome = resolveDefinitionHome(def, runtimeCtx);
+        return {
+          id: def.id,
+          label: def.label,
+          bin: def.bin,
+          installed: installedIds.has(def.id),
+          homeDir: resolvedHome,
+          capabilities: capabilitiesOf(def),
+          descriptor: descriptorOf(def, installedIds.has(def.id)),
+          envVars: Array.isArray(def.extensions.envVars) ? [...def.extensions.envVars] : [],
+          pluginUnavailableWarning: def.extensions.pluginUnavailableWarning || null,
+          skills: compileSkillDriver(def.extensions.skills, resolvedHome, runtimeCtx),
+          plugins: compilePluginDriver(def, def.extensions.plugins, runtimeCtx),
+        };
+      });
+    const driverMap = new Map(drivers.map((d) => [d.id, d]));
+
+    const trustedHomes = new Set([effectiveHome]);
+    for (const def of definitions) {
+      const h = resolveDefinitionHome(def, runtimeCtx);
+      if (h) trustedHomes.add(path.resolve(h));
+    }
+    for (const d of drivers) {
+      if (d.skills && Array.isArray(d.skills.trustedHomes)) {
+        for (const h of d.skills.trustedHomes) trustedHomes.add(path.resolve(h));
+      }
+    }
+
+    return {
+      homeDir: effectiveHome,
+      env: effectiveEnv,
+      installedAgents: installed.map((def) => descriptorOf(def, true)),
+      descriptorById: (id) => {
+        const def = byId.get(id);
+        return def ? descriptorOf(def, installedIds.has(def.id)) : null;
+      },
+      drivers,
+      driverById: (id) => driverMap.get(id) || null,
+      homeDirOf: (id) => resolveDefinitionHome(byId.get(id), runtimeCtx),
+      trustedHomeRoots: () => [...trustedHomes],
+      isolatedEnvVars: collectIsolatedEnvVars(),
+    };
+  }
+
   function extensionDrivers() {
     const installedIds = new Set(installedDefinitions().map((d) => d.id));
     return definitions
@@ -1162,8 +1355,12 @@ function createAgentRuntimes(options = {}) {
       .map((def) => ({
         id: def.id,
         label: def.label,
+        bin: def.bin,
         installed: installedIds.has(def.id),
         homeDir: resolveDefinitionHome(def, ctx),
+        capabilities: capabilitiesOf(def),
+        envVars: Array.isArray(def.extensions.envVars) ? [...def.extensions.envVars] : [],
+        pluginUnavailableWarning: def.extensions.pluginUnavailableWarning || null,
         skills: def.extensions.skills || null,
         plugins: def.extensions.plugins || null,
       }));
@@ -1211,6 +1408,7 @@ function createAgentRuntimes(options = {}) {
     getStats,
     portable,
     extensionDrivers,
+    extensionContext,
     onPath: (bin) => kit.onPath(bin, env.PATH),
     homeDirOf: (runtimeId) => resolveDefinitionHome(byId.get(runtimeId), ctx),
     globalInstructionPathOf: (runtimeId) => resolveGlobalInstructionPath(byId.get(runtimeId), ctx),
