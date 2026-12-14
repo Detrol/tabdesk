@@ -2,6 +2,7 @@ const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const kit = require('../kit');
+const quotaKit = require('../quota-kit');
 const sessionsKit = require('../sessions-kit');
 
 const GROK_MAX_FILES = 40;
@@ -15,6 +16,94 @@ function homeDir(ctx) {
 
 function configFile(ctx) {
   return path.join(homeDir(ctx), 'config.toml');
+}
+
+async function discoverModels(ctx) {
+  const cacheKey = `grok:model:${homeDir(ctx)}`;
+  const hit = ctx.choiceCache.get(cacheKey, ctx.clock);
+  if (hit) return hit;
+
+  const res = await ctx.execCli('grok', ['models'], { timeout: 8000 });
+  const models =
+    res.ok && res.stdout ? kit.parseBulletModels(res.stdout).map((id) => kit.optionChoice(id)) : [];
+  const choices = [kit.DEFAULT_MODEL_CHOICE, ...models];
+  return ctx.choiceCache.set(cacheKey, choices, ctx.clock);
+}
+
+async function parseGrokUpdatesUsage(file, dayKey) {
+  const days = {};
+  let activeRole = null;
+  let assistantTurns = 0;
+
+  await quotaKit.streamJsonLines(file, (line) => {
+    if (!line.startsWith('{')) return;
+    let rec;
+    try {
+      rec = JSON.parse(line);
+    } catch (_) {
+      return;
+    }
+    const update = rec && rec.params && rec.params.update;
+    if (!update || typeof update !== 'object') return;
+    if (update.sessionUpdate === 'agent_message_chunk') {
+      if (activeRole !== 'assistant') {
+        activeRole = 'assistant';
+        assistantTurns += 1;
+      }
+    } else if (
+      update.sessionUpdate === 'user_message_chunk' ||
+      update.sessionUpdate === 'tool_call'
+    ) {
+      activeRole = update.sessionUpdate === 'user_message_chunk' ? 'user' : null;
+    }
+  });
+
+  if (dayKey) {
+    quotaKit.addDayBucket(days, dayKey, 0, assistantTurns, 1);
+  }
+  return days;
+}
+
+async function collectGrokLocalUsage(ctx, fileCache) {
+  const sessionsDir = path.join(homeDir(ctx), 'sessions');
+  const summaryFiles = quotaKit.walkFiles(sessionsDir, (_full, name) => name === 'summary.json');
+  const combined = {};
+  const fallbackMs = kit.nowOf(ctx.clock);
+
+  for (const summaryFile of summaryFiles) {
+    const summary = kit.readJson(summaryFile);
+    if (!summary || typeof summary !== 'object') continue;
+    if (summary.session_kind === 'subagent') continue;
+
+    let sumStat = null;
+    try {
+      sumStat = fs.statSync(summaryFile);
+    } catch (_) {
+      sumStat = null;
+    }
+    const ts = quotaKit.normalizeTimestampMs(
+      summary.updated_at || summary.last_active_at || summary.created_at,
+      (sumStat && sumStat.mtimeMs) || fallbackMs,
+    );
+    const dayKey = quotaKit.localDay(ts);
+    const updatesFile = path.join(path.dirname(summaryFile), 'updates.jsonl');
+
+    let upStat = null;
+    try {
+      upStat = fs.statSync(updatesFile);
+    } catch (_) {
+      upStat = null;
+    }
+    if (upStat && upStat.isFile()) {
+      const days = await fileCache.read(updatesFile, upStat, () =>
+        parseGrokUpdatesUsage(updatesFile, dayKey),
+      );
+      quotaKit.mergeDayMaps(combined, days);
+    } else if (dayKey) {
+      quotaKit.addDayBucket(combined, dayKey, 0, 0, 1);
+    }
+  }
+  return combined;
 }
 
 function sessionsRoot(ctx) {
@@ -246,18 +335,6 @@ async function extractGrokFileLinks(ctx, { cwd, projectPath, sessionId }) {
   return sessionsKit.mergeLinkMaps(dirs.map(extractGrokLinksFromDir));
 }
 
-async function discoverModels(ctx) {
-  const cacheKey = `grok:model:${homeDir(ctx)}`;
-  const hit = ctx.choiceCache.get(cacheKey, ctx.clock);
-  if (hit) return hit;
-
-  const res = await ctx.execCli('grok', ['models'], { timeout: 8000 });
-  const models =
-    res.ok && res.stdout ? kit.parseBulletModels(res.stdout).map((id) => kit.optionChoice(id)) : [];
-  const choices = [kit.DEFAULT_MODEL_CHOICE, ...models];
-  return ctx.choiceCache.set(cacheKey, choices, ctx.clock);
-}
-
 module.exports = {
   id: 'grok',
   label: 'Grok',
@@ -283,6 +360,9 @@ module.exports = {
     list: listGrokSessions,
     readTranscript: readGrokTranscript,
     extractFileLinks: extractGrokFileLinks,
+  },
+  localUsage: {
+    collect: collectGrokLocalUsage,
   },
   options: [
     {

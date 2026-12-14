@@ -297,11 +297,19 @@
           <label data-i18n="settings.stats.usage">Usage across all projects</label>
           <dl class="st-stats" id="st-stats">
             <div><dt data-i18n="settings.stats.total">Total</dt><dd id="st-total">–</dd></div>
+            <div><dt data-i18n="settings.stats.week">Last 7 days</dt><dd id="st-week">–</dd></div>
             <div><dt data-i18n="settings.stats.msgs">Messages today</dt><dd id="st-msgs">–</dd></div>
             <div><dt data-i18n="settings.stats.span">Measured over</dt><dd id="st-span">–</dd></div>
           </dl>
           <p class="st-hint" data-i18n="settings.stats.hint">
-            Counted from the transcripts under ~/.claude/projects. Nothing leaves this machine to produce them.
+            Counted from local transcripts and session databases on this machine. Nothing is sent over the network.
+          </p>
+        </div>
+        <div class="st-field">
+          <label data-i18n="settings.stats.byRuntime">By runtime</label>
+          <dl class="st-stats" id="st-by-runtime"></dl>
+          <p class="st-hint hidden" id="st-by-runtime-empty" data-i18n="settings.stats.empty">
+            No local usage found yet.
           </p>
         </div>
       </section>

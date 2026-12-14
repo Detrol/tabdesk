@@ -2,9 +2,28 @@ const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const kit = require('../kit');
+const quotaKit = require('../quota-kit');
 const sessionsKit = require('../sessions-kit');
 
 const CLAUDE_MAX_FILES = 40;
+
+const CLAUDE_API_DEFAULT = 'https://api.anthropic.com/api/oauth';
+const CLAUDE_BETA = 'oauth-2025-04-20';
+const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const CURRENCY_RE = /^[A-Z]{3}$/;
+
+const CLAUDE_KIND_MAP = {
+  session: 'session',
+  weekly_all: 'week',
+  weekly_scoped: 'scoped',
+};
+
+const CLAUDE_LEGACY_FIELDS = [
+  ['session', 'five_hour', null],
+  ['week', 'seven_day', null],
+  ['scoped', 'seven_day_opus', 'Opus'],
+  ['scoped', 'seven_day_sonnet', 'Sonnet'],
+];
 
 const MODELS = [
   kit.DEFAULT_MODEL_CHOICE,
@@ -30,6 +49,191 @@ function homeDir(ctx) {
 
 function settingsFile(ctx) {
   return path.join(homeDir(ctx), 'settings.json');
+}
+
+function readOAuthToken(ctx) {
+  const fromEnv = ctx && ctx.env && ctx.env.CLAUDE_CODE_OAUTH_TOKEN;
+  if (typeof fromEnv === 'string' && fromEnv) return fromEnv;
+  const creds = kit.readJson(path.join(homeDir(ctx), '.credentials.json'));
+  if (!creds || typeof creds !== 'object') return null;
+
+  const known = creds.claudeAiOauth && creds.claudeAiOauth.accessToken;
+  if (typeof known === 'string' && known) return known;
+
+  const seen = new Set();
+  const walk = (node) => {
+    if (!node || typeof node !== 'object' || seen.has(node)) return null;
+    seen.add(node);
+    for (const [key, val] of Object.entries(node)) {
+      if (typeof val === 'string' && val && /access/i.test(key) && /token/i.test(key)) return val;
+      const hit = walk(val);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  return walk(creds);
+}
+
+function scopeLabel(entry) {
+  const model = entry && entry.scope && entry.scope.model;
+  const name = model && (model.display_name || model.id);
+  return typeof name === 'string' && name ? name : null;
+}
+
+function normalizeClaudeQuota(body, prepaid = null) {
+  const data = body && typeof body === 'object' ? body : {};
+  const windows = {};
+
+  if (Array.isArray(data.limits) && data.limits.length > 0) {
+    for (const entry of data.limits) {
+      if (!entry || typeof entry !== 'object') continue;
+      const key = CLAUDE_KIND_MAP[entry.kind];
+      if (!key || windows[key]) continue;
+      const pct = quotaKit.toPct(entry.percent);
+      if (pct === null) continue;
+      windows[key] = {
+        pct,
+        resetsAt: quotaKit.toReset(entry.resets_at),
+        severity: typeof entry.severity === 'string' ? entry.severity : null,
+        label: key === 'scoped' ? scopeLabel(entry) : null,
+      };
+    }
+  } else {
+    for (const [key, field, label] of CLAUDE_LEGACY_FIELDS) {
+      if (windows[key]) continue;
+      const entry = data[field];
+      if (!entry || typeof entry !== 'object') continue;
+      const pct = quotaKit.toPct(entry.utilization);
+      if (pct === null) continue;
+      windows[key] = {
+        pct,
+        resetsAt: quotaKit.toReset(entry.resets_at),
+        severity: null,
+        label,
+      };
+    }
+  }
+
+  // Prepaid wallet balance is in cents; extra_usage.monthly_limit is a spending cap and ignored.
+  if (
+    prepaid &&
+    typeof prepaid.amount === 'number' &&
+    Number.isFinite(prepaid.amount) &&
+    prepaid.amount >= 0 &&
+    typeof prepaid.currency === 'string' &&
+    CURRENCY_RE.test(prepaid.currency)
+  ) {
+    windows.credits = { balance: prepaid.amount / 100, currency: prepaid.currency };
+  }
+
+  return Object.keys(windows).length > 0 ? windows : null;
+}
+
+async function fetchPrepaidCredits(ctx, apiBase, headers) {
+  const profile = await quotaKit.safeFetchJson(ctx, `${apiBase}/profile`, {
+    headers,
+    timeout: 5000,
+    redirect: 'error',
+  });
+  if (!profile.ok) return null;
+  const org = profile.data && profile.data.organization && profile.data.organization.uuid;
+  if (typeof org !== 'string' || !UUID_RE.test(org)) return null;
+  const wallet = await quotaKit.safeFetchJson(
+    ctx,
+    `${apiBase}/organizations/${org}/prepaid/credits`,
+    {
+      headers: {
+        ...headers,
+        'x-organization-uuid': org,
+        'anthropic-version': '2023-06-01',
+      },
+      timeout: 5000,
+      redirect: 'error',
+    },
+  );
+  return wallet.ok ? wallet.data : null;
+}
+
+async function fetchClaudeQuota(ctx) {
+  const token = readOAuthToken(ctx);
+  if (!token) return { ok: false, reason: 'no-token' };
+
+  const apiBase = ((ctx.env && ctx.env.CLAUDE_OAUTH_API_BASE) || CLAUDE_API_DEFAULT).replace(
+    /\/+$/,
+    '',
+  );
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    'anthropic-beta': CLAUDE_BETA,
+    'Content-Type': 'application/json',
+  };
+
+  const creditsPromise = fetchPrepaidCredits(ctx, apiBase, headers);
+  const usageRes = await quotaKit.safeFetchJson(ctx, `${apiBase}/usage`, {
+    headers,
+    timeout: 15000,
+  });
+  if (!usageRes.ok) {
+    creditsPromise.catch(() => null);
+    return { ok: false, reason: usageRes.reason };
+  }
+  const prepaid = await creditsPromise.catch(() => null);
+  const windows = normalizeClaudeQuota(usageRes.data, prepaid);
+  if (!windows) {
+    return { ok: false, reason: 'shape', keys: Object.keys(usageRes.data || {}) };
+  }
+  return { ok: true, ...windows };
+}
+
+async function parseClaudeUsageFile(file, fallbackMs) {
+  const days = {};
+  let sessionDay = null;
+  await quotaKit.streamJsonLines(file, (line) => {
+    if (!line.includes('input_tokens')) return;
+    let rec;
+    try {
+      rec = JSON.parse(line);
+    } catch (_) {
+      return;
+    }
+    const msg = rec && rec.message ? rec.message : {};
+    const u = msg.usage || (rec && rec.usage);
+    if (!u || typeof u.input_tokens !== 'number') return;
+
+    const tokens =
+      (u.input_tokens || 0) +
+      (u.output_tokens || 0) +
+      (u.cache_creation_input_tokens || 0) +
+      (u.cache_read_input_tokens || 0);
+    const ts = quotaKit.normalizeTimestampMs(rec.timestamp, fallbackMs);
+    const dayKey = quotaKit.localDay(ts);
+    if (!dayKey) return;
+    quotaKit.addDayBucket(days, dayKey, tokens, 1, 0);
+    if (!sessionDay) sessionDay = dayKey;
+  });
+  if (sessionDay) quotaKit.addDayBucket(days, sessionDay, 0, 0, 1);
+  return days;
+}
+
+async function collectClaudeLocalUsage(ctx, fileCache) {
+  const projectsDir = path.join(homeDir(ctx), 'projects');
+  const files = quotaKit.walkFiles(projectsDir, (_full, name) => name.endsWith('.jsonl'));
+  const combined = {};
+  const fallbackMs = kit.nowOf(ctx.clock);
+
+  for (const file of files) {
+    let st;
+    try {
+      st = fs.statSync(file);
+    } catch (_) {
+      continue;
+    }
+    const days = await fileCache.read(file, st, () =>
+      parseClaudeUsageFile(file, st.mtimeMs || fallbackMs),
+    );
+    quotaKit.mergeDayMaps(combined, days);
+  }
+  return combined;
 }
 
 function projectsRoot(ctx) {
@@ -140,8 +344,9 @@ function readClaudeTranscript(ctx, { cwd, sessionId }) {
     if (rec.type !== 'user' && rec.type !== 'assistant') continue;
     const body = sessionsKit.contentBlocksToText(rec.message && rec.message.content).trim();
     if (!body) continue;
-    if (rec.type === 'user' && /^<(local-command|command-name|system-reminder)/.test(body))
+    if (rec.type === 'user' && /^<(local-command|command-name|system-reminder)/.test(body)) {
       continue;
+    }
     out.push(rec.type === 'user' ? `\n› ${body}\n` : body);
   }
   return out.length ? out.join('\n') : null;
@@ -225,6 +430,13 @@ module.exports = {
     list: listClaudeSessions,
     readTranscript: readClaudeTranscript,
     extractFileLinks: extractClaudeFileLinks,
+  },
+  quota: {
+    fingerprint: (ctx) => quotaKit.fingerprintOf(readOAuthToken(ctx)),
+    fetch: fetchClaudeQuota,
+  },
+  localUsage: {
+    collect: collectClaudeLocalUsage,
   },
   options: [
     {

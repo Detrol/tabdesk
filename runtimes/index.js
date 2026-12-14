@@ -5,6 +5,8 @@ const path = require('path');
 const { execFile } = require('child_process');
 const kit = require('./kit');
 const sessionsKit = require('./sessions-kit');
+const quotaKit = require('./quota-kit');
+const statsWorker = require('./stats-worker');
 
 const ASKING_BULLET = /^[ \t]{0,4}[●•][ \t]+\S/;
 const ASKING_WRAP = /^[ \t]{2,}\S/;
@@ -125,12 +127,6 @@ function createDefaultFetchJson() {
     } catch (error) {
       return { ok: false, status: 0, data: null, error };
     }
-  };
-}
-
-function createDefaultReadKeyring() {
-  return async function defaultReadKeyring() {
-    return { ok: false, reason: 'keyring-locked', secret: null };
   };
 }
 
@@ -281,9 +277,9 @@ function emptyStatsPayload() {
   return {
     today: { tokens: 0, msgs: 0 },
     week: { tokens: 0, msgs: 0 },
-    total: { tokens: 0, msgs: 0, days: 0 },
-    peakDay: null,
-    peakWeek: null,
+    total: { tokens: 0, msgs: 0, sessions: 0, days: 0 },
+    peakDay: 0,
+    peakWeek: 0,
     byRuntime: {},
   };
 }
@@ -304,7 +300,7 @@ function createAgentRuntimes(options = {}) {
   const clock = rawPorts.clock || { now: () => Date.now() };
   const execCli = wrapExecCli(rawPorts.execCli, () => env);
   const fetchJson = rawPorts.fetchJson || createDefaultFetchJson();
-  const readKeyring = rawPorts.readKeyring || createDefaultReadKeyring();
+  const readKeyring = quotaKit.wrapReadKeyring(rawPorts.readKeyring, () => env, homeDir);
   const watchFile = rawPorts.watchFile || createDefaultWatchFile();
 
   const choiceCache = kit.createChoiceCache();
@@ -1106,12 +1102,20 @@ function createAgentRuntimes(options = {}) {
       (def) => def.localUsage && typeof def.localUsage.collect === 'function',
     );
     if (withLocalUsage.length === 0) return emptyStatsPayload();
-    const aggregate = emptyStatsPayload();
-    for (const def of withLocalUsage) {
-      const part = await Promise.resolve(def.localUsage.collect(ctx)).catch(() => null);
-      if (part) aggregate.byRuntime[def.id] = part;
+    const nowMs = kit.nowOf(clock);
+    const hasCustomDefs = Array.isArray(options.definitions);
+    const hasCustomExecCli = typeof rawPorts.execCli === 'function';
+    if (!hasCustomDefs && !hasCustomExecCli) {
+      return statsWorker.runStatsWorker({ homeDir, userDataDir, env, nowMs });
     }
-    return aggregate;
+    return statsWorker.collectAllStats({
+      homeDir,
+      userDataDir,
+      env,
+      nowMs,
+      execCli,
+      definitions,
+    });
   }
 
   const portable = {

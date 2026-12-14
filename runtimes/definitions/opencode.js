@@ -1,5 +1,7 @@
+const fs = require('fs');
 const path = require('path');
 const kit = require('../kit');
+const quotaKit = require('../quota-kit');
 const sessionsKit = require('../sessions-kit');
 
 function configDir(ctx) {
@@ -22,6 +24,107 @@ function configFile(ctx) {
 function dataDir(ctx) {
   const xdgData = kit.resolveEnvDir(ctx, 'XDG_DATA_HOME', '.local', 'share');
   return path.join(xdgData, 'opencode');
+}
+
+async function discoverModels(ctx) {
+  const cacheKey = `opencode:model:${configDir(ctx)}`;
+  const hit = ctx.choiceCache.get(cacheKey, ctx.clock);
+  if (hit) return hit;
+
+  const res = await ctx.execCli('opencode', ['models'], { timeout: 8000 });
+  const models =
+    res.ok && res.stdout
+      ? String(res.stdout)
+          .split('\n')
+          .map((line) => line.trim())
+          .filter((line) => line && kit.SAFE_ID.test(line))
+          .map((id) => kit.optionChoice(id))
+      : [];
+  const choices = [kit.DEFAULT_MODEL_CHOICE, ...models];
+  return ctx.choiceCache.set(cacheKey, choices, ctx.clock);
+}
+
+async function collectOpencodeLocalUsage(ctx, fileCache) {
+  const dbFile = path.join(dataDir(ctx), 'opencode.db');
+  let st = null;
+  try {
+    st = fs.statSync(dbFile);
+  } catch (_) {
+    st = null;
+  }
+  if (!st || !st.isFile()) return {};
+
+  const fallbackMs = kit.nowOf(ctx.clock);
+  const walSig = fileCache.walSignature(dbFile);
+  return fileCache.read(
+    `${dbFile}#usage`,
+    { mtimeMs: `${st.mtimeMs}|${walSig}`, size: st.size },
+    async () => {
+      const days = {};
+      const sessCols = await kit.sqliteQuery(ctx, 'PRAGMA table_info(session);', dbFile);
+      if (!Array.isArray(sessCols) || sessCols.length === 0) return days;
+      const colNames = new Set(sessCols.map((c) => c && c.name).filter(Boolean));
+      const tokenCols = [
+        'tokens_input',
+        'tokens_output',
+        'tokens_reasoning',
+        'tokens_cache_read',
+        'tokens_cache_write',
+      ].filter((col) => colNames.has(col));
+      const selectCols = ['id', 'time_created', 'time_updated', ...tokenCols].filter((col) =>
+        colNames.has(col),
+      );
+      if (selectCols.length === 0) return days;
+
+      const sessions = await kit.sqliteQuery(
+        ctx,
+        `SELECT ${selectCols.join(', ')} FROM session;`,
+        dbFile,
+      );
+      if (!Array.isArray(sessions) || sessions.length === 0) return days;
+
+      // Check optional message table for exact message counts
+      const msgCols = await kit.sqliteQuery(ctx, 'PRAGMA table_info(message);', dbFile);
+      const msgColNames = new Set(
+        Array.isArray(msgCols) ? msgCols.map((c) => c && c.name).filter(Boolean) : [],
+      );
+      let msgRows = null;
+      if (msgColNames.has('id')) {
+        const msgSelect = ['id', 'time_created'].filter((c) => msgColNames.has(c));
+        msgRows = await kit.sqliteQuery(
+          ctx,
+          `SELECT ${msgSelect.join(', ')} FROM message;`,
+          dbFile,
+        );
+      }
+      const hasMessageRows = Array.isArray(msgRows) && msgRows.length > 0;
+
+      for (const row of sessions) {
+        if (!row || typeof row !== 'object') continue;
+        let tokens = 0;
+        for (const col of tokenCols) {
+          tokens += Math.max(0, Number(row[col]) || 0);
+        }
+        const ts = quotaKit.normalizeTimestampMs(
+          row.time_updated || row.time_created,
+          st.mtimeMs || fallbackMs,
+        );
+        const dayKey = quotaKit.localDay(ts);
+        quotaKit.addDayBucket(days, dayKey, tokens, hasMessageRows ? 0 : 1, 1);
+      }
+
+      if (hasMessageRows) {
+        for (const msg of msgRows) {
+          if (!msg || typeof msg !== 'object') continue;
+          const ts = quotaKit.normalizeTimestampMs(msg.time_created, st.mtimeMs || fallbackMs);
+          const dayKey = quotaKit.localDay(ts);
+          quotaKit.addDayBucket(days, dayKey, 0, 1, 0);
+        }
+      }
+
+      return days;
+    },
+  );
 }
 
 function opencodeDbPath(ctx) {
@@ -174,24 +277,6 @@ async function extractOpencodeFileLinks(ctx, { cwd, projectPath, sessionId }) {
   return sessionsKit.mergeLinkMaps(maps);
 }
 
-async function discoverModels(ctx) {
-  const cacheKey = `opencode:model:${configDir(ctx)}`;
-  const hit = ctx.choiceCache.get(cacheKey, ctx.clock);
-  if (hit) return hit;
-
-  const res = await ctx.execCli('opencode', ['models'], { timeout: 8000 });
-  const models =
-    res.ok && res.stdout
-      ? String(res.stdout)
-          .split('\n')
-          .map((line) => line.trim())
-          .filter((line) => line && kit.SAFE_ID.test(line))
-          .map((id) => kit.optionChoice(id))
-      : [];
-  const choices = [kit.DEFAULT_MODEL_CHOICE, ...models];
-  return ctx.choiceCache.set(cacheKey, choices, ctx.clock);
-}
-
 module.exports = {
   id: 'opencode',
   label: 'opencode',
@@ -218,6 +303,9 @@ module.exports = {
     list: listOpencodeSessions,
     readTranscript: readOpencodeTranscript,
     extractFileLinks: extractOpencodeFileLinks,
+  },
+  localUsage: {
+    collect: collectOpencodeLocalUsage,
   },
   options: [
     {
