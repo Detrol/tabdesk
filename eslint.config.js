@@ -59,6 +59,7 @@ module.exports = [
       'extensions/*.js',
       'sync/*.js',
       'scripts/*.js',
+      'runtimes/**/*.js',
     ],
     languageOptions: {
       ecmaVersion: 2022,

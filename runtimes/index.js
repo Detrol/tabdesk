@@ -1,0 +1,1150 @@
+const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFile } = require('child_process');
+const kit = require('./kit');
+
+const ASKING_BULLET = /^[ \t]{0,4}[●•][ \t]+\S/;
+const ASKING_WRAP = /^[ \t]{2,}\S/;
+const ASKING_OPTION = /^[ \t]{0,6}[❯›»▸]?[ \t]*\d+\.[ \t]+\S/;
+const ASKING_MARKED = /^[ \t]{0,6}[❯›»▸][ \t]*\d+\.[ \t]+\S/;
+const ASKING_HINT = /Enter to select[\s\S]{0,60}?to cancel/;
+const ASKING_WORDED = /\bDo you want to (proceed|continue|allow|use)\b/;
+
+const DEFAULT_DEFINITIONS = [
+  require('./definitions/claude'),
+  require('./definitions/codex'),
+  require('./definitions/antigravity'),
+  require('./definitions/opencode'),
+  require('./definitions/kimi'),
+  require('./definitions/grok'),
+  require('./definitions/droid'),
+  require('./definitions/aider'),
+  require('./definitions/cursor'),
+];
+
+const SHARED_BIN_DIRS = ['.local/bin', '.npm-global/bin', 'bin'];
+const DISCOVERY_CACHE_MS = 5000;
+
+const EMPTY_CAPABILITIES = Object.freeze({
+  resume: false,
+  continue: false,
+  sessionStore: false,
+  transcript: false,
+  transcriptLinks: false,
+  quota: false,
+  localUsage: false,
+  instructions: false,
+  globalInstructions: false,
+  memory: false,
+  skills: false,
+  plugins: false,
+  pluginTrust: false,
+  nativeSelection: false,
+  dedupeRedraws: false,
+});
+
+function createDefaultExecCli(envProvider) {
+  return function defaultExecCli(bin, args = [], opts = {}) {
+    return new Promise((resolve) => {
+      try {
+        const child = execFile(
+          bin,
+          args,
+          {
+            timeout: opts.timeout || 8000,
+            maxBuffer: opts.maxBuffer || 4 * 1024 * 1024,
+            env: opts.env || envProvider(),
+            cwd: opts.cwd,
+          },
+          (error, stdout, stderr) => {
+            resolve({
+              ok: !error,
+              stdout: stdout == null ? '' : String(stdout),
+              stderr: stderr == null ? '' : String(stderr),
+              error: error || null,
+            });
+          },
+        );
+        child.on('error', (error) => {
+          resolve({ ok: false, stdout: '', stderr: '', error });
+        });
+      } catch (error) {
+        resolve({ ok: false, stdout: '', stderr: '', error });
+      }
+    });
+  };
+}
+
+function wrapExecCli(portExecCli, envProvider) {
+  if (typeof portExecCli !== 'function') return createDefaultExecCli(envProvider);
+  return async function normalizedExecCli(bin, args = [], opts = {}) {
+    try {
+      const res = await portExecCli(bin, args, { env: envProvider(), ...opts });
+      if (typeof res === 'string') {
+        return { ok: true, stdout: res, stderr: '', error: null };
+      }
+      if (!res || typeof res !== 'object') {
+        return { ok: false, stdout: '', stderr: '', error: null };
+      }
+      const ok = typeof res.ok === 'boolean' ? res.ok : !res.error;
+      return {
+        ok,
+        stdout: res.stdout == null ? '' : String(res.stdout),
+        stderr: res.stderr == null ? '' : String(res.stderr),
+        error: res.error || null,
+      };
+    } catch (error) {
+      return { ok: false, stdout: '', stderr: '', error };
+    }
+  };
+}
+
+function createDefaultWatchFile() {
+  return function defaultWatchFile(filePath, opts, listener) {
+    const interval = (opts && opts.interval) || 4000;
+    fs.watchFile(filePath, { interval }, listener);
+    return () => fs.unwatchFile(filePath, listener);
+  };
+}
+
+function createDefaultFetchJson() {
+  return async function defaultFetchJson(url, opts = {}) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), opts.timeout || 10000);
+      try {
+        const res = await fetch(url, { ...opts, signal: controller.signal });
+        const data = await res.json().catch(() => null);
+        return { ok: res.ok, status: res.status, data, error: null };
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (error) {
+      return { ok: false, status: 0, data: null, error };
+    }
+  };
+}
+
+function createDefaultReadKeyring() {
+  return async function defaultReadKeyring() {
+    return { ok: false, reason: 'keyring-locked', secret: null };
+  };
+}
+
+function createMemorySettings() {
+  const map = {};
+  return {
+    get: (key) => map[key],
+    set: (key, value) => {
+      map[key] = value;
+      return true;
+    },
+    all: () => ({ ...map }),
+  };
+}
+
+function resolveDefinitionHome(def, ctx) {
+  if (!def || !def.homeDir) return null;
+  if (typeof def.homeDir === 'function') return def.homeDir(ctx);
+  if (typeof def.homeDir === 'string') return path.join(path.resolve(ctx.homeDir), def.homeDir);
+  return null;
+}
+
+function resolveGlobalInstructionPath(def, ctx) {
+  const globalSpec = def && def.instructions && def.instructions.global;
+  if (!globalSpec) return null;
+  if (typeof globalSpec === 'function') return globalSpec(ctx);
+  if (typeof globalSpec === 'string') return path.join(path.resolve(ctx.homeDir), globalSpec);
+  return null;
+}
+
+function sortedOptions(def) {
+  const list = Array.isArray(def && def.options) ? def.options : [];
+  return [...list].sort((a, b) => (a.order || 0) - (b.order || 0));
+}
+
+function capabilitiesOf(def) {
+  return {
+    resume: Boolean(def.launch && def.launch.resumeArgs),
+    continue: Boolean(def.launch && def.launch.continueArgs),
+    sessionStore: Boolean(def.sessions),
+    transcript: Boolean(def.sessions && def.sessions.readTranscript),
+    transcriptLinks: Boolean(
+      def.sessions && (def.sessions.extractFileLinks || def.sessions.readTranscript),
+    ),
+    quota: Boolean(def.quota),
+    localUsage: Boolean(def.localUsage),
+    instructions: Boolean(
+      def.instructions && (def.instructions.project || def.instructions.global),
+    ),
+    globalInstructions: Boolean(def.instructions && def.instructions.global),
+    memory: Boolean(def.memory),
+    skills: Boolean(def.extensions && def.extensions.skills),
+    plugins: Boolean(def.extensions && def.extensions.plugins),
+    pluginTrust: Boolean(
+      def.extensions && def.extensions.plugins && def.extensions.plugins.requiresTrust,
+    ),
+    nativeSelection: Boolean(def.tui && def.tui.nativeSelection),
+    dedupeRedraws: Boolean(def.tui && def.tui.dedupeRedraws),
+  };
+}
+
+function normalizeLegacyRuntimeId(id) {
+  if (id === 'gemini') return 'antigravity';
+  if (id === 'shell') return null;
+  return id;
+}
+
+function optionKey(optionId, runtimeId, projectPath) {
+  return `${optionId}|${runtimeId}|${projectPath}`;
+}
+
+function findOption(def, optionId) {
+  if (!def || !Array.isArray(def.options)) return null;
+  return def.options.find((opt) => opt.id === optionId) || null;
+}
+
+function isOptionValueValid(option, value, ctx) {
+  if (typeof value !== 'string' || !value) return false;
+  if (option.validate) return Boolean(option.validate(value, ctx));
+  return kit.SAFE_ID.test(value);
+}
+
+function lastBulletMessage(lines) {
+  let start = -1;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (ASKING_BULLET.test(lines[i])) {
+      start = i;
+      break;
+    }
+  }
+  if (start < 0) return '';
+  const block = [lines[start]];
+  for (let i = start + 1; i < lines.length && ASKING_WRAP.test(lines[i]); i += 1) {
+    block.push(lines[i]);
+  }
+  return block.join(' ').trim();
+}
+
+function detectAsking(def, title, screen) {
+  const tui = (def && def.tui) || {};
+  const trimmedTitle = String(title || '').trim();
+  if (
+    trimmedTitle &&
+    tui.askingTitlePattern instanceof RegExp &&
+    tui.askingTitlePattern.test(trimmedTitle)
+  ) {
+    return { asking: true, askingSource: 'title' };
+  }
+
+  const text = typeof screen === 'string' ? screen : '';
+  if (!text) return { asking: false, askingSource: null };
+
+  if (Array.isArray(tui.askingScreenPatterns)) {
+    for (const pattern of tui.askingScreenPatterns) {
+      if (pattern instanceof RegExp && pattern.test(text)) {
+        return { asking: true, askingSource: 'runtime-pattern' };
+      }
+    }
+  }
+
+  const lines = text.split('\n');
+  let options = 0;
+  let marked = false;
+  for (const line of lines) {
+    if (!ASKING_OPTION.test(line)) continue;
+    options += 1;
+    if (ASKING_MARKED.test(line)) marked = true;
+  }
+  if (marked && options >= 2) return { asking: true, askingSource: 'menu' };
+  if (ASKING_HINT.test(text) || ASKING_WORDED.test(text)) {
+    return { asking: true, askingSource: 'prompt' };
+  }
+  if (lastBulletMessage(lines).endsWith('?')) {
+    return { asking: true, askingSource: 'question' };
+  }
+  return { asking: false, askingSource: null };
+}
+
+function fileExists(filePath) {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch (_) {
+    return false;
+  }
+}
+
+function emptyStatsPayload() {
+  return {
+    today: { tokens: 0, msgs: 0 },
+    week: { tokens: 0, msgs: 0 },
+    total: { tokens: 0, msgs: 0, days: 0 },
+    peakDay: null,
+    peakWeek: null,
+    byRuntime: {},
+  };
+}
+
+function createAgentRuntimes(options = {}) {
+  const homeDir = path.resolve(options.homeDir || os.homedir());
+  const userDataDir = options.userDataDir ? path.resolve(options.userDataDir) : null;
+  const env = { ...(options.env || process.env) };
+  const settings = options.settings || createMemorySettings();
+  const isValidProject =
+    typeof options.isValidProject === 'function' ? options.isValidProject : () => true;
+  const definitions = Array.isArray(options.definitions)
+    ? options.definitions
+    : DEFAULT_DEFINITIONS;
+  const byId = new Map(definitions.map((def) => [def.id, def]));
+
+  const rawPorts = options.ports || {};
+  const clock = rawPorts.clock || { now: () => Date.now() };
+  const execCli = wrapExecCli(rawPorts.execCli, () => env);
+  const fetchJson = rawPorts.fetchJson || createDefaultFetchJson();
+  const readKeyring = rawPorts.readKeyring || createDefaultReadKeyring();
+  const watchFile = rawPorts.watchFile || createDefaultWatchFile();
+
+  const choiceCache = kit.createChoiceCache();
+  const quotaCache = kit.createQuotaCache();
+  const listeners = new Set();
+
+  const ctx = {
+    homeDir,
+    userDataDir,
+    env,
+    clock,
+    execCli,
+    fetchJson,
+    readKeyring,
+    choiceCache,
+    quotaCache,
+    kit,
+  };
+
+  let discoveryCache = null;
+  let discoveryAt = 0;
+
+  function invalidateDiscovery() {
+    discoveryCache = null;
+    discoveryAt = 0;
+  }
+
+  function isInstalled(def) {
+    return kit.onPath(def.bin, env.PATH);
+  }
+
+  function installedDefinitions() {
+    const now = kit.nowOf(clock);
+    if (discoveryCache && now - discoveryAt < DISCOVERY_CACHE_MS) {
+      return discoveryCache;
+    }
+    discoveryCache = definitions.filter((def) => isInstalled(def));
+    discoveryAt = now;
+    return discoveryCache;
+  }
+
+  function bootstrapPath() {
+    const candidates = [];
+    for (const def of definitions) {
+      const dirs = typeof def.binDirs === 'function' ? def.binDirs(ctx) : def.binDirs || [];
+      for (const rel of dirs) {
+        const abs = path.isAbsolute(rel) ? rel : path.join(homeDir, rel);
+        if (!candidates.includes(abs)) candidates.push(abs);
+      }
+    }
+    for (const rel of SHARED_BIN_DIRS) {
+      const abs = path.join(homeDir, rel);
+      if (!candidates.includes(abs)) candidates.push(abs);
+    }
+
+    const existing = String(env.PATH || '')
+      .split(path.delimiter)
+      .filter(Boolean);
+    const toPrepend = [];
+    for (const dir of candidates) {
+      if (existing.includes(dir) || toPrepend.includes(dir)) continue;
+      try {
+        if (fs.statSync(dir).isDirectory()) toPrepend.push(dir);
+      } catch (_) {
+        /* directory does not exist */
+      }
+    }
+
+    if (toPrepend.length > 0) {
+      env.PATH = [...toPrepend, ...existing].join(path.delimiter);
+      invalidateDiscovery();
+    }
+    return env.PATH || '';
+  }
+
+  function readProjectRuntimesMap() {
+    const unified = settings.get('projectRuntimes');
+    if (unified && typeof unified === 'object') {
+      return { ...unified };
+    }
+    const legacy = settings.get('projectAgents');
+    if (!legacy || typeof legacy !== 'object') return {};
+    const out = {};
+    for (const [proj, rawId] of Object.entries(legacy)) {
+      const mapped = normalizeLegacyRuntimeId(rawId);
+      if (mapped === null || byId.has(mapped)) {
+        out[proj] = mapped;
+      }
+    }
+    return out;
+  }
+
+  function readConfiguredDefaultRuntime() {
+    const raw = settings.get('defaultRuntime');
+    if (raw == null) return null;
+    const mapped = normalizeLegacyRuntimeId(raw);
+    return typeof mapped === 'string' && byId.has(mapped) ? mapped : null;
+  }
+
+  function resolveFallbackRuntime() {
+    const installed = installedDefinitions();
+    const has = (id) => installed.some((d) => d.id === id);
+    const configuredDefault = readConfiguredDefaultRuntime();
+    if (configuredDefault && has(configuredDefault)) return configuredDefault;
+    return installed.length > 0 ? installed[0].id : null;
+  }
+
+  function resolveRuntimeForProject(projectPath) {
+    const installed = installedDefinitions();
+    const has = (id) => installed.some((d) => d.id === id);
+    if (projectPath) {
+      const map = readProjectRuntimesMap();
+      if (Object.prototype.hasOwnProperty.call(map, projectPath)) {
+        const stored = map[projectPath];
+        if (stored === null) return null;
+        if (typeof stored === 'string' && has(stored)) return stored;
+      }
+    }
+    return resolveFallbackRuntime();
+  }
+
+  function emit(event) {
+    for (const listener of [...listeners]) {
+      try {
+        listener(event);
+      } catch (_) {
+        /* listener isolation */
+      }
+    }
+  }
+
+  function descriptorOf(def, installedFlag) {
+    const tui = def.tui || {};
+    const askingTitlePattern =
+      tui.askingTitlePattern instanceof RegExp
+        ? { source: tui.askingTitlePattern.source, flags: tui.askingTitlePattern.flags }
+        : null;
+
+    return {
+      id: def.id,
+      label: def.label,
+      hint: def.hint || null,
+      installed: Boolean(installedFlag),
+      capabilities: capabilitiesOf(def),
+      options: sortedOptions(def).map((opt) => ({
+        id: opt.id,
+        labelKey: opt.labelKey,
+        order: opt.order || 0,
+        onDefault: opt.onDefault || 'omit',
+        defaultValue: opt.readDefault ? opt.readDefault(ctx) : 'default',
+      })),
+      tui: {
+        nativeSelection: Boolean(tui.nativeSelection),
+        dedupeRedraws: Boolean(tui.dedupeRedraws),
+        askingTitlePattern,
+      },
+    };
+  }
+
+  let watchedRuntimeId = null;
+  let watchedDefaults = {};
+  const activeWatchers = new Map(); // resolved file -> unwatch()
+
+  function readRuntimeDefaults(def) {
+    const out = {};
+    for (const opt of sortedOptions(def)) {
+      out[opt.id] = opt.readDefault ? opt.readDefault(ctx) : 'default';
+    }
+    return out;
+  }
+
+  function clearConfigWatchers() {
+    for (const unwatch of activeWatchers.values()) {
+      try {
+        if (typeof unwatch === 'function') unwatch();
+      } catch (_) {
+        /* already unwatched */
+      }
+    }
+    activeWatchers.clear();
+    watchedRuntimeId = null;
+    watchedDefaults = {};
+  }
+
+  function watchRuntimeConfig(runtimeId) {
+    if (runtimeId === null || !byId.has(runtimeId)) {
+      clearConfigWatchers();
+      return;
+    }
+    const def = byId.get(runtimeId);
+    const desiredFiles = new Set();
+    for (const opt of sortedOptions(def)) {
+      const files = typeof opt.configFiles === 'function' ? opt.configFiles(ctx) : [];
+      for (const f of files || []) {
+        if (f) desiredFiles.add(path.resolve(f));
+      }
+    }
+
+    if (watchedRuntimeId === def.id) {
+      let sameFiles = desiredFiles.size === activeWatchers.size;
+      if (sameFiles) {
+        for (const f of desiredFiles) {
+          if (!activeWatchers.has(f)) {
+            sameFiles = false;
+            break;
+          }
+        }
+      }
+      if (sameFiles) return;
+    }
+
+    clearConfigWatchers();
+    watchedRuntimeId = def.id;
+    watchedDefaults = readRuntimeDefaults(def);
+
+    for (const file of desiredFiles) {
+      const onTick = () => {
+        if (watchedRuntimeId !== def.id) return;
+        const nextDefaults = readRuntimeDefaults(def);
+        let changed = false;
+        for (const [k, v] of Object.entries(nextDefaults)) {
+          if (watchedDefaults[k] !== v) {
+            changed = true;
+            break;
+          }
+        }
+        if (!changed) return;
+        watchedDefaults = nextDefaults;
+        emit({ kind: 'config', runtimeId: def.id, defaults: { ...nextDefaults } });
+      };
+      const unwatch = watchFile(file, { interval: 4000 }, onTick);
+      activeWatchers.set(file, unwatch);
+    }
+  }
+
+  function selectRuntime({ projectPath, runtimeId } = {}) {
+    if (!projectPath || typeof projectPath !== 'string') {
+      return { ok: false, error: 'no project' };
+    }
+    if (runtimeId !== null && !byId.has(runtimeId)) {
+      return { ok: false, error: 'unknown runtime' };
+    }
+    const map = readProjectRuntimesMap();
+    map[projectPath] = runtimeId;
+    settings.set('projectRuntimes', map);
+    const resolved = resolveRuntimeForProject(projectPath);
+    watchRuntimeConfig(resolved);
+    emit({ kind: 'selection', projectPath, runtimeId: resolved });
+    return { ok: true, runtimeId: resolved };
+  }
+
+  function setDefaultRuntime(runtimeId) {
+    if (runtimeId !== null && !byId.has(runtimeId)) {
+      return { ok: false, error: 'unknown runtime' };
+    }
+    settings.set('defaultRuntime', runtimeId);
+    const fallbackRuntime = resolveFallbackRuntime();
+    emit({ kind: 'defaultRuntime', runtimeId, fallbackRuntime });
+    return { ok: true, defaultRuntime: runtimeId, fallbackRuntime };
+  }
+
+  function readLaunchOptionsMap() {
+    const unified = settings.get('projectLaunchOptions');
+    if (unified && typeof unified === 'object') {
+      return { ...unified };
+    }
+    const out = {};
+    const migrateTable = (legacyMap, optionId, allowUnprefixedClaude) => {
+      if (!legacyMap || typeof legacyMap !== 'object') return;
+      for (const [rawKey, rawVal] of Object.entries(legacyMap)) {
+        if (typeof rawVal !== 'string' || !rawVal || rawVal === 'default') continue;
+        let runtimeId;
+        let proj;
+        const sep = rawKey.indexOf('|');
+        if (sep < 0) {
+          if (!allowUnprefixedClaude) continue;
+          runtimeId = 'claude';
+          proj = rawKey;
+        } else {
+          runtimeId = rawKey.slice(0, sep);
+          proj = rawKey.slice(sep + 1);
+        }
+        // Retired 'gemini' model picks intentionally do not migrate to 'antigravity'
+        const def = byId.get(runtimeId);
+        const opt = findOption(def, optionId);
+        if (!opt || !proj) continue;
+        if (!isOptionValueValid(opt, rawVal, ctx)) continue;
+        out[optionKey(optionId, runtimeId, proj)] = rawVal;
+      }
+    };
+
+    migrateTable(settings.get('projectModels'), 'model', true);
+    migrateTable(settings.get('projectEfforts'), 'effort', false);
+    migrateTable(settings.get('projectAutonomies'), 'autonomy', false);
+    return out;
+  }
+
+  function readLaunchOption(projectPath, runtimeId, option) {
+    if (!projectPath || !option) return 'default';
+    const map = readLaunchOptionsMap();
+    const raw = map[optionKey(option.id, runtimeId, projectPath)];
+    if (typeof raw === 'string' && isOptionValueValid(option, raw, ctx)) {
+      return raw;
+    }
+    return 'default';
+  }
+
+  function setLaunchOption({ projectPath, runtimeId, optionId, value } = {}) {
+    if (!projectPath || typeof projectPath !== 'string') {
+      return { ok: false, error: 'no project' };
+    }
+    const def = byId.get(runtimeId);
+    if (!def) return { ok: false, error: 'unknown runtime' };
+    const opt = findOption(def, optionId);
+    if (!opt) return { ok: false, error: 'unsupported option' };
+    if (value !== 'default' && !isOptionValueValid(opt, String(value), ctx)) {
+      return { ok: false, error: 'invalid option value' };
+    }
+    const map = readLaunchOptionsMap();
+    const key = optionKey(optionId, runtimeId, projectPath);
+    if (value === 'default') delete map[key];
+    else map[key] = value;
+    settings.set('projectLaunchOptions', map);
+    const stored = readLaunchOption(projectPath, runtimeId, opt);
+    emit({ kind: 'option', projectPath, runtimeId, optionId, value: stored });
+    return { ok: true, value: stored };
+  }
+
+  function bootSnapshot() {
+    const installed = installedDefinitions();
+    const installedIds = new Set(installed.map((d) => d.id));
+    return {
+      installed: installed.map((def) => descriptorOf(def, true)),
+      catalog: definitions.map((def) => descriptorOf(def, installedIds.has(def.id))),
+      defaultRuntime: readConfiguredDefaultRuntime(),
+      fallbackRuntime: resolveFallbackRuntime(),
+      byProject: readProjectRuntimesMap(),
+      launchOptions: readLaunchOptionsMap(),
+    };
+  }
+
+  async function getState(projectPathOrOpts) {
+    const opts =
+      typeof projectPathOrOpts === 'string'
+        ? { projectPath: projectPathOrOpts }
+        : projectPathOrOpts || {};
+    const projectPath = opts.projectPath || null;
+    const runtimeId =
+      opts.runtimeId !== undefined ? opts.runtimeId : resolveRuntimeForProject(projectPath);
+
+    watchRuntimeConfig(runtimeId);
+
+    if (runtimeId === null || !byId.has(runtimeId)) {
+      return {
+        projectPath,
+        runtimeId: null,
+        descriptor: null,
+        capabilities: { ...EMPTY_CAPABILITIES },
+        options: [],
+      };
+    }
+
+    const def = byId.get(runtimeId);
+    const installedIds = new Set(installedDefinitions().map((d) => d.id));
+    const descriptor = descriptorOf(def, installedIds.has(def.id));
+    const orderedOptions = sortedOptions(def);
+    const resolvedOptions = await Promise.all(
+      orderedOptions.map(async (opt) => {
+        const choices = opt.choices
+          ? await Promise.resolve(opt.choices(ctx))
+          : [kit.DEFAULT_CHOICE];
+        const resolvedDefault = opt.readDefault ? opt.readDefault(ctx) : 'default';
+        const value = readLaunchOption(projectPath, def.id, opt);
+        return {
+          id: opt.id,
+          labelKey: opt.labelKey,
+          order: opt.order || 0,
+          onDefault: opt.onDefault || 'omit',
+          value,
+          resolvedDefault,
+          choices: choices.map((c) => ({ id: c.id, label: c.label, hint: c.hint || null })),
+        };
+      }),
+    );
+
+    return {
+      projectPath,
+      runtimeId: def.id,
+      descriptor,
+      capabilities: descriptor.capabilities,
+      options: resolvedOptions,
+    };
+  }
+
+  function applyLaunchOptions(def, projectPath, explicitOptions) {
+    const extraArgs = [];
+    const extraEnv = {};
+    const selectedOptions = {};
+    const appliedOptions = {};
+
+    for (const opt of sortedOptions(def)) {
+      const hasExplicit =
+        explicitOptions && Object.prototype.hasOwnProperty.call(explicitOptions, opt.id);
+      const rawValue = hasExplicit
+        ? explicitOptions[opt.id]
+        : readLaunchOption(projectPath, def.id, opt);
+      const selected = rawValue == null || rawValue === '' ? 'default' : String(rawValue);
+      selectedOptions[opt.id] = selected;
+
+      if (selected !== 'default' && !isOptionValueValid(opt, selected, ctx)) {
+        return { ok: false, error: 'invalid option value', optionId: opt.id };
+      }
+
+      let toApply = null;
+      if (selected === 'default') {
+        if (opt.onDefault === 'inject') {
+          const defVal = opt.readDefault ? opt.readDefault(ctx) : opt.fallback;
+          const resolved = isOptionValueValid(opt, defVal, ctx) ? defVal : opt.fallback;
+          if (resolved && isOptionValueValid(opt, resolved, ctx)) {
+            toApply = resolved;
+          }
+        }
+      } else {
+        toApply = selected;
+      }
+
+      if (!toApply || !opt.apply) continue;
+      const patch = opt.apply(toApply, ctx) || {};
+      appliedOptions[opt.id] = toApply;
+      if (Array.isArray(patch.args)) {
+        for (const arg of patch.args) extraArgs.push(String(arg));
+      }
+      if (patch.env && typeof patch.env === 'object') {
+        for (const [k, v] of Object.entries(patch.env)) {
+          if (!kit.SAFE_ENV_KEY.test(k)) {
+            return { ok: false, error: 'invalid env key', optionId: opt.id };
+          }
+          const str = String(v);
+          if (/[\r\n\0]/.test(str)) {
+            return { ok: false, error: 'invalid env value', optionId: opt.id };
+          }
+          extraEnv[k] = str;
+        }
+      }
+    }
+
+    return { ok: true, extraArgs, extraEnv, selectedOptions, appliedOptions };
+  }
+
+  function resolveLaunch(intent = {}) {
+    let session = null;
+    if (intent.session !== undefined && intent.session !== null) {
+      if (typeof intent.session !== 'string' || !kit.SAFE_TMUX_SESSION.test(intent.session)) {
+        return { ok: false, error: 'invalid session name' };
+      }
+      session = intent.session;
+    }
+
+    const projectPath = intent.projectPath || intent.cwd || null;
+    const runtimeId =
+      intent.runtimeId !== undefined ? intent.runtimeId : resolveRuntimeForProject(projectPath);
+
+    if (runtimeId === null) {
+      return {
+        ok: true,
+        runtimeId: null,
+        isShell: true,
+        bin: null,
+        args: [],
+        argv: [],
+        command: null,
+        env: { PATH: env.PATH || '' },
+        selectedOptions: {},
+        appliedOptions: {},
+        sessionPrefix: 'shell',
+        session,
+      };
+    }
+
+    const def = byId.get(runtimeId);
+    if (!def) return { ok: false, error: 'unknown runtime' };
+
+    const launchSpec = def.launch || {};
+    const baseArgs = Array.isArray(launchSpec.baseArgs) ? [...launchSpec.baseArgs] : [];
+    const launchEnv = { PATH: env.PATH || '' };
+
+    if (intent.resume) {
+      const resume = intent.resume;
+      let resumeArgs = null;
+      if (resume.id != null) {
+        const idStr = String(resume.id);
+        if (!kit.SAFE_SESSION_ID.test(idStr)) {
+          return { ok: false, error: 'invalid session id' };
+        }
+        if (!Array.isArray(launchSpec.resumeArgs)) {
+          return { ok: false, error: 'runtime does not support resume' };
+        }
+        resumeArgs = launchSpec.resumeArgs.map((tok) => tok.replace('{id}', idStr));
+      } else {
+        if (!Array.isArray(launchSpec.continueArgs)) {
+          return { ok: false, error: 'runtime does not support continue' };
+        }
+        resumeArgs = [...launchSpec.continueArgs];
+      }
+
+      const args = [...baseArgs, ...resumeArgs];
+      const argv = [def.bin, ...args];
+      return {
+        ok: true,
+        runtimeId: def.id,
+        isShell: false,
+        bin: def.bin,
+        args,
+        argv,
+        command: kit.formatCommand(argv),
+        env: launchEnv,
+        selectedOptions: {},
+        appliedOptions: {},
+        sessionPrefix: def.id,
+        session,
+      };
+    }
+
+    const applied = applyLaunchOptions(def, projectPath, intent.options || null);
+    if (!applied.ok) return applied;
+
+    const args = [...baseArgs, ...applied.extraArgs];
+    const argv = [def.bin, ...args];
+    return {
+      ok: true,
+      runtimeId: def.id,
+      isShell: false,
+      bin: def.bin,
+      args,
+      argv,
+      command: kit.formatCommand(argv),
+      env: { ...launchEnv, ...applied.extraEnv },
+      selectedOptions: applied.selectedOptions,
+      appliedOptions: applied.appliedOptions,
+      sessionPrefix: def.id,
+      session,
+    };
+  }
+
+  const screenDigests = new Map();
+
+  function classifyScreen({
+    runtimeId = null,
+    sessionKey = null,
+    pane = null,
+    stamp = null,
+    screen,
+    title = null,
+  } = {}) {
+    const def = runtimeId ? byId.get(runtimeId) : null;
+    const dedupeRedraws = Boolean(def && def.tui && def.tui.dedupeRedraws);
+    let redrawSuppressed = false;
+    let effectiveStamp = stamp;
+
+    if (dedupeRedraws) {
+      const key = sessionKey || pane;
+      if (key) {
+        const prior = screenDigests.get(key);
+        const samePane = prior && (!pane || prior.pane === pane);
+        if (typeof screen === 'string') {
+          const digest = crypto.createHash('sha256').update(screen).digest('hex');
+          if (samePane && prior.digest && prior.digest === digest) {
+            redrawSuppressed = true;
+            effectiveStamp = prior.at;
+            screenDigests.set(key, { pane, stamp, at: prior.at, digest });
+          } else {
+            screenDigests.set(key, { pane, stamp, at: stamp, digest });
+          }
+        } else if (screen === undefined && stamp != null && samePane && prior.stamp === stamp) {
+          effectiveStamp = prior.at;
+          redrawSuppressed = prior.at !== stamp;
+        } else if (screen === null && stamp != null) {
+          screenDigests.set(key, { pane, stamp, at: stamp, digest: null });
+        }
+      }
+    }
+
+    const { asking, askingSource } = detectAsking(def, title, screen);
+    return {
+      asking,
+      askingSource,
+      redrawSuppressed,
+      effectiveStamp,
+      dedupeRedraws,
+    };
+  }
+
+  function pruneScreenState(activeKeys) {
+    const keep = new Set(activeKeys || []);
+    for (const key of screenDigests.keys()) {
+      if (!keep.has(key)) screenDigests.delete(key);
+    }
+  }
+
+  function instructionPathFor(runtimeId, scope, projectPath) {
+    const def = byId.get(runtimeId);
+    if (!def || !def.instructions) return null;
+    if (scope === 'global') return resolveGlobalInstructionPath(def, ctx);
+    if (scope === 'project' && def.instructions.project && isValidProject(projectPath)) {
+      return path.join(path.resolve(projectPath), def.instructions.project);
+    }
+    return null;
+  }
+
+  const instructions = {
+    list(projectPath) {
+      if (!isValidProject(projectPath)) return [];
+      const resolvedProj = path.resolve(projectPath);
+      return installedDefinitions()
+        .filter((def) => def.instructions && (def.instructions.project || def.instructions.global))
+        .map((def) => {
+          const projectName = def.instructions.project || null;
+          const projectFilePath = projectName ? path.join(resolvedProj, projectName) : null;
+          const globalPath = resolveGlobalInstructionPath(def, ctx);
+          return {
+            id: def.id,
+            label: def.label,
+            projectFile: projectFilePath
+              ? { name: projectName, path: projectFilePath, exists: fileExists(projectFilePath) }
+              : null,
+            globalFile: globalPath
+              ? {
+                  name: path.basename(globalPath),
+                  path: globalPath,
+                  exists: fileExists(globalPath),
+                }
+              : null,
+          };
+        });
+    },
+    read(runtimeId, scope, projectPath) {
+      const file = instructionPathFor(runtimeId, scope, projectPath);
+      if (!file) return { ok: false, error: 'no such file' };
+      try {
+        return { ok: true, path: file, content: fs.readFileSync(file, 'utf8'), exists: true };
+      } catch (err) {
+        if (err && err.code === 'ENOENT') {
+          return { ok: true, path: file, content: '', exists: false };
+        }
+        return { ok: false, error: String((err && err.message) || err) };
+      }
+    },
+    write(runtimeId, scope, projectPath, content) {
+      const file = instructionPathFor(runtimeId, scope, projectPath);
+      if (!file) return { ok: false, error: 'no such file' };
+      if (typeof content !== 'string') return { ok: false, error: 'no content' };
+      try {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, content, 'utf8');
+        return { ok: true, path: file };
+      } catch (err) {
+        return { ok: false, error: String((err && err.message) || err) };
+      }
+    },
+  };
+
+  function protectedSyncPaths() {
+    const out = new Set();
+    for (const def of definitions) {
+      if (def.instructions && def.instructions.project) {
+        out.add(def.instructions.project);
+      }
+      if (Array.isArray(def.syncProtected)) {
+        for (const entry of def.syncProtected) {
+          if (typeof entry === 'string' && entry.trim()) out.add(entry.trim());
+        }
+      }
+    }
+    return [...out];
+  }
+
+  async function listSessions({ cwd, runtimeIds = null } = {}) {
+    if (!cwd) return [];
+    const targetDefs = Array.isArray(runtimeIds)
+      ? runtimeIds.map((id) => byId.get(id)).filter(Boolean)
+      : installedDefinitions();
+
+    const rows = [];
+    await Promise.all(
+      targetDefs.map(async (def) => {
+        if (!def.sessions || typeof def.sessions.list !== 'function') return;
+        const found = await Promise.resolve(def.sessions.list(ctx, cwd)).catch(() => []);
+        if (!Array.isArray(found)) return;
+        for (const row of found) {
+          if (!row || !kit.SAFE_SESSION_ID.test(String(row.id || ''))) continue;
+          rows.push({
+            runtimeId: def.id,
+            id: String(row.id),
+            title: row.title || null,
+            at: Number(row.at) || 0,
+            born: Number(row.born) || 0,
+          });
+        }
+      }),
+    );
+
+    return rows.sort((a, b) => b.at - a.at);
+  }
+
+  async function reconcileSessions({ runtimeId = null, cwd = null, sessions = [] } = {}) {
+    const def = runtimeId ? byId.get(runtimeId) : null;
+    if (!def || !def.sessions) {
+      return { ok: false, reason: 'unsupported', matches: [] };
+    }
+    if (typeof def.sessions.reconcile === 'function') {
+      return def.sessions.reconcile(ctx, { cwd, sessions });
+    }
+    return { ok: true, matches: [] };
+  }
+
+  async function readTranscript({ runtimeId = null, cwd = null, sessionId = null } = {}) {
+    if (!runtimeId || !kit.SAFE_SESSION_ID.test(String(sessionId || ''))) return null;
+    const def = byId.get(runtimeId);
+    if (!def || !def.sessions || typeof def.sessions.readTranscript !== 'function') return null;
+    return def.sessions.readTranscript(ctx, { cwd, sessionId: String(sessionId) });
+  }
+
+  async function extractTranscriptLinks({
+    runtimeId = null,
+    cwd = null,
+    projectPath = null,
+    sessionId = null,
+  } = {}) {
+    if (!runtimeId || !kit.SAFE_SESSION_ID.test(String(sessionId || ''))) return [];
+    const def = byId.get(runtimeId);
+    if (!def || !def.sessions || typeof def.sessions.extractFileLinks !== 'function') return [];
+    const links = await def.sessions.extractFileLinks(ctx, {
+      cwd,
+      projectPath: projectPath || cwd,
+      sessionId: String(sessionId),
+    });
+    return Array.isArray(links) ? links : [];
+  }
+
+  async function getQuota(runtimeId) {
+    if (runtimeId == null) return { ok: false, reason: 'unsupported' };
+    const def = byId.get(runtimeId);
+    if (!def || !def.quota || typeof def.quota.fetch !== 'function') {
+      return { ok: false, reason: 'unsupported' };
+    }
+    const fingerprint =
+      typeof def.quota.fingerprint === 'function'
+        ? await Promise.resolve(def.quota.fingerprint(ctx))
+        : 'default';
+    return quotaCache.fetch(def.id, fingerprint, () => def.quota.fetch(ctx), clock);
+  }
+
+  async function getStats() {
+    const withLocalUsage = definitions.filter(
+      (def) => def.localUsage && typeof def.localUsage.collect === 'function',
+    );
+    if (withLocalUsage.length === 0) return emptyStatsPayload();
+    const aggregate = emptyStatsPayload();
+    for (const def of withLocalUsage) {
+      const part = await Promise.resolve(def.localUsage.collect(ctx)).catch(() => null);
+      if (part) aggregate.byRuntime[def.id] = part;
+    }
+    return aggregate;
+  }
+
+  const portable = {
+    scan: () => ({
+      format: 'tabdesk-portable',
+      version: 2,
+      runtimes: definitions.map((def) => ({
+        id: def.id,
+        instructions: def.instructions || null,
+        hasMemory: Boolean(def.memory),
+      })),
+    }),
+    buildBundle: () => ({ ok: false, error: 'not implemented' }),
+    plan: () => ({ ok: false, error: 'not implemented' }),
+    apply: () => ({ ok: false, error: 'not implemented' }),
+  };
+
+  function extensionDrivers() {
+    const installedIds = new Set(installedDefinitions().map((d) => d.id));
+    return definitions
+      .filter((def) => Boolean(def.extensions))
+      .map((def) => ({
+        id: def.id,
+        label: def.label,
+        installed: installedIds.has(def.id),
+        homeDir: resolveDefinitionHome(def, ctx),
+        skills: def.extensions.skills || null,
+        plugins: def.extensions.plugins || null,
+      }));
+  }
+
+  function rendererBridge() {
+    return {
+      bootSnapshot,
+      getState,
+      selectRuntime,
+      setDefaultRuntime,
+      setLaunchOption,
+      listSessions,
+      getQuota,
+      getStats,
+      onChanged(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+  }
+
+  function dispose() {
+    clearConfigWatchers();
+    screenDigests.clear();
+    listeners.clear();
+    choiceCache.clear();
+    quotaCache.clear();
+  }
+
+  return {
+    bootstrapPath,
+    resolveLaunch,
+    watchActiveRuntime: watchRuntimeConfig,
+    classifyScreen,
+    pruneScreenState,
+    instructions,
+    protectedSyncPaths,
+    listSessions,
+    reconcileSessions,
+    readTranscript,
+    extractTranscriptLinks,
+    getQuota,
+    getStats,
+    portable,
+    extensionDrivers,
+    onPath: (bin) => kit.onPath(bin, env.PATH),
+    homeDirOf: (runtimeId) => resolveDefinitionHome(byId.get(runtimeId), ctx),
+    globalInstructionPathOf: (runtimeId) => resolveGlobalInstructionPath(byId.get(runtimeId), ctx),
+    rendererBridge,
+    dispose,
+  };
+}
+
+module.exports = { createAgentRuntimes, kit, DEFAULT_DEFINITIONS };
