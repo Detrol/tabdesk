@@ -47,6 +47,7 @@ const syncKeys = require('./sync/keys');
 const syncInvite = require('./sync/invite');
 const tabOrder = require('./renderer/tab-order');
 const { createProjectFiles } = require('./project-files');
+const { createTerminalLinks } = require('./terminal-links');
 const {
   RESTORE_TIMEOUT_MS,
   createSessionOwnership,
@@ -63,6 +64,7 @@ const {
 } = require('./main-lifecycle');
 
 const projectFiles = createProjectFiles();
+const terminalLinks = createTerminalLinks({ projectFiles, shell });
 const extensions = createExtensions({ validProject: async (dir) => (await projectFiles.resolveOwner(dir)).ok });
 
 function registerExtensions(win) {
@@ -2312,6 +2314,9 @@ app.whenReady().then(async () => {
     }
     return false;
   });
+
+  ipcMain.handle('term-links:resolve', (_event, args) => terminalLinks.resolvePaths(args || {}));
+  ipcMain.handle('term-links:open', (_event, args) => terminalLinks.openTarget(args || {}));
 
   ipcMain.handle('app:version', () => app.getVersion());
 

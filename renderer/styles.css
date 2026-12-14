@@ -438,7 +438,72 @@ html, body {
    the terminal element's padding but takes the parent's height at face value,
    so padding up on .term makes it count rows for space that isn't there and
    the bottom line renders clipped. */
-.panel .term .xterm { padding: 8px; }
+.panel .term .xterm { position: relative; padding: 8px; }
+
+.term-link-popover {
+  position: absolute;
+  z-index: 40;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(560px, calc(100% - 16px));
+  padding: 5px 8px;
+  border: 1px solid var(--accent);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-panel-focus);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 12px;
+  line-height: 1.25;
+  backdrop-filter: blur(8px);
+}
+.term-link-popover.hidden { display: none; }
+.term-link-label {
+  display: inline-flex;
+  align-items: baseline;
+  min-width: 0;
+  max-width: 340px;
+  font-family: "Fira Code", Menlo, "DejaVu Sans Mono", monospace;
+  font-size: 11px;
+}
+.term-link-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--accent-soft);
+}
+.term-link-loc {
+  flex-shrink: 0;
+  color: var(--faint);
+}
+.term-link-loc.hidden { display: none; }
+.term-link-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.term-link-btn {
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.term-link-btn:hover {
+  border-color: var(--accent);
+  background: var(--tint-strong);
+  color: var(--accent-soft);
+}
+.term-link-open {
+  border-color: var(--accent);
+  color: var(--accent-soft);
+}
 
 /* Placeholder shown under the embedded native terminal until it maps. */
 .panel .term.embed {

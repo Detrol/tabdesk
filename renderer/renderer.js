@@ -1130,6 +1130,39 @@ function openWebLink(uri) {
   if (/^https?:\/\//i.test(uri)) window.api.openExternal(uri);
 }
 
+function handleTerminalFileResult(res) {
+  if (res && res.ok) {
+    if (res.mode === 'project-files') {
+      showFiles(res.projectPath, {
+        target: {
+          rootId: res.rootId,
+          path: res.relativePath,
+          kind: res.kind,
+          line: res.line || null,
+          column: res.column || null,
+        },
+      });
+    }
+    return;
+  }
+  const target = (res && res.resolvedPath) || '';
+  const reason = res && res.reason;
+  if (reason === 'missing') toast(window.t('toast.fileMissing', { path: target }));
+  else if (reason === 'blocked-executable') toast(window.t('toast.fileBlocked', { path: target }));
+  else toast(window.t('toast.fileOpenFailed', { path: target }));
+}
+
+function copyTerminalFilePath(resolvedPath) {
+  if (!resolvedPath) return;
+  window.api.copySelection(resolvedPath);
+  toast(window.t('toast.pathCopied'));
+}
+
+function isLinkPopoverEvent(event) {
+  return Boolean(event && event.target && typeof event.target.closest === 'function'
+    && event.target.closest('.term-link-popover'));
+}
+
 // Official xterm addons plus TabDesk's trust-boundary behavior. Programs may
 // write to the clipboard with OSC 52, but they never get to read it back.
 function loadTerminalAddons(term, tabEl, termEl, agent) {
@@ -1159,7 +1192,7 @@ function loadTerminalAddons(term, tabEl, termEl, agent) {
   term.loadAddon(new ClipboardAddon(osc52Base64, clipboard));
 
   termEl.addEventListener('mouseup', (event) => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || isLinkPopoverEvent(event)) return;
     const selection = term.getSelection();
     if (selection) window.api.copySelection(selection);
   }, true);
@@ -1204,7 +1237,7 @@ function loadTerminalAddons(term, tabEl, termEl, agent) {
   });
 
   const rightPaste = (event) => {
-    if (event.button !== 2) return;
+    if (event.button !== 2 || isLinkPopoverEvent(event)) return;
     event.preventDefault();
     event.stopPropagation();
     if (event.type === 'mousedown') {
@@ -1214,6 +1247,7 @@ function loadTerminalAddons(term, tabEl, termEl, agent) {
   termEl.addEventListener('mousedown', rightPaste, true);
   termEl.addEventListener('mouseup', rightPaste, true);
   termEl.addEventListener('contextmenu', (event) => {
+    if (isLinkPopoverEvent(event)) return;
     event.preventDefault();
     event.stopPropagation();
   }, true);
@@ -1242,6 +1276,7 @@ function materialize(t) {
   let ro = null;
   let offData = null;
   let offExit = null;
+  let termLinks = null;
   let backendStarted = false;
 
   try {
@@ -1287,17 +1322,47 @@ function materialize(t) {
     return;
   }
 
+  const linkHandler = {
+    activate: (event, uri, range) => {
+      if (termLinks && termLinks.linkHandler) termLinks.linkHandler.activate(event, uri, range);
+      else openWebLink(uri);
+    },
+    hover: (event, uri, range) => {
+      if (termLinks && termLinks.linkHandler && termLinks.linkHandler.hover) {
+        termLinks.linkHandler.hover(event, uri, range);
+      }
+    },
+    leave: (event, uri, range) => {
+      if (termLinks && termLinks.linkHandler && termLinks.linkHandler.leave) {
+        termLinks.linkHandler.leave(event, uri, range);
+      }
+    },
+  };
+
   term = new Terminal({
     allowProposedApi: true,
     fontFamily: '"Fira Code", Menlo, "DejaVu Sans Mono", monospace',
     fontSize: 13,
     cursorBlink: true,
-    linkHandler: { activate: (_event, uri) => openWebLink(uri) },
+    linkHandler,
     theme: (window.ui.theme && window.ui.theme.terminal) || {},
   });
   const fit = new FitAddon();
   term.loadAddon(fit);
   term.open(termEl);
+  if (window.TabDeskTerminalLinks && typeof window.TabDeskTerminalLinks.attachTerminalLinks === 'function') {
+    termLinks = window.TabDeskTerminalLinks.attachTerminalLinks({
+      term,
+      termEl,
+      getCwd: () => t.cwd,
+      getProjectCwd: () => t.projectCwd,
+      api: window.api,
+      t: window.t,
+      onOpenResult: handleTerminalFileResult,
+      onCopyPath: copyTerminalFilePath,
+      onOpenWebLink: openWebLink,
+    });
+  }
   term.onTitleChange((title) => {
     t.titleTracked = true;
     setTitleAsking(t, window.TabDeskAsking.fromTitle(title));
@@ -1335,10 +1400,11 @@ function materialize(t) {
   Object.assign(t, {
     runningModel, runningEffort, runningAutonomy, agent: runningAgent, bornAt,
     materialized: true, term, fit, panelEl,
-    cleanup: () => { offData(); offExit(); ro.disconnect(); },
+    cleanup: () => { if (termLinks) termLinks.dispose(); offData(); offExit(); ro.disconnect(); },
   });
   } catch (error) {
     const clean = (action) => { try { action(); } catch (_) { /* continue cleanup */ } };
+    if (termLinks) clean(() => termLinks.dispose());
     if (offData) clean(offData);
     if (offExit) clean(offExit);
     if (ro) clean(() => ro.disconnect());
@@ -1678,7 +1744,7 @@ function showOverview(cwd, { skipFileGuard = false, navigationToken = null } = {
   return true;
 }
 
-function showFiles(cwd) {
+function showFiles(cwd, { target = null } = {}) {
   if (!projects.has(cwd)) return false;
   if (filesCwd && filesCwd !== cwd && !leaveFiles()) return false;
   navigation.next();
@@ -1689,7 +1755,11 @@ function showFiles(cwd) {
   renderStrip();
   applyLayout();
   syncTray();
-  fileView.activate(cwd).catch(() => {});
+  if (target && typeof fileView.openTarget === 'function') {
+    fileView.openTarget({ projectPath: cwd, ...target }).catch(() => {});
+  } else {
+    fileView.activate(cwd).catch(() => {});
+  }
   return true;
 }
 

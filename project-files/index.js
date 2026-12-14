@@ -2,7 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const childProcess = require('child_process');
-const { MAX_BYTES, readDocument, writeDocument } = require('./document');
+const { MAX_BYTES, readDocument, writeDocument, probeTextFile } = require('./document');
 const { createRootWatcher } = require('./watch');
 
 const SOURCES = new Set(['configured', 'picker', 'restored']);
@@ -1086,6 +1086,55 @@ function createProjectFiles(options = {}) {
     }
   }
 
+  async function locatePath(projectPath, absolutePath, operation) {
+    if (!operation) return withOperation((active) => locatePath(projectPath, absolutePath, active));
+    if (typeof absolutePath !== 'string' || !absolutePath || absolutePath.includes('\0')) {
+      return { ok: false, error: 'invalid-path' };
+    }
+    const opened = await openProject(projectPath, operation);
+    if (!opened.ok) return { ok: false, error: opened.error };
+    let targetReal;
+    let stat;
+    try {
+      targetReal = io.realpathSync(absolutePath);
+      stat = io.statSync(targetReal);
+    } catch (error) {
+      return { ok: false, error: error && error.code === 'ENOENT' ? 'missing' : 'unreadable' };
+    }
+    const project = byId.get(opened.projectId);
+    if (!project) return { ok: false, error: 'project-unavailable' };
+
+    // Match nested worktree roots before the main project root.
+    const roots = [...project.rootsById.values()].sort((left, right) => right.real.length - left.real.length);
+    const root = roots.find((candidate) => contained(candidate.real, targetReal));
+    if (!root) return { ok: false, error: 'outside-root' };
+    if (hasGitComponent(root.real, targetReal)) return { ok: false, error: 'git-metadata-denied' };
+
+    const relativePath = relativeGitPath(root.real, targetReal);
+    if (stat.isDirectory()) {
+      return {
+        ok: true,
+        projectId: project.id,
+        rootId: root.id,
+        relativePath,
+        kind: 'directory',
+        openableInEditor: false,
+      };
+    }
+    if (!stat.isFile()) return { ok: false, error: 'not-file' };
+
+    const probe = await probeTextFile(targetReal, io);
+    return {
+      ok: true,
+      projectId: project.id,
+      rootId: root.id,
+      relativePath,
+      kind: 'file',
+      openableInEditor: probe.ok,
+      probeError: probe.ok ? null : probe.error,
+    };
+  }
+
   return {
     admitProject,
     replaceAdmissions,
@@ -1095,6 +1144,7 @@ function createProjectFiles(options = {}) {
     restoreSelection,
     openProject,
     describeWorktrees,
+    locatePath,
     list,
     read,
     write,

@@ -69,6 +69,9 @@ function setup(stage, { installedAgents, restoredTabs }) {
       historyRows: [],
       renames: [],
       tray: null,
+      linkProviders: [],
+      fileViewTargets: [],
+      openedFiles: [],
     };
     const stage = ${JSON.stringify(stage)};
 
@@ -85,6 +88,7 @@ function setup(stage, { installedAgents, restoredTabs }) {
           confirmLeave: () => false,
           deactivate: async () => {},
           activate: async () => {},
+          openTarget: async (target) => { state.fileViewTargets.push(target); return true; },
           onLanguage() {},
           onTheme() {},
         };
@@ -107,6 +111,12 @@ function setup(stage, { installedAgents, restoredTabs }) {
       }
       open(element) { this.element = element; }
       getSelection() { return this.selection || ''; }
+      hasSelection() { return Boolean(this.selection); }
+      registerLinkProvider(provider) {
+        state.linkProviders.push(provider);
+        return { dispose() {} };
+      }
+      onScroll() { return { dispose() {} }; }
       onSelectionChange() {
         state.selectionSubscriptions += 1;
         return { dispose: () => { state.selectionDisposes += 1; } };
@@ -294,6 +304,33 @@ function setup(stage, { installedAgents, restoredTabs }) {
         return 'paste from clipboard';
       },
       openExternal: (url) => { state.openedUrls.push(url); },
+      resolveTerminalLinks: async ({ candidates } = {}) => ({
+        results: (candidates || []).map((c) => {
+          const p = (c.path || '').replace(/^file:\\/\\//i, '');
+          if (p.includes('main.js') || p.includes('README.md')) {
+            return { exists: true, resolvedPath: p.startsWith('/') ? p : '/fixture/' + p, kind: 'file' };
+          }
+          return { exists: false, resolvedPath: '' };
+        }),
+      }),
+      openTerminalFile: async (args) => {
+        state.openedFiles.push(args);
+        if ((args.target || '').includes('main.js')) {
+          return {
+            ok: true,
+            mode: 'project-files',
+            kind: 'file',
+            projectPath: args.projectPath || '/fixture',
+            projectId: 'p1',
+            rootId: 'r1',
+            relativePath: 'main.js',
+            resolvedPath: '/fixture/main.js',
+            line: args.line || null,
+            column: args.column || null,
+          };
+        }
+        return { ok: false, reason: 'blocked-executable', resolvedPath: args.target || '' };
+      },
       listModels: async () => ({
         list: stage === 'workspace-overview'
           ? [{ id: 'default', label: 'Default', hint: 'model.hint.default' }]
@@ -327,6 +364,7 @@ async function createRenderer(stage, fixture = {}) {
     source('renderer/tab-order.js'),
     source('renderer/navigation.js'),
     source('asking.js'),
+    source('renderer/terminal-links.js'),
     source('renderer/renderer.js'),
     'void 0;',
   ].join('\n'));
@@ -1109,6 +1147,59 @@ app.whenReady().then(async () => {
       activity.restoredBaselineQuiet && activity.restoredBusy, JSON.stringify(activity));
     ok('terminals without tmux still report direct output',
       activity.plainOutputBusy && activity.unconfirmedOutputBusy, JSON.stringify(activity));
+
+    const fileLinksWin = await createRenderer('terminal-file-links');
+    await waitFor(fileLinksWin, "projects.has('/fixture')", 'fixture project loaded');
+    const fileLinks = await fileLinksWin.webContents.executeJavaScript(`(async () => {
+      const state = window.__sessionTest;
+      const id = buildTab({ name: 'Shell', cwd: '/fixture', projectCwd: '/fixture', agent: 'shell' });
+      const tab = tabs.get(id);
+      materialize(tab);
+      const term = tab.term;
+      const lh = term.options.linkHandler;
+      const hoverEvent = { clientX: 40, clientY: 40 };
+      lh.hover(hoverEvent, 'file:///fixture/main.js#L42');
+      await new Promise((r) => setTimeout(r, 20));
+      const popover = tab.panelEl.querySelector('.term-link-popover');
+      const popoverVisible = Boolean(popover && !popover.classList.contains('hidden'));
+      const pathText = popover && popover.querySelector('.term-link-path')?.textContent;
+      const locText = popover && popover.querySelector('.term-link-loc')?.textContent;
+      const pastesBefore = state.pastes.length;
+      if (popover) {
+        popover.dispatchEvent(new MouseEvent('mousedown', { button: 2, bubbles: true, cancelable: true }));
+      }
+      await new Promise((r) => setTimeout(r, 10));
+      const rightClickOnPopoverDidNotPaste = state.pastes.length === pastesBefore;
+      popover.querySelector('.term-link-copy').click();
+      const copiedPath = state.clipboardWrites.at(-1);
+      lh.activate({}, 'file:///fixture/main.js#L42');
+      await new Promise((r) => setTimeout(r, 20));
+      return {
+        providerRegistered: state.linkProviders.length === 1,
+        popoverVisible,
+        pathText,
+        locText,
+        rightClickOnPopoverDidNotPaste,
+        copiedPath,
+        openedFiles: state.openedFiles,
+        fileViewTargets: state.fileViewTargets,
+      };
+    })()`);
+    ok('terminal registers file link provider and hover popover copies clean path without right-paste interference',
+      fileLinks.providerRegistered
+        && fileLinks.popoverVisible
+        && fileLinks.pathText === '/fixture/main.js'
+        && fileLinks.locText === ':42'
+        && fileLinks.rightClickOnPopoverDidNotPaste
+        && fileLinks.copiedPath === '/fixture/main.js',
+      JSON.stringify(fileLinks));
+    ok('clicking an OSC 8 file link routes project files to Project Files with line number',
+      fileLinks.openedFiles.length === 1
+        && fileLinks.openedFiles[0].line === 42
+        && fileLinks.fileViewTargets.length === 1
+        && fileLinks.fileViewTargets[0].path === 'main.js'
+        && fileLinks.fileViewTargets[0].line === 42,
+      JSON.stringify(fileLinks));
   } catch (error) {
     failures += 1;
     console.error(error && error.stack ? error.stack : error);

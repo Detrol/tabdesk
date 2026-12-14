@@ -673,7 +673,7 @@ export function createFileView({
     rootSelect.disabled = activeMemory.roots.length === 0;
   }
 
-  async function switchRoot(rootId) {
+  async function switchRoot(rootId, { skipLastFile = false } = {}) {
     if (!activeMemory || rootId === selectedRootId()) return true;
     const request = ++rootSwitchRequest;
     const memory = activeMemory;
@@ -693,7 +693,7 @@ export function createFileView({
     if (destroyed || request !== rootSwitchRequest || activeMemory !== memory
       || activeProjectPath !== projectPath || memory.projectId !== projectId
       || selectedRootId() !== rootId) return false;
-    if (memory.lastFile && memory.lastFile.rootId === rootId) {
+    if (!skipLastFile && memory.lastFile && memory.lastFile.rootId === rootId) {
       await openFile(memory.lastFile.path, { skipGuard: true });
     }
     return true;
@@ -709,7 +709,7 @@ export function createFileView({
   });
   saveButton.addEventListener('click', save);
 
-  async function activate(projectPath) {
+  async function activate(projectPath, { skipLastFile = false } = {}) {
     if (destroyed) return false;
     if (activeProjectPath === projectPath && activeMemory) return true;
     if (activeProjectPath !== null && activeProjectPath !== projectPath && !canLeave()) return false;
@@ -760,8 +760,90 @@ export function createFileView({
     enqueueWatch(projectPath, memory.projectId, memory.selectedRootId);
     await rebuildTree();
     if (destroyed || request !== activationRequest || activeMemory !== memory) return false;
-    if (memory.lastFile && memory.lastFile.rootId === memory.selectedRootId) {
+    if (!skipLastFile && memory.lastFile && memory.lastFile.rootId === memory.selectedRootId) {
       await openFile(memory.lastFile.path, { skipGuard: true });
+    }
+    return true;
+  }
+
+  function findTreeItem(targetPath) {
+    for (const item of tree.querySelectorAll('[role="treeitem"]')) {
+      if (item.dataset.path === targetPath) return item;
+    }
+    return null;
+  }
+
+  async function expandPath(relativePath, { includeSelf = false } = {}) {
+    if (!relativePath || !activeMemory) return;
+    const segments = relativePath.split('/').filter(Boolean);
+    const prefixes = includeSelf ? segments : segments.slice(0, -1);
+    let current = '';
+    for (const segment of prefixes) {
+      current = current ? `${current}/${segment}` : segment;
+      const item = findTreeItem(current);
+      if (!item || item.getAttribute('aria-disabled') === 'true') break;
+      const group = item.querySelector(':scope > [role="group"]');
+      if (!group) break;
+      setExpanded(item, true);
+      if (group.dataset.loaded !== 'true') {
+        await loadDirectory(current, group);
+        if (destroyed || !activeMemory) return;
+      }
+    }
+  }
+
+  async function openTarget({
+    projectPath,
+    rootId = null,
+    path: relativePath = '',
+    kind = 'file',
+    line = null,
+    column = null,
+  } = {}) {
+    if (destroyed || !projectPath) return false;
+    const activated = await activate(projectPath, { skipLastFile: true });
+    if (!activated || destroyed || !activeMemory) return false;
+    if (rootId && selectedRootId() !== rootId) {
+      const switched = await switchRoot(rootId, { skipLastFile: true });
+      if (!switched || destroyed || !activeMemory) return false;
+    }
+
+    await expandPath(relativePath, { includeSelf: kind === 'directory' });
+    if (destroyed || !activeMemory) return false;
+
+    if (kind === 'directory') {
+      if (relativePath && !findTreeItem(relativePath) && !activeMemory.showIgnored) {
+        activeMemory.showIgnored = true;
+        ignoredButton.setAttribute('aria-pressed', 'true');
+        await rebuildTree();
+        if (destroyed || !activeMemory) return false;
+        await expandPath(relativePath, { includeSelf: true });
+        if (destroyed || !activeMemory) return false;
+      }
+      const dirItem = relativePath ? findTreeItem(relativePath) : null;
+      if (dirItem) {
+        focusItem(dirItem);
+        if (typeof dirItem.scrollIntoView === 'function') dirItem.scrollIntoView({ block: 'nearest' });
+      }
+      return true;
+    }
+
+    if (!relativePath) return false;
+    const alreadyOpen = documentState.path === relativePath
+      && ['clean', 'dirty', 'conflict'].includes(documentState.status);
+    if (alreadyOpen) {
+      markTreeSelection(relativePath);
+    } else {
+      const opened = await openFile(relativePath);
+      if (!opened || destroyed) return false;
+    }
+
+    if (Number.isInteger(line) && line >= 1) {
+      editor.revealPosition(line, Number.isInteger(column) && column >= 1 ? column : 1);
+    }
+    const fileItem = findTreeItem(relativePath);
+    if (fileItem && typeof fileItem.scrollIntoView === 'function') {
+      fileItem.scrollIntoView({ block: 'nearest' });
     }
     return true;
   }
@@ -881,6 +963,7 @@ export function createFileView({
   return {
     element,
     activate,
+    openTarget,
     deactivate,
     canLeave,
     confirmLeave,

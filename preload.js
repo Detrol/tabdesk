@@ -87,6 +87,8 @@ contextBridge.exposeInMainWorld('api', {
     return () => ipcRenderer.removeListener('app:event', listener);
   },
   openExternal: (url) => ipcRenderer.invoke('site:open-external', url),
+  resolveTerminalLinks: (args) => ipcRenderer.invoke('term-links:resolve', args),
+  openTerminalFile: (args) => ipcRenderer.invoke('term-links:open', args),
   appVersion: () => ipcRenderer.invoke('app:version'),
 
   // Export / import of the portable light layer (memory, CLAUDE.md, prefs).

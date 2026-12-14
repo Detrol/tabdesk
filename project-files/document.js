@@ -326,8 +326,17 @@ async function writeDocument(target, request, options = {}) {
   }
 }
 
+async function probeTextFile(realPath, io = fs) {
+  const snapshot = await readBytes({ real: realPath }, io);
+  if (!snapshot.ok) return snapshot;
+  const decoded = decode(snapshot.bytes);
+  if (!decoded.ok) return decoded;
+  return { ok: true };
+}
+
 module.exports = {
   MAX_BYTES,
   readDocument,
   writeDocument,
+  probeTextFile,
 };

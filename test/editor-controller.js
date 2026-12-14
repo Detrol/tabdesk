@@ -1264,6 +1264,119 @@ app.on('ready', async () => {
         && overwriteMismatchCalls[1].content === 'newer-before-r2';
       await overwriteMismatchView.destroy();
 
+      // openTarget: worktree root switch, parent expansion, line/col jump, dirty preserve, directory focus
+      const targetApi = {
+        async openProjectFiles() {
+          return {
+            ok: true,
+            projectId: 'p-target',
+            roots: [
+              { id: 'main', kind: 'main', label: 'main' },
+              { id: 'wt', kind: 'worktree', label: 'feat-x' },
+            ],
+          };
+        },
+        async listProjectFiles({ rootId, directory }) {
+          if (rootId === 'wt' && !directory) {
+            return {
+              ok: true,
+              entries: [
+                { name: 'src', path: 'src', kind: 'directory', hidden: false, ignored: false, symlink: false },
+              ],
+            };
+          }
+          if (rootId === 'wt' && directory === 'src') {
+            return {
+              ok: true,
+              entries: [
+                { name: 'app.js', path: 'src/app.js', kind: 'file', hidden: false, ignored: false, symlink: false },
+              ],
+            };
+          }
+          return { ok: true, entries: [] };
+        },
+        async readProjectFile({ path: filePath }) {
+          if (filePath === 'src/app.js') {
+            return {
+              ok: true,
+              path: 'src/app.js',
+              content: 'line one\\nline two\\nconst target = 42;\\n',
+              revision: 'a'.repeat(64),
+              ignored: false,
+            };
+          }
+          return { ok: false, error: 'deleted' };
+        },
+        async writeProjectFile() { return { ok: true, revision: 'b'.repeat(64) }; },
+        async watchProjectFiles() { return { ok: true }; },
+        async unwatchProjectFiles() { return { ok: true }; },
+        onProjectFilesChanged() { return () => {}; },
+      };
+      const targetView = TabDeskFiles.createFileView({
+        api: targetApi,
+        t: (key) => key,
+        confirmDiscard: () => false,
+      });
+      document.body.append(targetView.element);
+      const targetOpened = await targetView.openTarget({
+        projectPath: '/project',
+        rootId: 'wt',
+        path: 'src/app.js',
+        kind: 'file',
+        line: 3,
+        column: 7,
+      });
+      const targetRootSelect = targetView.element.querySelector('.files-root');
+      const targetSrcDir = [...targetView.element.querySelectorAll('[role="treeitem"]')]
+        .find((item) => item.dataset.path === 'src');
+      const activeLineAfterOpen = targetView.element.querySelector('.cm-activeLine')?.textContent;
+      const revealCheck = create({ label: 'Reveal position test' });
+      revealCheck.editor.setDocument('line one\\nline two\\nconst target = 42;\\n', { anchor: 0, head: 0 });
+      revealCheck.editor.revealPosition(3, 7);
+      const expectedPos = 'line one\\nline two\\n'.length + 6;
+      const revealSelection = revealCheck.editor.getSelection();
+      revealCheck.editor.destroy();
+      revealCheck.host.remove();
+      const targetJumpedToLine = Boolean(
+        targetOpened
+        && targetRootSelect.value === 'wt'
+        && targetSrcDir && targetSrcDir.getAttribute('aria-expanded') === 'true'
+        && activeLineAfterOpen === 'const target = 42;'
+        && revealSelection.anchor === expectedPos
+        && revealSelection.head === expectedPos
+      );
+      await replaceFileText(targetView, '// edit\\nline two\\nconst target = 42;\\n');
+      const targetDirtyBefore = targetView.hasUnsavedChanges();
+      const targetReopened = await targetView.openTarget({
+        projectPath: '/project',
+        rootId: 'wt',
+        path: 'src/app.js',
+        kind: 'file',
+        line: 2,
+        column: 1,
+      });
+      const activeLineAfterReopen = targetView.element.querySelector('.cm-activeLine')?.textContent;
+      const targetPreservedDirty = Boolean(
+        targetDirtyBefore
+        && targetReopened
+        && targetView.hasUnsavedChanges()
+        && targetView.element.querySelector('.cm-content').textContent.includes('// edit')
+        && activeLineAfterReopen === 'line two'
+      );
+      const targetDirOpened = await targetView.openTarget({
+        projectPath: '/project',
+        rootId: 'wt',
+        path: 'src',
+        kind: 'directory',
+      });
+      const targetDirFocused = Boolean(
+        targetDirOpened
+        && targetSrcDir
+        && document.activeElement === targetSrcDir
+      );
+      await targetView.destroy();
+      targetView.element.remove();
+
       return {
         suppressed,
         clamped,
@@ -1343,6 +1456,9 @@ app.on('ready', async () => {
         overwriteReadEditAdvancesRevision,
         overwriteMismatchRemainsConflict,
         overwriteMismatchAdvancesRevision,
+        targetJumpedToLine,
+        targetPreservedDirty,
+        targetDirFocused,
       };
     })()`);
 
@@ -1446,6 +1562,12 @@ app.on('ready', async () => {
       result.overwriteMismatchRemainsConflict);
     ok('retry after overwrite mismatch uses the newer disk revision',
       result.overwriteMismatchAdvancesRevision);
+    ok('openTarget switches to worktree root, expands parents, and jumps to line and column',
+      result.targetJumpedToLine);
+    ok('openTarget on an already-open dirty file jumps without discarding edits',
+      result.targetPreservedDirty);
+    ok('openTarget on a directory expands and focuses it in the tree',
+      result.targetDirFocused);
   } catch (error) {
     failures += 1;
     console.error(error && error.stack ? error.stack : error);

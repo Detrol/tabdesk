@@ -291,6 +291,19 @@ export function createEditor({
       return { anchor, head };
     },
 
+    revealPosition(line, column = 1) {
+      if (destroyed || !Number.isInteger(line) || line < 1) return;
+      const clampedLine = Math.max(1, Math.min(line, view.state.doc.lines));
+      const docLine = view.state.doc.line(clampedLine);
+      const colOffset = Number.isInteger(column) && column > 1 ? column - 1 : 0;
+      const pos = Math.min(docLine.from + colOffset, docLine.to);
+      view.dispatch({
+        selection: { anchor: pos, head: pos },
+        effects: EditorView.scrollIntoView(pos, { y: 'center' }),
+      });
+      view.focus();
+    },
+
     focus() {
       if (!destroyed) view.focus();
     },

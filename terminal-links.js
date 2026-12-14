@@ -1,0 +1,272 @@
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const MAX_CANDIDATES = 64;
+const MAX_PATH_LENGTH = 4096;
+
+const BLOCKED_EXTERNAL_EXTENSIONS = new Set([
+  '.desktop',
+  '.sh',
+  '.bash',
+  '.zsh',
+  '.fish',
+  '.ksh',
+  '.csh',
+  '.appimage',
+  '.run',
+  '.bin',
+  '.elf',
+  '.exe',
+  '.bat',
+  '.cmd',
+  '.com',
+  '.msi',
+  '.ps1',
+  '.vbs',
+  '.jar',
+  '.command',
+  '.action',
+  '.workflow',
+  '.deb',
+  '.rpm',
+  '.flatpakref',
+]);
+
+function positiveInt(value) {
+  const num = Number(value);
+  return Number.isInteger(num) && num >= 1 ? num : null;
+}
+
+function parseHashLocation(hash) {
+  if (!hash) return { line: null, column: null, endLine: null };
+  const body = hash.startsWith('#') ? hash.slice(1) : hash;
+  const match = /^L?(\d+)(?:C(\d+))?(?:-L?(\d+)(?:C\d+)?)?$/i.exec(body);
+  if (!match) return { line: null, column: null, endLine: null };
+  return {
+    line: positiveInt(match[1]),
+    column: positiveInt(match[2]),
+    endLine: positiveInt(match[3]),
+  };
+}
+
+function pathExists(io, candidate) {
+  try {
+    io.statSync(candidate);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function parseFileUrl(raw, io = fs) {
+  if (
+    typeof raw !== 'string' ||
+    !/^file:\/\//i.test(raw) ||
+    raw.includes('\0') ||
+    raw.length > MAX_PATH_LENGTH
+  ) {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch (_) {
+    return null;
+  }
+  const host = (parsed.hostname || '').toLowerCase();
+  if (host && host !== 'localhost') return null;
+
+  let pathname;
+  try {
+    pathname = decodeURIComponent(parsed.pathname);
+  } catch (_) {
+    return null;
+  }
+  if (!pathname || pathname.includes('\0')) return null;
+
+  let { line, column, endLine } = parseHashLocation(parsed.hash);
+  if (!line) {
+    const suffix = /:(\d+)(?::(\d+))?$/.exec(pathname);
+    if (suffix && !pathExists(io, pathname)) {
+      pathname = pathname.slice(0, suffix.index);
+      line = positiveInt(suffix[1]);
+      column = positiveInt(suffix[2]);
+    }
+  }
+  return { path: pathname, line, column, endLine };
+}
+
+function expandHome(value, homeDir) {
+  if (!homeDir) return value;
+  if (value === '~') return homeDir;
+  if (value.startsWith('~/')) return path.join(homeDir, value.slice(2));
+  return value;
+}
+
+function resolveSinglePath(rawInput, cwd, { io = fs, homeDir = os.homedir() } = {}) {
+  if (typeof rawInput !== 'string') return { exists: false, resolvedPath: '' };
+  const trimmed = rawInput.trim();
+  if (!trimmed || trimmed.includes('\0') || trimmed.length > MAX_PATH_LENGTH) {
+    return { exists: false, resolvedPath: '' };
+  }
+
+  let candidatePath = trimmed;
+  let line = null;
+  let column = null;
+  let endLine = null;
+
+  if (/^file:\/\//i.test(trimmed)) {
+    const parsed = parseFileUrl(trimmed, io);
+    if (!parsed) return { exists: false, resolvedPath: '' };
+    candidatePath = parsed.path;
+    line = parsed.line;
+    column = parsed.column;
+    endLine = parsed.endLine;
+  } else {
+    candidatePath = expandHome(candidatePath, homeDir);
+  }
+
+  let resolvedPath;
+  if (path.isAbsolute(candidatePath)) {
+    resolvedPath = path.resolve(candidatePath);
+  } else if (typeof cwd === 'string' && cwd && path.isAbsolute(cwd) && !cwd.includes('\0')) {
+    resolvedPath = path.resolve(cwd, candidatePath);
+  } else {
+    return { exists: false, resolvedPath: '' };
+  }
+
+  try {
+    const stat = io.statSync(resolvedPath);
+    const kind = stat.isDirectory() ? 'directory' : stat.isFile() ? 'file' : 'other';
+    return { exists: kind !== 'other', resolvedPath, kind, line, column, endLine };
+  } catch (_) {
+    return { exists: false, resolvedPath, kind: null, line, column, endLine };
+  }
+}
+
+function hasBlockedExtension(filePath) {
+  const ext = path.extname(filePath || '').toLowerCase();
+  return Boolean(ext && BLOCKED_EXTERNAL_EXTENSIONS.has(ext));
+}
+
+function classifyExternalTarget(resolvedPath, io = fs, platform = process.platform) {
+  let real;
+  let stat;
+  try {
+    real = io.realpathSync(resolvedPath);
+    stat = io.statSync(real);
+  } catch (error) {
+    return { allowed: false, reason: error && error.code === 'ENOENT' ? 'missing' : 'open-failed' };
+  }
+
+  if (stat.isDirectory()) return { allowed: true, kind: 'directory', real };
+  if (!stat.isFile()) return { allowed: false, reason: 'not-file' };
+  if (hasBlockedExtension(resolvedPath) || hasBlockedExtension(real)) {
+    return { allowed: false, reason: 'blocked-executable' };
+  }
+  if (platform !== 'win32' && (stat.mode & 0o111) !== 0) {
+    return { allowed: false, reason: 'blocked-executable' };
+  }
+  return { allowed: true, kind: 'file', real };
+}
+
+function createTerminalLinks(options = {}) {
+  const io = options.fs || fs;
+  const home = options.os || os;
+  const shell = options.shell;
+  const projectFiles = options.projectFiles || null;
+  const platform = options.platform || process.platform;
+
+  function resolvePaths({ cwd, candidates } = {}) {
+    if (!Array.isArray(candidates) || !candidates.length) return { results: [] };
+    const homeDir = typeof home.homedir === 'function' ? home.homedir() : '';
+    const slice = candidates.slice(0, MAX_CANDIDATES);
+    const results = slice.map((entry) => {
+      const raw =
+        typeof entry === 'string' ? entry : entry && (entry.uri || entry.path || entry.raw);
+      const res = resolveSinglePath(raw, cwd, { io, homeDir });
+      return {
+        exists: res.exists,
+        resolvedPath: res.resolvedPath,
+        kind: res.kind || null,
+        line: res.line || null,
+        column: res.column || null,
+        endLine: res.endLine || null,
+      };
+    });
+    return { results };
+  }
+
+  async function openTarget(args = {}) {
+    const { target, uri, cwd, projectPath } = args;
+    const homeDir = typeof home.homedir === 'function' ? home.homedir() : '';
+    const resolved = resolveSinglePath(uri || target, cwd, { io, homeDir });
+    const line = positiveInt(args.line) || resolved.line;
+    const column = positiveInt(args.column) || resolved.column;
+    const endLine = positiveInt(args.endLine) || resolved.endLine;
+
+    if (!resolved.exists) {
+      return {
+        ok: false,
+        reason: 'missing',
+        resolvedPath: resolved.resolvedPath || String(target || uri || ''),
+      };
+    }
+
+    if (projectPath && projectFiles && typeof projectFiles.locatePath === 'function') {
+      const located = await projectFiles.locatePath(projectPath, resolved.resolvedPath);
+      if (
+        located &&
+        located.ok &&
+        (located.kind === 'directory' || (located.kind === 'file' && located.openableInEditor))
+      ) {
+        return {
+          ok: true,
+          mode: 'project-files',
+          kind: located.kind,
+          projectPath,
+          projectId: located.projectId,
+          rootId: located.rootId,
+          relativePath: located.relativePath,
+          resolvedPath: resolved.resolvedPath,
+          line,
+          column,
+          endLine,
+        };
+      }
+    }
+
+    const classification = classifyExternalTarget(resolved.resolvedPath, io, platform);
+    if (!classification.allowed) {
+      return { ok: false, reason: classification.reason, resolvedPath: resolved.resolvedPath };
+    }
+
+    if (!shell || typeof shell.openPath !== 'function') {
+      return { ok: false, reason: 'open-failed', resolvedPath: resolved.resolvedPath };
+    }
+    const err = await shell.openPath(classification.real);
+    if (err) {
+      return { ok: false, reason: 'open-failed', error: err, resolvedPath: resolved.resolvedPath };
+    }
+    return {
+      ok: true,
+      mode: 'external',
+      kind: classification.kind,
+      resolvedPath: resolved.resolvedPath,
+    };
+  }
+
+  return {
+    resolvePaths,
+    openTarget,
+  };
+}
+
+module.exports = {
+  BLOCKED_EXTERNAL_EXTENSIONS,
+  classifyExternalTarget,
+  createTerminalLinks,
+  parseFileUrl,
+  resolveSinglePath,
+};
