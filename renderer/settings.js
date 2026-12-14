@@ -723,17 +723,55 @@ function fmtTokens(n) {
   if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
   if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M';
   if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K';
-  return String(n | 0);
+  return String(Math.round(n || 0));
 }
-const fmtCost = (c) => '≈$' + (c >= 100 ? c.toFixed(0) : c.toFixed(2));
+
+function fmtUsageLine(tokens, msgs) {
+  const parts = [];
+  if (tokens > 0 || !msgs) {
+    parts.push(window.t('settings.stats.tokens', { tokens: fmtTokens(tokens || 0) }));
+  }
+  if (msgs > 0) {
+    parts.push(window.t('settings.stats.msgCount', { msgs: msgs.toLocaleString() }));
+  }
+  return parts.join(' · ');
+}
 
 async function loadStats() {
   const u = await window.api.getUsageStats();
   if (!u || !u.total) return;
-  el('st-total').textContent = `${fmtTokens(u.total.tokens)} · ${fmtCost(u.total.cost)}`;
-  el('st-total').title = u.total.tokens.toLocaleString();
-  el('st-msgs').textContent = String(u.today.msgs);
-  el('st-span').textContent = window.t('settings.stats.days', { days: u.total.days });
+  const totalTokens = Number(u.total.tokens) || 0;
+  const totalMsgs = Number(u.total.msgs) || 0;
+  const weekTokens = Number(u.week && u.week.tokens) || 0;
+  const weekMsgs = Number(u.week && u.week.msgs) || 0;
+  const todayMsgs = Number(u.today && u.today.msgs) || 0;
+
+  el('st-total').textContent = fmtUsageLine(totalTokens, totalMsgs);
+  el('st-total').title = totalTokens.toLocaleString();
+  el('st-week').textContent = fmtUsageLine(weekTokens, weekMsgs);
+  el('st-week').title = weekTokens.toLocaleString();
+  el('st-msgs').textContent = todayMsgs.toLocaleString();
+  el('st-span').textContent = window.t('settings.stats.days', { days: u.total.days || 0 });
+
+  const list = el('st-by-runtime');
+  const empty = el('st-by-runtime-empty');
+  list.textContent = '';
+  const entries = Object.entries(u.byRuntime || {}).sort(
+    ([, a], [, b]) => (b.tokens || 0) - (a.tokens || 0) || (b.msgs || 0) - (a.msgs || 0),
+  );
+  empty.classList.toggle('hidden', entries.length > 0);
+  for (const [id, item] of entries) {
+    const row = document.createElement('div');
+    const dt = document.createElement('dt');
+    const dd = document.createElement('dd');
+    dt.textContent = item.label || id;
+    const rtTokens = Number(item.tokens) || 0;
+    const rtMsgs = Number(item.msgs) || 0;
+    dd.textContent = fmtUsageLine(rtTokens, rtMsgs);
+    if (rtTokens > 0) dd.title = rtTokens.toLocaleString();
+    row.append(dt, dd);
+    list.appendChild(row);
+  }
 }
 
 async function loadAbout() {
