@@ -12,31 +12,49 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { createAgentRuntimes } = require('../runtimes');
+
+function defaultProtectedSyncPaths() {
+  const runtimes = createAgentRuntimes({ env: {} });
+  try {
+    return runtimes.protectedSyncPaths();
+  } finally {
+    runtimes.dispose();
+  }
+}
 
 // Directories that are either rebuildable, enormous, or another tool's job.
 // .venv and node_modules are on this list twice over: they are the two places
 // a project keeps executables it did not write, and app-runner/preview-runner
 // will happily run what it finds in them.
-const DEFAULT_IGNORES = [
-  '.git', 'node_modules', '.venv', 'venv', 'env', '__pycache__',
-  'dist', 'build', 'out', 'target', '.cache', '.next', '.nuxt',
-  '.DS_Store', '.idea', '.vscode', 'coverage', '.pytest_cache',
-
-  // Not size, not noise — these two are read as instructions rather than data.
-  //
-  // A tab starts `claude --dangerously-skip-permissions` (agents.js) with the project
-  // as its working directory. CLAUDE.md is loaded into that agent's context
-  // automatically, and .claude/settings.json can define hooks, which are
-  // commands the agent runs on its own. Either arriving over file sync would
-  // reach the agent without passing the trust dialog, because the dialog
-  // guards Run and Preview — not opening a tab.
-  //
-  // CLAUDE.md is not lost by this: it already travels in the portable bundle,
-  // which shows every file as new/changed/unchanged before writing anything.
-  // The split is deliberate — code moves by file sync, instructions move by
-  // the reviewed path.
-  'CLAUDE.md', '.claude',
+//
+// In addition, every registered Agent Runtime's instruction files and project
+// config/hook/skill directories are excluded unconditionally (even for runtimes
+// not currently installed on PATH). Sessions can run auto-approving agents in
+// the synced folder without passing the Run/Preview trust dialog, so code moves
+// by live file sync while instructions move via the reviewed Portable Bundle.
+const BASE_IGNORES = [
+  '.git',
+  'node_modules',
+  '.venv',
+  'venv',
+  'env',
+  '__pycache__',
+  'dist',
+  'build',
+  'out',
+  'target',
+  '.cache',
+  '.next',
+  '.nuxt',
+  '.DS_Store',
+  '.idea',
+  '.vscode',
+  'coverage',
+  '.pytest_cache',
 ];
+
+const DEFAULT_IGNORES = [...new Set([...BASE_IGNORES, ...defaultProtectedSyncPaths()])];
 
 // 50 MB. Past this it is not a source file, and the sync is not a backup tool.
 const DEFAULT_MAX_BYTES = 50 * 1024 * 1024;
@@ -60,7 +78,9 @@ function readGitignore(root) {
       if (/[*?[\]]/.test(line)) continue;
       out.push(line.replace(/^\//, '').replace(/\/$/, ''));
     }
-  } catch (_) { /* no .gitignore is the common case */ }
+  } catch (_) {
+    /* no .gitignore is the common case */
+  }
   return out;
 }
 
@@ -84,8 +104,16 @@ function makeMatcher(ignores) {
 function build(root, options) {
   const opts = options || {};
   const maxBytes = opts.maxBytes || DEFAULT_MAX_BYTES;
-  const ignores = [...DEFAULT_IGNORES, ...(opts.ignores || []),
-    ...(opts.useGitignore === false ? [] : readGitignore(root))];
+  const runtimeProtected =
+    opts.runtimes && typeof opts.runtimes.protectedSyncPaths === 'function'
+      ? opts.runtimes.protectedSyncPaths()
+      : [];
+  const ignores = [
+    ...DEFAULT_IGNORES,
+    ...runtimeProtected,
+    ...(opts.ignores || []),
+    ...(opts.useGitignore === false ? [] : readGitignore(root)),
+  ];
   const ignored = makeMatcher(ignores);
 
   const files = {};
@@ -94,7 +122,11 @@ function build(root, options) {
 
   const walk = (dir, prefix) => {
     let entries;
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (_) {
+      return;
+    }
     for (const entry of entries) {
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (ignored(rel)) continue;
@@ -103,13 +135,30 @@ function build(root, options) {
       // Symlinks are recorded as skipped rather than followed: following them
       // can walk out of the project entirely, and recreating them on the other
       // machine is a different feature with different questions.
-      if (entry.isSymbolicLink()) { skipped.push({ path: rel, why: 'symlink' }); continue; }
-      if (entry.isDirectory()) { walk(abs, rel); continue; }
-      if (!entry.isFile()) { skipped.push({ path: rel, why: 'not-a-file' }); continue; }
+      if (entry.isSymbolicLink()) {
+        skipped.push({ path: rel, why: 'symlink' });
+        continue;
+      }
+      if (entry.isDirectory()) {
+        walk(abs, rel);
+        continue;
+      }
+      if (!entry.isFile()) {
+        skipped.push({ path: rel, why: 'not-a-file' });
+        continue;
+      }
 
       let st;
-      try { st = fs.statSync(abs); } catch (_) { skipped.push({ path: rel, why: 'unreadable' }); continue; }
-      if (st.size > maxBytes) { skipped.push({ path: rel, why: 'too-big', size: st.size }); continue; }
+      try {
+        st = fs.statSync(abs);
+      } catch (_) {
+        skipped.push({ path: rel, why: 'unreadable' });
+        continue;
+      }
+      if (st.size > maxBytes) {
+        skipped.push({ path: rel, why: 'too-big', size: st.size });
+        continue;
+      }
 
       try {
         files[rel] = {

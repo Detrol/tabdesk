@@ -7,6 +7,7 @@ const kit = require('./kit');
 const sessionsKit = require('./sessions-kit');
 const quotaKit = require('./quota-kit');
 const statsWorker = require('./stats-worker');
+const { createPortable } = require('./portable');
 
 const ASKING_BULLET = /^[ \t]{0,4}[●•][ \t]+\S/;
 const ASKING_WRAP = /^[ \t]{2,}\S/;
@@ -286,7 +287,21 @@ function emptyStatsPayload() {
 
 function createAgentRuntimes(options = {}) {
   const homeDir = path.resolve(options.homeDir || os.homedir());
-  const userDataDir = options.userDataDir ? path.resolve(options.userDataDir) : null;
+  const getUserDataDir = () => {
+    const raw =
+      typeof options.userDataDir === 'function' ? options.userDataDir() : options.userDataDir;
+    return raw ? path.resolve(raw) : null;
+  };
+  const getProjectsRoot = () => {
+    const raw =
+      typeof options.projectsRoot === 'function' ? options.projectsRoot() : options.projectsRoot;
+    return raw ? path.resolve(raw) : null;
+  };
+  const getAppVersion = () =>
+    (typeof options.appVersion === 'function' ? options.appVersion() : options.appVersion) || null;
+  const getHostname = () =>
+    (typeof options.hostname === 'function' ? options.hostname() : options.hostname) ||
+    os.hostname();
   const env = { ...(options.env || process.env) };
   const settings = options.settings || createMemorySettings();
   const isValidProject =
@@ -309,7 +324,9 @@ function createAgentRuntimes(options = {}) {
 
   const ctx = {
     homeDir,
-    userDataDir,
+    get userDataDir() {
+      return getUserDataDir();
+    },
     env,
     clock,
     execCli,
@@ -1105,12 +1122,13 @@ function createAgentRuntimes(options = {}) {
     const nowMs = kit.nowOf(clock);
     const hasCustomDefs = Array.isArray(options.definitions);
     const hasCustomExecCli = typeof rawPorts.execCli === 'function';
+    const currentUserDataDir = getUserDataDir();
     if (!hasCustomDefs && !hasCustomExecCli) {
-      return statsWorker.runStatsWorker({ homeDir, userDataDir, env, nowMs });
+      return statsWorker.runStatsWorker({ homeDir, userDataDir: currentUserDataDir, env, nowMs });
     }
     return statsWorker.collectAllStats({
       homeDir,
-      userDataDir,
+      userDataDir: currentUserDataDir,
       env,
       nowMs,
       execCli,
@@ -1118,20 +1136,24 @@ function createAgentRuntimes(options = {}) {
     });
   }
 
-  const portable = {
-    scan: () => ({
-      format: 'tabdesk-portable',
-      version: 2,
-      runtimes: definitions.map((def) => ({
-        id: def.id,
-        instructions: def.instructions || null,
-        hasMemory: Boolean(def.memory),
-      })),
-    }),
-    buildBundle: () => ({ ok: false, error: 'not implemented' }),
-    plan: () => ({ ok: false, error: 'not implemented' }),
-    apply: () => ({ ok: false, error: 'not implemented' }),
-  };
+  const portable = createPortable({
+    ctx,
+    definitions,
+    byId,
+    settings,
+    getProjectsRoot,
+    getUserDataDir,
+    getAppVersion,
+    getHostname,
+    readProjectRuntimesMap,
+    readLaunchOptionsMap,
+    readConfiguredDefaultRuntime,
+    resolveGlobalInstructionPath,
+    findOption,
+    isOptionValueValid,
+    optionKey,
+    emit,
+  });
 
   function extensionDrivers() {
     const installedIds = new Set(installedDefinitions().map((d) => d.id));

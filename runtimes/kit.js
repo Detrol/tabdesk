@@ -352,6 +352,10 @@ function formatCommand(argv) {
   return argv.map(shellQuote).join(' ');
 }
 
+function slugify(absPath) {
+  return String(absPath).replace(/[^A-Za-z0-9]/g, '-');
+}
+
 module.exports = {
   SAFE_ID,
   SAFE_SESSION_ID,
@@ -383,4 +387,5 @@ module.exports = {
   createQuotaCache,
   shellQuote,
   formatCommand,
+  slugify,
 };

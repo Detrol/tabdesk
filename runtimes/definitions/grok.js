@@ -351,6 +351,9 @@ module.exports = {
     project: 'AGENTS.md',
     global: (ctx) => path.join(homeDir(ctx), 'AGENTS.md'),
   },
+  memory: {
+    globalDir: (ctx) => path.join(homeDir(ctx), 'memory'),
+  },
   syncProtected: ['AGENTS.md', '.grok', '.agents'],
   tui: {
     nativeSelection: true,

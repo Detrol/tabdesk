@@ -430,7 +430,7 @@ module.exports = {
     project: 'AGENTS.md',
     global: (ctx) => path.join(path.resolve(ctx.homeDir), '.gemini', 'GEMINI.md'),
   },
-  syncProtected: ['AGENTS.md', '.gemini', '.agent', '.agents'],
+  syncProtected: ['AGENTS.md', 'GEMINI.md', '.gemini', '.agent', '.agents'],
   tui: {
     nativeSelection: true,
     dedupeRedraws: true,
