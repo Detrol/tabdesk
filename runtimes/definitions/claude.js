@@ -79,4 +79,65 @@ module.exports = {
       apply: (value) => ({ args: ['--effort', value] }),
     },
   ],
+  extensions: {
+    envVars: ['CLAUDE_CONFIG_DIR'],
+    skills: {
+      globalRoot: (ctx) => path.join(homeDir(ctx), 'skills'),
+      projectRoot: (_ctx, projectPath) => path.join(projectPath, '.claude', 'skills'),
+      sharedScopes: [],
+      sharedLinkScopes: ['global', 'project'],
+      nativeToggle: true,
+      toggleDriver: 'config',
+      matchByName: true,
+      configFiles(ctx, ancestors = []) {
+        const files = [settingsFile(ctx)];
+        for (const base of ancestors) {
+          files.push(
+            path.join(base, '.claude', 'settings.json'),
+            path.join(base, '.claude', 'settings.local.json'),
+          );
+        }
+        return files;
+      },
+      writeTarget(ctx, projectPath) {
+        return projectPath
+          ? path.join(projectPath, '.claude', 'settings.local.json')
+          : settingsFile(ctx);
+      },
+      readSkillEnabled(config, name) {
+        const override = config && config.skillOverrides && config.skillOverrides[name];
+        if (['on', 'off', 'name-only', 'user-invocable-only'].includes(override)) {
+          return override !== 'off';
+        }
+        return undefined;
+      },
+      applySkillEnabled(config, name, enabled) {
+        config.skillOverrides ||= {};
+        if (
+          !config.skillOverrides ||
+          Array.isArray(config.skillOverrides) ||
+          typeof config.skillOverrides !== 'object'
+        ) {
+          throw new Error('Invalid Claude skillOverrides setting');
+        }
+        config.skillOverrides[name] = enabled ? 'on' : 'off';
+        return config;
+      },
+    },
+    plugins: {
+      driver: 'cli',
+      scopes: ['global', 'project'],
+      installScopes: ['global', 'project'],
+      requiresTrust: false,
+      toggleSupported: true,
+      previewArgs: ['plugin', 'list', '--available', '--json'],
+      manifestFiles: ['.claude-plugin/plugin.json', 'plugin.json'],
+      roots: (ctx, scope, projectPath) =>
+        scope === 'global'
+          ? [path.join(homeDir(ctx), 'plugins')]
+          : projectPath
+            ? [path.join(projectPath, '.claude', 'plugins')]
+            : [],
+    },
+  },
 };

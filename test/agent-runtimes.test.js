@@ -1319,7 +1319,7 @@ describe('AgentRuntimes — classifyScreen, instructions, protectedSyncPaths, an
     const stats = await h.bridge.getStats();
     assert.equal(stats.total.tokens, 0);
     assert.deepEqual(stats.byRuntime, {});
-    assert.deepEqual(h.runtimes.extensionDrivers(), []);
+    assert.equal(h.runtimes.extensionDrivers().length, 7);
     assert.equal(typeof h.runtimes.portable.scan, 'function');
     h.runtimes.dispose();
 

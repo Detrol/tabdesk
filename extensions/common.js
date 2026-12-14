@@ -6,8 +6,16 @@ const { execFile, spawn } = require('child_process');
 const { promisify } = require('util');
 const jsonc = require('jsonc-parser');
 const toml = require('smol-toml');
+const { createAgentRuntimes, DEFAULT_DEFINITIONS } = require('../runtimes');
 
 const MAX_BYTES = 8 * 1024 * 1024;
+const DEFAULT_ISOLATED_ENV_VARS = [
+  ...new Set(
+    DEFAULT_DEFINITIONS.flatMap((def) =>
+      def.extensions && Array.isArray(def.extensions.envVars) ? def.extensions.envVars : [],
+    ),
+  ),
+];
 const exec = promisify(execFile);
 const idFor = (kind, key) =>
   `${kind}-${crypto.createHash('sha256').update(key).digest('hex').slice(0, 32)}`;
@@ -185,66 +193,34 @@ function updateJson(file, mutate) {
   return writeText(file, content, snapshot.revision);
 }
 
-function environment(home) {
+function environment(home, envVars = DEFAULT_ISOLATED_ENV_VARS, baseEnv = null) {
+  if (baseEnv && typeof baseEnv === 'object') {
+    return { ...baseEnv };
+  }
+  const resolvedHome = path.resolve(home || os.homedir());
   const env = { ...process.env };
-  if (home !== os.homedir()) {
-    for (const key of [
-      'CODEX_HOME',
-      'CLAUDE_CONFIG_DIR',
-      'KIMI_CODE_HOME',
-      'KIMI_HOME',
-      'GROK_HOME',
-      'AGY_HOME',
-      'XDG_CONFIG_HOME',
-      'OPENCODE_CONFIG',
-      'OPENCODE_CONFIG_DIR',
-      'OPENCODE_CONFIG_CONTENT',
-    ])
-      delete env[key];
-    env.HOME = home;
-    env.USERPROFILE = home;
+  if (resolvedHome !== path.resolve(os.homedir())) {
+    for (const key of envVars) delete env[key];
+    env.HOME = resolvedHome;
+    env.USERPROFILE = resolvedHome;
   }
   return env;
 }
 
-function runtimeEnv(ctx, key) {
-  return (
-    (!ctx.home || path.resolve(ctx.home) === path.resolve(os.homedir())
-      ? process.env[key]
-      : ctx.env?.[key]) || ''
-  );
+function resolveExtensionContext(ctx) {
+  if (ctx && ctx.ext) return ctx.ext;
+  const home = path.resolve((ctx && ctx.home) || os.homedir());
+  const baseEnv = environment(home, DEFAULT_ISOLATED_ENV_VARS);
+  const env = ctx && ctx.env ? { ...baseEnv, ...ctx.env } : baseEnv;
+  const runtimes = createAgentRuntimes({ homeDir: home, env });
+  const ext = runtimes.extensionContext();
+  runtimes.dispose();
+  return ext;
 }
 
-function openCodeConfigDirectory(ctx) {
-  const home = ctx.home || os.homedir();
-  return path.resolve(
-    runtimeEnv(ctx, 'OPENCODE_CONFIG_DIR') ||
-      path.join(runtimeEnv(ctx, 'XDG_CONFIG_HOME') || path.join(home, '.config'), 'opencode'),
-  );
-}
-
-function openCodeConfigSources(ctx, ancestors = ctx.projectPath ? [ctx.projectPath] : []) {
-  const result = [];
-  const add = (directory, scope) => {
-    for (const name of ['opencode.json', 'opencode.jsonc'])
-      result.push({ path: path.join(directory, name), scope });
-  };
-  const home = ctx.home || os.homedir();
-  add(
-    path.join(runtimeEnv(ctx, 'XDG_CONFIG_HOME') || path.join(home, '.config'), 'opencode'),
-    'global',
-  );
-  const custom = runtimeEnv(ctx, 'OPENCODE_CONFIG');
-  if (custom) result.push({ path: path.resolve(custom), scope: 'global' });
-  for (const base of ancestors) add(base, 'project');
-  for (const base of ancestors) add(path.join(base, '.opencode'), 'project');
-  if (runtimeEnv(ctx, 'OPENCODE_CONFIG_DIR')) add(openCodeConfigDirectory(ctx), 'global');
-  return result.filter(
-    (entry, index) => result.findIndex((other) => other.path === entry.path) === index,
-  );
-}
-
-function runner(home) {
+function runner(home, ext = null) {
+  const envVars = (ext && ext.isolatedEnvVars) || DEFAULT_ISOLATED_ENV_VARS;
+  const baseEnv = ext && ext.env ? ext.env : null;
   return async (bin, args, { cwd, timeout = 20000, env = {} } = {}) => {
     if (
       typeof bin !== 'string' ||
@@ -254,7 +230,7 @@ function runner(home) {
       throw new Error('Invalid command');
     return exec(bin, args, {
       cwd,
-      env: { ...environment(home), ...env },
+      env: { ...environment(home, envVars, baseEnv), ...env },
       timeout,
       maxBuffer: MAX_BYTES,
       encoding: 'utf8',
@@ -263,12 +239,14 @@ function runner(home) {
   };
 }
 
-function codexRpc(home) {
+function codexRpc(home, ext = null) {
+  const envVars = (ext && ext.isolatedEnvVars) || DEFAULT_ISOLATED_ENV_VARS;
+  const baseEnv = ext && ext.env ? ext.env : null;
   return (method, params, { cwd, timeout = 20000 } = {}) =>
     new Promise((resolve, reject) => {
       const child = spawn('codex', ['app-server', '--stdio'], {
         cwd,
-        env: environment(home),
+        env: environment(home, envVars, baseEnv),
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       });
@@ -357,9 +335,8 @@ module.exports = {
   readJson,
   updateJson,
   readToml,
-  runtimeEnv,
-  openCodeConfigDirectory,
-  openCodeConfigSources,
+  environment,
+  resolveExtensionContext,
   runner,
   codexRpc,
 };

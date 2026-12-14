@@ -112,4 +112,17 @@ module.exports = {
       apply: (value) => ({ env: { KIMI_MODEL_THINKING_EFFORT: value } }),
     },
   ],
+  extensions: {
+    envVars: ['KIMI_CODE_HOME', 'KIMI_HOME'],
+    pluginUnavailableWarning:
+      'Kimi plugins are only exposed through its interactive manager; this runtime has no confirmed noninteractive inventory or action API.',
+    skills: {
+      globalRoot: (ctx) => path.join(homeDir(ctx), 'skills'),
+      projectRoot: (_ctx, projectPath) => path.join(projectPath, '.kimi-code', 'skills'),
+      sharedScopes: ['global', 'project'],
+      sharedLinkScopes: [],
+      nativeToggle: false,
+    },
+    plugins: null,
+  },
 };

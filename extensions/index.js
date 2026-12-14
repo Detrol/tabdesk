@@ -3,15 +3,42 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const common = require('./common');
+const { createAgentRuntimes } = require('../runtimes');
+
+function enrichAgentDescriptor(agent, ext) {
+  if (!agent || typeof agent !== 'object') return null;
+  if (agent.id === 'shell' || agent.id === null) return null;
+  const known =
+    ext && typeof ext.descriptorById === 'function' ? ext.descriptorById(agent.id) : null;
+  if (!known) return agent;
+  return {
+    ...known,
+    ...agent,
+    capabilities: agent.capabilities
+      ? { ...known.capabilities, ...agent.capabilities }
+      : known.capabilities,
+    extensions: agent.extensions !== undefined ? agent.extensions : known.extensions,
+  };
+}
 
 function createExtensions(options = {}) {
-  const home = options.home || os.homedir();
   const skills = options.skills || require('./skills');
   const plugins = options.plugins || require('./plugins');
-  const getAgents = options.getAgents || (() => require('../agents').list());
+  const providedRuntimes = options.runtimes || null;
+  const home = options.home
+    ? path.resolve(options.home)
+    : providedRuntimes
+      ? providedRuntimes.extensionContext().homeDir
+      : path.resolve(os.homedir());
+  const defaultRuntimes = providedRuntimes
+    ? null
+    : createAgentRuntimes({ homeDir: home, env: common.environment(home) });
+  const activeRuntimes = providedRuntimes || defaultRuntimes;
+  const getAgents = typeof options.getAgents === 'function' ? options.getAgents : null;
   const validProject = options.validProject || (() => false);
-  const run = options.run || common.runner(home);
-  const rpc = options.rpc || common.codexRpc(home);
+  const initialExt = activeRuntimes.extensionContext(options.home ? { home } : {});
+  const run = options.run || common.runner(home, initialExt);
+  const rpc = options.rpc || common.codexRpc(home, initialExt);
   const sources = new Map();
   let pending = Promise.resolve();
   let queued = 0;
@@ -66,7 +93,12 @@ function createExtensions(options = {}) {
     ) {
       throw new Error('The project is no longer available');
     }
-    const agents = getAgents().filter((agent) => agent.id !== 'shell');
+    const ext = activeRuntimes.extensionContext(options.home ? { home } : {});
+    const agents = getAgents
+      ? getAgents()
+          .map((agent) => enrichAgentDescriptor(agent, ext))
+          .filter(Boolean)
+      : ext.installedAgents;
     if (
       args.agent !== undefined &&
       args.agent !== 'shared' &&
@@ -76,7 +108,7 @@ function createExtensions(options = {}) {
     if (args.scope !== undefined && !['global', 'project'].includes(args.scope))
       throw new Error('Invalid scope');
     if (args.scope === 'project' && !projectPath) throw new Error('Choose a project first');
-    return { home, projectPath, agents, run, rpc, warnings: [] };
+    return { home: ext.homeDir, env: ext.env, projectPath, agents, ext, run, rpc, warnings: [] };
   }
 
   async function safe(operation) {
