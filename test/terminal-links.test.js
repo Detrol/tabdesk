@@ -57,9 +57,36 @@ test('parseFileUri and parseFileUrl handle local URIs, encodings, hashes, and re
   assert.equal(withColon.line, 18);
   assert.equal(withColon.column, 4);
 
-  assert.equal(parseFileUri('file://evil.example/etc/passwd'), null);
   assert.equal(parseFileUrl('file://evil.example/etc/passwd'), null);
   assert.equal(parseFileUri('file:///tmp/bad%00path'), null);
+
+  // Local hostname in file:// URI (e.g. ls --hyperlink, ripgrep, OSC 8 spec)
+  const localHostUri = `file://${os.hostname()}/srv/dev/app/main.js#L7`;
+  const localHostParsed = parseFileUrl(localHostUri);
+  assert.equal(localHostParsed.path, '/srv/dev/app/main.js');
+  assert.equal(localHostParsed.line, 7);
+
+  // Editor URI schemes emitted by Codex and other CLIs
+  for (const scheme of ['vscode', 'vscode-insiders', 'cursor', 'windsurf', 'zed']) {
+    const uri = `${scheme}://file/srv/dev/app/my%20file.js:42:5`;
+    const fromRenderer = parseFileUri(uri);
+    const fromMain = parseFileUrl(uri);
+    assert.equal(fromRenderer.path, '/srv/dev/app/my file.js');
+    assert.equal(fromRenderer.line, 42);
+    assert.equal(fromRenderer.column, 5);
+    assert.equal(fromMain.path, '/srv/dev/app/my file.js');
+    assert.equal(fromMain.line, 42);
+    assert.equal(fromMain.column, 5);
+  }
+  const doubleSlash = parseFileUrl('vscode://file//srv/dev/app/main.js:10');
+  assert.equal(doubleSlash.path, '/srv/dev/app/main.js');
+  assert.equal(doubleSlash.line, 10);
+
+  // Reject unsafe schemes and non-file editor hosts
+  assert.equal(parseFileUri('vscode://settings/editor'), null);
+  assert.equal(parseFileUrl('vscode://settings/editor'), null);
+  assert.equal(parseFileUri('javascript:alert(1)'), null);
+  assert.equal(parseFileUrl('javascript:alert(1)'), null);
 });
 
 test('extractFileCandidates parses absolute, home, relative, URI, and bare paths while skipping web URLs', () => {
@@ -259,6 +286,18 @@ test('createTerminalLinks resolves paths and routes project, worktree, binary, e
     });
     assert.equal(missingRes.ok, false);
     assert.equal(missingRes.reason, 'missing');
+
+    // Codex-style vscode://file/ URI routes to Project Files with line & column
+    const vscodeRes = await terminalLinks.openTarget({
+      uri: `vscode://file${mainText}:2:3`,
+      cwd: projectDir,
+      projectPath: projectDir,
+    });
+    assert.equal(vscodeRes.ok, true);
+    assert.equal(vscodeRes.mode, 'project-files');
+    assert.equal(vscodeRes.relativePath, 'src/app.js');
+    assert.equal(vscodeRes.line, 2);
+    assert.equal(vscodeRes.column, 3);
 
     // classifyExternalTarget allows directories
     const extDir = classifyExternalTarget(outsideDir);

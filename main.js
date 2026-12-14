@@ -1,7 +1,7 @@
 const { app, BrowserWindow, ipcMain, nativeTheme, shell, dialog,
         desktopCapturer, screen, clipboard } = require('electron');
 const { Worker } = require('worker_threads');
-const { spawn, execFile } = require('child_process');
+const { spawn, execFile, execFileSync } = require('child_process');
 const crypto = require('crypto');
 const path = require('path');
 const os = require('os');
@@ -151,6 +151,21 @@ function slugFor(cwd) {
 // change the shared tmux server's global settings. The inner command must stay
 // double-quote-safe: it is built from agent constants plus a SAFE_ID-gated
 // model flag, and anything else is left unwrapped rather than quoted around.
+let cachedTmuxHyperlinks = null;
+function tmuxSupportsHyperlinks() {
+  if (cachedTmuxHyperlinks !== null) return cachedTmuxHyperlinks;
+  try {
+    const out = execFileSync('tmux', ['-V'], { encoding: 'utf8', timeout: 1500 });
+    const match = /tmux\s+(?:next-)?(\d+)\.(\d+)/i.exec(out || '');
+    const major = match ? Number(match[1]) : 0;
+    const minor = match ? Number(match[2]) : 0;
+    cachedTmuxHyperlinks = major > 3 || (major === 3 && minor >= 2);
+  } catch (_) {
+    cachedTmuxHyperlinks = false;
+  }
+  return cachedTmuxHyperlinks;
+}
+
 function wrapStartCmd(startCmd, cwd, agent, session) {
   const plain = { cmd: startCmd, session: null };
   if (!agent || !cwd || DEMO_START_CMD) return plain;
@@ -166,9 +181,10 @@ function wrapStartCmd(startCmd, cwd, agent, session) {
   const options = ['status off', 'set-titles on', "set-titles-string '#{pane_title}'"];
   const configure = options.map((option) => `tmux set-option -t ${target} ${option}`).join('; ');
   const configureCurrent = options.map((option) => `tmux set-option ${option}`).join('; ');
+  const clientFlags = tmuxSupportsHyperlinks() ? '-T hyperlinks ' : '';
   return {
     cmd: `if tmux has-session -t ${target} 2>/dev/null; then ${configure}; fi; `
-      + `exec tmux new-session -A -s ${name} "${configureCurrent}; ${inner}"`,
+      + `exec tmux ${clientFlags}new-session -A -s ${name} "${configureCurrent}; ${inner}"`,
     session: name,
   };
 }

@@ -4,6 +4,9 @@ const path = require('path');
 
 const MAX_CANDIDATES = 64;
 const MAX_PATH_LENGTH = 4096;
+const FILE_OR_EDITOR_URI_RE = /^(?:file|vscode|vscode-insiders|cursor|windsurf|zed):\/\//i;
+const EDITOR_FILE_URI_RE =
+  /^(vscode|vscode-insiders|cursor|windsurf|zed):\/\/file(\/[^?#]*)(?:\?[^#]*)?(#.*)?$/i;
 
 const BLOCKED_EXTERNAL_EXTENSIONS = new Set([
   '.desktop',
@@ -59,39 +62,61 @@ function pathExists(io, candidate) {
   }
 }
 
-function parseFileUrl(raw, io = fs) {
+function parseFileUrl(raw, io = fs, localHostname = os.hostname()) {
   if (
     typeof raw !== 'string' ||
-    !/^file:\/\//i.test(raw) ||
+    !FILE_OR_EDITOR_URI_RE.test(raw) ||
     raw.includes('\0') ||
     raw.length > MAX_PATH_LENGTH
   ) {
     return null;
   }
-  let parsed;
-  try {
-    parsed = new URL(raw);
-  } catch (_) {
+
+  let rawPathname;
+  let hash = '';
+  const editorMatch = EDITOR_FILE_URI_RE.exec(raw);
+  if (editorMatch) {
+    rawPathname = editorMatch[2].replace(/^\/+/, '/');
+    hash = editorMatch[3] || '';
+  } else if (/^file:\/\//i.test(raw)) {
+    let parsed;
+    try {
+      parsed = new URL(raw);
+    } catch (_) {
+      return null;
+    }
+    if (parsed.username || parsed.password || parsed.port) return null;
+    const host = (parsed.hostname || '').toLowerCase();
+    const localHost = typeof localHostname === 'string' ? localHostname.toLowerCase() : '';
+    if (host && host !== 'localhost' && (!localHost || host !== localHost)) return null;
+    rawPathname = parsed.pathname;
+    hash = parsed.hash || '';
+  } else {
     return null;
   }
-  const host = (parsed.hostname || '').toLowerCase();
-  if (host && host !== 'localhost') return null;
 
   let pathname;
   try {
-    pathname = decodeURIComponent(parsed.pathname);
+    pathname = decodeURIComponent(rawPathname);
   } catch (_) {
     return null;
   }
   if (!pathname || pathname.includes('\0')) return null;
 
-  let { line, column, endLine } = parseHashLocation(parsed.hash);
-  if (!line) {
-    const suffix = /:(\d+)(?::(\d+))?$/.exec(pathname);
-    if (suffix && !pathExists(io, pathname)) {
-      pathname = pathname.slice(0, suffix.index);
-      line = positiveInt(suffix[1]);
-      column = positiveInt(suffix[2]);
+  let { line, column, endLine } = parseHashLocation(hash);
+  if (!line && !pathExists(io, pathname)) {
+    const rangeSuffix = /:(\d+)-(\d+)$/.exec(pathname);
+    if (rangeSuffix) {
+      pathname = pathname.slice(0, rangeSuffix.index);
+      line = positiveInt(rangeSuffix[1]);
+      endLine = positiveInt(rangeSuffix[2]);
+    } else {
+      const suffix = /:(\d+)(?::(\d+))?$/.exec(pathname);
+      if (suffix) {
+        pathname = pathname.slice(0, suffix.index);
+        line = positiveInt(suffix[1]);
+        column = positiveInt(suffix[2]);
+      }
     }
   }
   return { path: pathname, line, column, endLine };
@@ -104,7 +129,11 @@ function expandHome(value, homeDir) {
   return value;
 }
 
-function resolveSinglePath(rawInput, cwd, { io = fs, homeDir = os.homedir() } = {}) {
+function resolveSinglePath(
+  rawInput,
+  cwd,
+  { io = fs, homeDir = os.homedir(), localHostname = os.hostname() } = {},
+) {
   if (typeof rawInput !== 'string') return { exists: false, resolvedPath: '' };
   const trimmed = rawInput.trim();
   if (!trimmed || trimmed.includes('\0') || trimmed.length > MAX_PATH_LENGTH) {
@@ -116,8 +145,8 @@ function resolveSinglePath(rawInput, cwd, { io = fs, homeDir = os.homedir() } = 
   let column = null;
   let endLine = null;
 
-  if (/^file:\/\//i.test(trimmed)) {
-    const parsed = parseFileUrl(trimmed, io);
+  if (FILE_OR_EDITOR_URI_RE.test(trimmed)) {
+    const parsed = parseFileUrl(trimmed, io, localHostname);
     if (!parsed) return { exists: false, resolvedPath: '' };
     candidatePath = parsed.path;
     line = parsed.line;
@@ -181,11 +210,12 @@ function createTerminalLinks(options = {}) {
   function resolvePaths({ cwd, candidates } = {}) {
     if (!Array.isArray(candidates) || !candidates.length) return { results: [] };
     const homeDir = typeof home.homedir === 'function' ? home.homedir() : '';
+    const localHostname = typeof home.hostname === 'function' ? home.hostname() : os.hostname();
     const slice = candidates.slice(0, MAX_CANDIDATES);
     const results = slice.map((entry) => {
       const raw =
         typeof entry === 'string' ? entry : entry && (entry.uri || entry.path || entry.raw);
-      const res = resolveSinglePath(raw, cwd, { io, homeDir });
+      const res = resolveSinglePath(raw, cwd, { io, homeDir, localHostname });
       return {
         exists: res.exists,
         resolvedPath: res.resolvedPath,
@@ -201,7 +231,8 @@ function createTerminalLinks(options = {}) {
   async function openTarget(args = {}) {
     const { target, uri, cwd, projectPath } = args;
     const homeDir = typeof home.homedir === 'function' ? home.homedir() : '';
-    const resolved = resolveSinglePath(uri || target, cwd, { io, homeDir });
+    const localHostname = typeof home.hostname === 'function' ? home.hostname() : os.hostname();
+    const resolved = resolveSinglePath(uri || target, cwd, { io, homeDir, localHostname });
     const line = positiveInt(args.line) || resolved.line;
     const column = positiveInt(args.column) || resolved.column;
     const endLine = positiveInt(args.endLine) || resolved.endLine;

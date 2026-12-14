@@ -1323,6 +1323,7 @@ function materialize(t) {
   }
 
   const linkHandler = {
+    allowNonHttpProtocols: true,
     activate: (event, uri, range) => {
       if (termLinks && termLinks.linkHandler) termLinks.linkHandler.activate(event, uri, range);
       else openWebLink(uri);

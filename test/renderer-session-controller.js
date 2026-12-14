@@ -1157,6 +1157,7 @@ app.whenReady().then(async () => {
       materialize(tab);
       const term = tab.term;
       const lh = term.options.linkHandler;
+      const allowNonHttp = lh.allowNonHttpProtocols === true;
       const hoverEvent = { clientX: 40, clientY: 40 };
       lh.hover(hoverEvent, 'file:///fixture/main.js#L42');
       await new Promise((r) => setTimeout(r, 20));
@@ -1174,31 +1175,64 @@ app.whenReady().then(async () => {
       const copiedPath = state.clipboardWrites.at(-1);
       lh.activate({}, 'file:///fixture/main.js#L42');
       await new Promise((r) => setTimeout(r, 20));
+
+      // Codex-style vscode://file/ OSC 8 hotlink
+      lh.hover(hoverEvent, 'vscode://file/fixture/main.js:18:3');
+      await new Promise((r) => setTimeout(r, 20));
+      const vscodePathText = popover && popover.querySelector('.term-link-path')?.textContent;
+      const vscodeLocText = popover && popover.querySelector('.term-link-loc')?.textContent;
+      popover.querySelector('.term-link-copy').click();
+      const vscodeCopiedPath = state.clipboardWrites.at(-1);
+      lh.activate({}, 'vscode://file/fixture/main.js:18:3');
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Unsafe non-HTTP schemes remain blocked even with allowNonHttpProtocols: true
+      const urlsBeforeUnsafe = state.openedUrls.length;
+      const filesBeforeUnsafe = state.openedFiles.length;
+      lh.activate({}, 'javascript:alert(1)');
+      await new Promise((r) => setTimeout(r, 10));
+      const unsafeBlocked = state.openedUrls.length === urlsBeforeUnsafe
+        && state.openedFiles.length === filesBeforeUnsafe;
+
       return {
+        allowNonHttp,
         providerRegistered: state.linkProviders.length === 1,
         popoverVisible,
         pathText,
         locText,
         rightClickOnPopoverDidNotPaste,
         copiedPath,
+        vscodePathText,
+        vscodeLocText,
+        vscodeCopiedPath,
+        unsafeBlocked,
         openedFiles: state.openedFiles,
         fileViewTargets: state.fileViewTargets,
       };
     })()`);
-    ok('terminal registers file link provider and hover popover copies clean path without right-paste interference',
-      fileLinks.providerRegistered
+    ok('terminal enables non-HTTP OSC 8 links, registers file link provider, and hover popover copies clean path',
+      fileLinks.allowNonHttp
+        && fileLinks.providerRegistered
         && fileLinks.popoverVisible
         && fileLinks.pathText === '/fixture/main.js'
         && fileLinks.locText === ':42'
         && fileLinks.rightClickOnPopoverDidNotPaste
         && fileLinks.copiedPath === '/fixture/main.js',
       JSON.stringify(fileLinks));
-    ok('clicking an OSC 8 file link routes project files to Project Files with line number',
-      fileLinks.openedFiles.length === 1
+    ok('clicking OSC 8 file:// and Codex vscode://file/ hotlinks routes to Project Files while blocking unsafe schemes',
+      fileLinks.vscodePathText === '/fixture/main.js'
+        && fileLinks.vscodeLocText === ':18:3'
+        && fileLinks.vscodeCopiedPath === '/fixture/main.js'
+        && fileLinks.unsafeBlocked
+        && fileLinks.openedFiles.length === 2
         && fileLinks.openedFiles[0].line === 42
-        && fileLinks.fileViewTargets.length === 1
+        && fileLinks.openedFiles[1].line === 18
+        && fileLinks.openedFiles[1].column === 3
+        && fileLinks.fileViewTargets.length === 2
         && fileLinks.fileViewTargets[0].path === 'main.js'
-        && fileLinks.fileViewTargets[0].line === 42,
+        && fileLinks.fileViewTargets[0].line === 42
+        && fileLinks.fileViewTargets[1].line === 18
+        && fileLinks.fileViewTargets[1].column === 3,
       JSON.stringify(fileLinks));
   } catch (error) {
     failures += 1;

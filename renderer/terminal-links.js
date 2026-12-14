@@ -10,7 +10,9 @@
   const HIDE_AFTER_POPOVER_MS = 120;
 
   const WEB_URL_RE = /https?:\/\/[^\s<>"'`)\]}]+/gi;
-  const FILE_URI_RE = /^file:\/\//i;
+  const FILE_URI_RE = /^(?:file|vscode|vscode-insiders|cursor|windsurf|zed):\/\//i;
+  const EDITOR_FILE_URI_RE =
+    /^(vscode|vscode-insiders|cursor|windsurf|zed):\/\/file(\/[^?#]*)(?:\?[^#]*)?(#.*)?$/i;
   const TOKEN_RE = /[^\s<>"{}|\\^`]+/g;
   const LEADING_TRIM_RE = /^[([{'",;]+/;
   const TRAILING_PUNCT_CHARS = new Set(['.', ',', ';', ':', ']', '}', "'", '"', '`', '>']);
@@ -35,32 +37,59 @@
 
   function parseFileUri(raw) {
     if (typeof raw !== 'string' || !FILE_URI_RE.test(raw) || raw.includes('\0')) return null;
-    let parsed;
-    try {
-      parsed = new URL(raw);
-    } catch (_) {
+
+    let protocol;
+    let host;
+    let rawPathname;
+    let hash = '';
+    const editorMatch = EDITOR_FILE_URI_RE.exec(raw);
+    if (editorMatch) {
+      protocol = `${editorMatch[1].toLowerCase()}:`;
+      host = 'file';
+      rawPathname = editorMatch[2].replace(/^\/+/, '/');
+      hash = editorMatch[3] || '';
+    } else if (/^file:\/\//i.test(raw)) {
+      let parsed;
+      try {
+        parsed = new URL(raw);
+      } catch (_) {
+        return null;
+      }
+      if (parsed.username || parsed.password || parsed.port) return null;
+      protocol = 'file:';
+      host = (parsed.hostname || '').toLowerCase();
+      if (host.includes('/') || host.includes('\\')) return null;
+      rawPathname = parsed.pathname;
+      hash = parsed.hash || '';
+    } else {
       return null;
     }
-    const host = (parsed.hostname || '').toLowerCase();
-    if (host && host !== 'localhost') return null;
+
     let pathname;
     try {
-      pathname = decodeURIComponent(parsed.pathname);
+      pathname = decodeURIComponent(rawPathname);
     } catch (_) {
       return null;
     }
     if (!pathname || pathname.includes('\0')) return null;
 
-    let { line, column, endLine } = parseHashLocation(parsed.hash);
+    let { line, column, endLine } = parseHashLocation(hash);
     if (!line) {
-      const suffix = /:(\d+)(?::(\d+))?$/.exec(pathname);
-      if (suffix) {
-        pathname = pathname.slice(0, suffix.index);
-        line = positiveInt(suffix[1]);
-        column = positiveInt(suffix[2]);
+      const rangeSuffix = /:(\d+)-(\d+)$/.exec(pathname);
+      if (rangeSuffix) {
+        pathname = pathname.slice(0, rangeSuffix.index);
+        line = positiveInt(rangeSuffix[1]);
+        endLine = positiveInt(rangeSuffix[2]);
+      } else {
+        const suffix = /:(\d+)(?::(\d+))?$/.exec(pathname);
+        if (suffix) {
+          pathname = pathname.slice(0, suffix.index);
+          line = positiveInt(suffix[1]);
+          column = positiveInt(suffix[2]);
+        }
       }
     }
-    return { raw, uri: raw, path: pathname, line, column, endLine };
+    return { raw, uri: raw, protocol, host, path: pathname, line, column, endLine };
   }
 
   function findWebUrlSpans(text) {
@@ -657,34 +686,42 @@
 
     let oscHoverToken = 0;
     const linkHandler = {
+      allowNonHttpProtocols: true,
       activate(_event, uri) {
         if (hasActiveSelection()) return;
         if (/^https?:\/\//i.test(uri)) {
           if (typeof onOpenWebLink === 'function') onOpenWebLink(uri);
           return;
         }
-        if (FILE_URI_RE.test(uri)) {
+        const parsed = parseFileUri(uri);
+        if (parsed) {
           popover.hide();
-          const parsed = parseFileUri(uri);
           openLink({
             raw: uri,
             uri,
-            path: parsed ? parsed.path : uri,
-            resolvedPath: parsed ? parsed.path : '',
-            line: parsed ? parsed.line : null,
-            column: parsed ? parsed.column : null,
-            endLine: parsed ? parsed.endLine : null,
+            path: parsed.path,
+            resolvedPath: parsed.path,
+            line: parsed.line,
+            column: parsed.column,
+            endLine: parsed.endLine,
           });
         }
       },
       hover(event, uri) {
-        if (!FILE_URI_RE.test(uri)) return;
         const parsed = parseFileUri(uri);
         if (!parsed) return;
         const token = ++oscHoverToken;
         const cwd = typeof getCwd === 'function' ? getCwd() : '';
         resolveMany(cwd, [parsed]).then(([res]) => {
           if (disposed || token !== oscHoverToken) return;
+          if (
+            parsed.protocol === 'file:' &&
+            parsed.host &&
+            parsed.host !== 'localhost' &&
+            (!res || !res.resolvedPath)
+          ) {
+            return;
+          }
           const resolvedPath = (res && res.resolvedPath) || parsed.path;
           popover.show(event, {
             raw: uri,

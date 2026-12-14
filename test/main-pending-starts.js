@@ -1262,13 +1262,13 @@ async function run() {
 
   const tmuxCommand = ptyStarts
     .flatMap((record) => record.writes)
-    .find((write) => write.includes('tmux new-session')) || '';
+    .find((write) => /tmux (?:-T hyperlinks )?new-session/.test(write)) || '';
   check('TabDesk tmux sessions forward their pane title to the terminal',
     tmuxCommand.includes('set-option -t =')
       && tmuxCommand.includes('set-titles on')
       && tmuxCommand.includes("set-titles-string '#{pane_title}'")
       && tmuxCommand.includes('tmux set-option status off; tmux set-option set-titles on')
-      && tmuxCommand.includes('fi; exec tmux new-session -A -s'),
+      && /fi; exec tmux (?:-T hyperlinks )?new-session -A -s/.test(tmuxCommand),
     JSON.stringify({ tmuxCommand }));
 
   check('navigation cleanup kills embeds at most once per started resource',
