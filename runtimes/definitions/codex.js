@@ -448,6 +448,9 @@ module.exports = {
     project: 'AGENTS.md',
     global: (ctx) => path.join(homeDir(ctx), 'AGENTS.md'),
   },
+  memory: {
+    globalDir: (ctx) => path.join(homeDir(ctx), 'memories'),
+  },
   syncProtected: ['AGENTS.md', '.codex', '.agents'],
   tui: {
     nativeSelection: false,
