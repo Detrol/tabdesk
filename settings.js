@@ -15,7 +15,19 @@ const { createLogger } = require('./logger');
 
 const log = createLogger('settings');
 
-const DEFAULTS = { theme: 'system', glow: true, projectsDir: null, language: 'system', projectModels: {}, projectEfforts: {}, projectAutonomies: {}, closedProjects: [], recentProjects: {}, openTabs: [] };
+const DEFAULTS = {
+  theme: 'system',
+  glow: true,
+  projectsDir: null,
+  language: 'system',
+  defaultRuntime: null,
+  projectModels: {},
+  projectEfforts: {},
+  projectAutonomies: {},
+  closedProjects: [],
+  recentProjects: {},
+  openTabs: [],
+};
 
 let cache = null;
 const file = () => path.join(app.getPath('userData'), 'settings.json');
@@ -30,13 +42,17 @@ function all() {
   return cache;
 }
 
-function get(key) { return all()[key]; }
+function get(key) {
+  return all()[key];
+}
 
 function persist(next) {
   const target = file();
   const directory = path.dirname(target);
-  const temporary = path.join(directory,
-    `.${path.basename(target)}.tabdesk-${process.pid}-${crypto.randomUUID()}.tmp`);
+  const temporary = path.join(
+    directory,
+    `.${path.basename(target)}.tabdesk-${process.pid}-${crypto.randomUUID()}.tmp`,
+  );
   let descriptor = null;
   let ownsTemporary = false;
   try {
@@ -50,10 +66,18 @@ function persist(next) {
     fs.renameSync(temporary, target);
   } catch (error) {
     if (descriptor !== null) {
-      try { fs.closeSync(descriptor); } catch (_) { /* already closed or unusable */ }
+      try {
+        fs.closeSync(descriptor);
+      } catch (_) {
+        /* already closed or unusable */
+      }
     }
     if (ownsTemporary) {
-      try { fs.unlinkSync(temporary); } catch (_) { /* absent or already renamed */ }
+      try {
+        fs.unlinkSync(temporary);
+      } catch (_) {
+        /* absent or already renamed */
+      }
     }
     throw error;
   }

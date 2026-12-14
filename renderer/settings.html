@@ -1,347 +1,473 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'" />
-  <title>TabDesk</title>
-  <link rel="stylesheet" href="styles.css" />
-  <link rel="stylesheet" href="settings.css" />
-</head>
-<body class="st-body">
-  <div id="st">
-    <header id="st-head">
-      <h1 data-i18n="settings.title">Settings</h1>
-      <p data-i18n="settings.lead">Appearance now; sync lands here next.</p>
-    </header>
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'"
+    />
+    <title>TabDesk</title>
+    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="settings.css" />
+  </head>
+  <body class="st-body">
+    <div id="st">
+      <header id="st-head">
+        <h1 data-i18n="settings.title">Settings</h1>
+        <p data-i18n="settings.lead">Appearance now; sync lands here next.</p>
+      </header>
 
-    <!-- Sections are a list rather than tabs: there is one of them today, and a
+      <!-- Sections are a list rather than tabs: there is one of them today, and a
          second one coming. Tabs would look empty until then. -->
-    <nav id="st-nav" role="tablist">
-      <button class="st-navbtn is-active" data-section="general" role="tab"
-              aria-selected="true" data-i18n="settings.nav.general">General</button>
-      <button class="st-navbtn" data-section="sync" role="tab"
-              aria-selected="false" data-i18n="settings.nav.sync">Sync</button>
-      <button class="st-navbtn" data-section="stats" role="tab"
-              aria-selected="false" data-i18n="settings.nav.stats">Statistics</button>
-      <button class="st-navbtn" data-section="about" role="tab"
-              aria-selected="false" data-i18n="settings.nav.about">About</button>
-    </nav>
+      <nav id="st-nav" role="tablist">
+        <button
+          class="st-navbtn is-active"
+          data-section="general"
+          role="tab"
+          aria-selected="true"
+          data-i18n="settings.nav.general"
+        >
+          General
+        </button>
+        <button
+          class="st-navbtn"
+          data-section="sync"
+          role="tab"
+          aria-selected="false"
+          data-i18n="settings.nav.sync"
+        >
+          Sync
+        </button>
+        <button
+          class="st-navbtn"
+          data-section="stats"
+          role="tab"
+          aria-selected="false"
+          data-i18n="settings.nav.stats"
+        >
+          Statistics
+        </button>
+        <button
+          class="st-navbtn"
+          data-section="about"
+          role="tab"
+          aria-selected="false"
+          data-i18n="settings.nav.about"
+        >
+          About
+        </button>
+      </nav>
 
-    <div id="st-body">
-      <section class="st-section" data-section="general">
-        <div class="st-field">
-          <label for="st-theme" data-i18n="settings.theme">Theme</label>
-          <select id="st-theme"></select>
-          <p class="st-hint" data-i18n="settings.theme.hint">
-            “System” follows your desktop’s light/dark setting.
-          </p>
-        </div>
-
-        <div class="st-field">
-          <label for="st-glow">
-            <input type="checkbox" id="st-glow" />
-            <span data-i18n="settings.glow">Glow effects</span>
-          </label>
-          <p class="st-hint" data-i18n="settings.glow.hint">
-            Neon glow around buttons and text in dark themes.
-          </p>
-        </div>
-
-        <div class="st-field">
-          <label for="st-projects-dir" data-i18n="settings.projectsDir">Projects folder</label>
-          <div class="st-row">
-            <input id="st-projects-dir" class="st-grow" type="text" spellcheck="false" readonly />
-            <button id="st-projects-pick" data-i18n="settings.projectsDir.change">Choose…</button>
+      <div id="st-body">
+        <section class="st-section" data-section="general">
+          <div class="st-field">
+            <label for="st-theme" data-i18n="settings.theme">Theme</label>
+            <select id="st-theme"></select>
+            <p class="st-hint" data-i18n="settings.theme.hint">
+              “System” follows your desktop’s light/dark setting.
+            </p>
           </div>
-          <p class="st-hint" data-i18n="settings.projectsDir.hint">
-            The folder whose subfolders are your projects. Changing it reloads the window; running sessions survive.
-          </p>
-          <p id="st-projects-error" class="st-hint hidden" role="status" aria-live="polite"></p>
-        </div>
 
-        <div class="st-field">
-          <label for="st-lang" data-i18n="settings.language">Language</label>
-          <select id="st-lang"></select>
-          <p class="st-hint" data-i18n="settings.language.hint">
-            “System” follows your desktop’s locale.
-          </p>
-        </div>
-      </section>
+          <div class="st-field">
+            <label for="st-glow">
+              <input type="checkbox" id="st-glow" />
+              <span data-i18n="settings.glow">Glow effects</span>
+            </label>
+            <p class="st-hint" data-i18n="settings.glow.hint">
+              Neon glow around buttons and text in dark themes.
+            </p>
+          </div>
 
-      <section class="st-section hidden" data-section="sync">
-        <!-- Your TabDesk: the group of devices that share a key. Everything
+          <div class="st-field">
+            <label for="st-projects-dir" data-i18n="settings.projectsDir">Projects folder</label>
+            <div class="st-row">
+              <input id="st-projects-dir" class="st-grow" type="text" spellcheck="false" readonly />
+              <button id="st-projects-pick" data-i18n="settings.projectsDir.change">Choose…</button>
+            </div>
+            <p class="st-hint" data-i18n="settings.projectsDir.hint">
+              The folder whose subfolders are your projects. Changing it reloads the window; running
+              sessions survive.
+            </p>
+            <p id="st-projects-error" class="st-hint hidden" role="status" aria-live="polite"></p>
+          </div>
+
+          <div class="st-field">
+            <label for="st-default-runtime" data-i18n="settings.defaultRuntime"
+              >Default agent runtime</label
+            >
+            <select id="st-default-runtime"></select>
+            <p class="st-hint" data-i18n="settings.defaultRuntime.hint">
+              Used for projects that have not chosen their own agent runtime.
+            </p>
+          </div>
+
+          <div class="st-field">
+            <label for="st-lang" data-i18n="settings.language">Language</label>
+            <select id="st-lang"></select>
+            <p class="st-hint" data-i18n="settings.language.hint">
+              “System” follows your desktop’s locale.
+            </p>
+          </div>
+        </section>
+
+        <section class="st-section hidden" data-section="sync">
+          <!-- Your TabDesk: the group of devices that share a key. Everything
              below is meaningless without it, so it comes first. -->
-        <div id="st-tabdesk" class="st-field">
-          <label data-i18n="settings.td.title">Your TabDesk</label>
+          <div id="st-tabdesk" class="st-field">
+            <label data-i18n="settings.td.title">Your TabDesk</label>
 
-          <div id="st-td-none" class="st-td-box hidden">
-            <p class="st-hint" data-i18n="settings.td.none">
-              This device does not belong to a TabDesk yet. Create one, or join the one your other machine already has.
-            </p>
-            <div class="st-row">
-              <button id="st-td-create" class="st-primary" data-i18n="settings.td.create">Create a TabDesk</button>
-              <button id="st-td-join" data-i18n="settings.td.join">Join an existing one</button>
+            <div id="st-td-none" class="st-td-box hidden">
+              <p class="st-hint" data-i18n="settings.td.none">
+                This device does not belong to a TabDesk yet. Create one, or join the one your other
+                machine already has.
+              </p>
+              <div class="st-row">
+                <button id="st-td-create" class="st-primary" data-i18n="settings.td.create">
+                  Create a TabDesk
+                </button>
+                <button id="st-td-join" data-i18n="settings.td.join">Join an existing one</button>
+              </div>
             </div>
-          </div>
 
-          <div id="st-td-have" class="st-td-box hidden">
-            <p class="st-hint">
-              <span data-i18n="settings.td.member">This device belongs to a TabDesk.</span>
-              <code id="st-td-fp"></code>
-            </p>
-            <div class="st-row">
-              <button id="st-td-add" data-i18n="settings.td.add">Add a device</button>
-              <button id="st-td-show-recovery" data-i18n="settings.td.showRecovery">Show recovery string</button>
-            </div>
-            <!-- Errors from making an invite belong here, not in the test-connection
+            <div id="st-td-have" class="st-td-box hidden">
+              <p class="st-hint">
+                <span data-i18n="settings.td.member">This device belongs to a TabDesk.</span>
+                <code id="st-td-fp"></code>
+              </p>
+              <div class="st-row">
+                <button id="st-td-add" data-i18n="settings.td.add">Add a device</button>
+                <button id="st-td-show-recovery" data-i18n="settings.td.showRecovery">
+                  Show recovery string
+                </button>
+              </div>
+              <!-- Errors from making an invite belong here, not in the test-connection
                  line: that one lives inside the collapsed Server details, so a
                  failure there reads as the button having done nothing at all. -->
-            <p id="st-td-out" class="st-hint"></p>
-          </div>
+              <p id="st-td-out" class="st-hint"></p>
+            </div>
 
-          <!-- Recovery string: shown on creation and on request, and stored
+            <!-- Recovery string: shown on creation and on request, and stored
                nowhere a person can reach without already holding the key. -->
-          <div id="st-td-recovery" class="st-td-danger hidden">
-            <p data-i18n="settings.td.recovery.lead">Write this down and keep it somewhere safe.</p>
-            <code id="st-td-recovery-text" class="st-code"></code>
-            <p class="st-hint" data-i18n="settings.td.recovery.warn">
-              It is the only way back to your data if you lose every device. Nobody — not the server, not us — can recover it for you.
-            </p>
-            <div class="st-row">
-              <button id="st-td-recovery-copy" data-i18n="settings.copy">Copy</button>
-              <span class="st-spacer"></span>
-              <button id="st-td-recovery-done" data-i18n="settings.td.recovery.done">I have saved it</button>
+            <div id="st-td-recovery" class="st-td-danger hidden">
+              <p data-i18n="settings.td.recovery.lead">
+                Write this down and keep it somewhere safe.
+              </p>
+              <code id="st-td-recovery-text" class="st-code"></code>
+              <p class="st-hint" data-i18n="settings.td.recovery.warn">
+                It is the only way back to your data if you lose every device. Nobody — not the
+                server, not us — can recover it for you.
+              </p>
+              <div class="st-row">
+                <button id="st-td-recovery-copy" data-i18n="settings.copy">Copy</button>
+                <span class="st-spacer"></span>
+                <button id="st-td-recovery-done" data-i18n="settings.td.recovery.done">
+                  I have saved it
+                </button>
+              </div>
+            </div>
+
+            <div id="st-td-invite" class="st-td-danger hidden">
+              <p data-i18n="settings.td.invite.lead">
+                Paste this into TabDesk on the other machine.
+              </p>
+              <code id="st-td-invite-text" class="st-code st-code-wrap"></code>
+              <p class="st-hint">
+                <span data-i18n="settings.td.invite.warn"
+                  >Treat it like a password — it gives full access until it expires.</span
+                >
+                <span id="st-td-invite-left" class="st-bad"></span>
+              </p>
+              <div class="st-row">
+                <label class="st-check">
+                  <input type="checkbox" id="st-td-invite-auth" checked />
+                  <span data-i18n="settings.td.invite.withAuth">Include the server login</span>
+                </label>
+                <span class="st-spacer"></span>
+                <button id="st-td-invite-copy" class="st-primary" data-i18n="settings.copy">
+                  Copy
+                </button>
+                <button id="st-td-invite-done" data-i18n="settings.td.invite.done">Done</button>
+              </div>
+            </div>
+
+            <div id="st-td-joinbox" class="st-td-box hidden">
+              <p class="st-hint" data-i18n="settings.td.join.lead">
+                Paste the invite from the machine that already has your TabDesk.
+              </p>
+              <textarea
+                id="st-td-join-text"
+                rows="3"
+                spellcheck="false"
+                placeholder="TABDESK1-…"
+              ></textarea>
+              <p id="st-td-join-out" class="st-hint"></p>
+              <div class="st-row">
+                <button id="st-td-join-go" class="st-primary" data-i18n="settings.td.join.go">
+                  Join
+                </button>
+                <button id="st-td-join-cancel" data-i18n="settings.td.join.cancel">Cancel</button>
+              </div>
             </div>
           </div>
 
-          <div id="st-td-invite" class="st-td-danger hidden">
-            <p data-i18n="settings.td.invite.lead">Paste this into TabDesk on the other machine.</p>
-            <code id="st-td-invite-text" class="st-code st-code-wrap"></code>
-            <p class="st-hint">
-              <span data-i18n="settings.td.invite.warn">Treat it like a password — it gives full access until it expires.</span>
-              <span id="st-td-invite-left" class="st-bad"></span>
-            </p>
+          <p class="st-note" data-i18n="settings.sync.stage">
+            Files move as soon as this is set up — start with the server, then pick what travels.
+          </p>
+
+          <!-- Somebody who pasted an invite never needs to see these, so they fold away. -->
+          <details id="st-advanced">
+            <summary data-i18n="settings.sync.advanced">Server details</summary>
+
             <div class="st-row">
-              <label class="st-check">
-                <input type="checkbox" id="st-td-invite-auth" checked />
-                <span data-i18n="settings.td.invite.withAuth">Include the server login</span>
-              </label>
-              <span class="st-spacer"></span>
-              <button id="st-td-invite-copy" class="st-primary" data-i18n="settings.copy">Copy</button>
-              <button id="st-td-invite-done" data-i18n="settings.td.invite.done">Done</button>
+              <div class="st-field st-grow">
+                <label for="st-host" data-i18n="settings.sync.host">Server</label>
+                <input
+                  id="st-host"
+                  type="text"
+                  spellcheck="false"
+                  autocomplete="off"
+                  placeholder="sync.example.com"
+                />
+              </div>
+              <div class="st-field st-narrow">
+                <label for="st-port" data-i18n="settings.sync.port">Port</label>
+                <input id="st-port" type="number" min="1" max="65535" placeholder="22" />
+              </div>
             </div>
-          </div>
 
-          <div id="st-td-joinbox" class="st-td-box hidden">
-            <p class="st-hint" data-i18n="settings.td.join.lead">
-              Paste the invite from the machine that already has your TabDesk.
-            </p>
-            <textarea id="st-td-join-text" rows="3" spellcheck="false" placeholder="TABDESK1-…"></textarea>
-            <p id="st-td-join-out" class="st-hint"></p>
             <div class="st-row">
-              <button id="st-td-join-go" class="st-primary" data-i18n="settings.td.join.go">Join</button>
-              <button id="st-td-join-cancel" data-i18n="settings.td.join.cancel">Cancel</button>
+              <div class="st-field st-grow">
+                <label for="st-user" data-i18n="settings.sync.user">User</label>
+                <input
+                  id="st-user"
+                  type="text"
+                  spellcheck="false"
+                  autocomplete="off"
+                  placeholder="tabdesk"
+                />
+              </div>
+              <div class="st-field st-grow">
+                <label for="st-path" data-i18n="settings.sync.path">Remote folder</label>
+                <input
+                  id="st-path"
+                  type="text"
+                  spellcheck="false"
+                  autocomplete="off"
+                  placeholder="/srv/tabdesk-sync"
+                />
+              </div>
             </div>
-          </div>
-        </div>
 
-        <p class="st-note" data-i18n="settings.sync.stage">
-          Files move as soon as this is set up — start with the server, then pick what travels.
-        </p>
+            <div class="st-field">
+              <label for="st-auth" data-i18n="settings.sync.auth">Authentication</label>
+              <select id="st-auth">
+                <option value="key" data-i18n="settings.sync.auth.key">Private key</option>
+                <option value="password" data-i18n="settings.sync.auth.password">Password</option>
+              </select>
+            </div>
 
-        <!-- Somebody who pasted an invite never needs to see these, so they fold away. -->
-        <details id="st-advanced">
-          <summary data-i18n="settings.sync.advanced">Server details</summary>
+            <div class="st-field" id="st-keyrow">
+              <label for="st-key" data-i18n="settings.sync.keyfile">Key file</label>
+              <div class="st-row">
+                <input
+                  id="st-key"
+                  class="st-grow"
+                  type="text"
+                  spellcheck="false"
+                  readonly
+                  placeholder="~/.ssh/id_ed25519"
+                />
+                <button id="st-key-pick" data-i18n="settings.sync.browse">Choose…</button>
+              </div>
+            </div>
 
-        <div class="st-row">
-          <div class="st-field st-grow">
-            <label for="st-host" data-i18n="settings.sync.host">Server</label>
-            <input id="st-host" type="text" spellcheck="false" autocomplete="off"
-                   placeholder="sync.example.com" />
-          </div>
-          <div class="st-field st-narrow">
-            <label for="st-port" data-i18n="settings.sync.port">Port</label>
-            <input id="st-port" type="number" min="1" max="65535" placeholder="22" />
-          </div>
-        </div>
+            <div class="st-field">
+              <label for="st-secret" id="st-secret-label" data-i18n="settings.sync.passphrase"
+                >Key passphrase</label
+              >
+              <input id="st-secret" type="password" autocomplete="off" />
+              <p class="st-hint" id="st-secret-hint"></p>
+            </div>
 
-        <div class="st-row">
-          <div class="st-field st-grow">
-            <label for="st-user" data-i18n="settings.sync.user">User</label>
-            <input id="st-user" type="text" spellcheck="false" autocomplete="off"
-                   placeholder="tabdesk" />
-          </div>
-          <div class="st-field st-grow">
-            <label for="st-path" data-i18n="settings.sync.path">Remote folder</label>
-            <input id="st-path" type="text" spellcheck="false" autocomplete="off"
-                   placeholder="/srv/tabdesk-sync" />
-          </div>
-        </div>
+            <!-- Host key. Populated by a probe that authenticates with nothing. -->
+            <div class="st-field">
+              <label data-i18n="settings.sync.hostkey">Server identity</label>
+              <div id="st-hostkey" class="st-hostkey st-hostkey-none">
+                <span id="st-hostkey-text" data-i18n="settings.sync.hostkey.none"
+                  >Not checked yet.</span
+                >
+              </div>
+              <div class="st-row" id="st-hostkey-actions">
+                <button id="st-probe" data-i18n="settings.sync.check">Check server</button>
+                <button id="st-accept" class="st-primary hidden" data-i18n="settings.sync.accept">
+                  Accept and pin
+                </button>
+              </div>
+            </div>
 
-        <div class="st-field">
-          <label for="st-auth" data-i18n="settings.sync.auth">Authentication</label>
-          <select id="st-auth">
-            <option value="key" data-i18n="settings.sync.auth.key">Private key</option>
-            <option value="password" data-i18n="settings.sync.auth.password">Password</option>
-          </select>
-        </div>
-
-        <div class="st-field" id="st-keyrow">
-          <label for="st-key" data-i18n="settings.sync.keyfile">Key file</label>
-          <div class="st-row">
-            <input id="st-key" class="st-grow" type="text" spellcheck="false" readonly
-                   placeholder="~/.ssh/id_ed25519" />
-            <button id="st-key-pick" data-i18n="settings.sync.browse">Choose…</button>
-          </div>
-        </div>
-
-        <div class="st-field">
-          <label for="st-secret" id="st-secret-label" data-i18n="settings.sync.passphrase">Key passphrase</label>
-          <input id="st-secret" type="password" autocomplete="off" />
-          <p class="st-hint" id="st-secret-hint"></p>
-        </div>
-
-        <!-- Host key. Populated by a probe that authenticates with nothing. -->
-        <div class="st-field">
-          <label data-i18n="settings.sync.hostkey">Server identity</label>
-          <div id="st-hostkey" class="st-hostkey st-hostkey-none">
-            <span id="st-hostkey-text" data-i18n="settings.sync.hostkey.none">Not checked yet.</span>
-          </div>
-          <div class="st-row" id="st-hostkey-actions">
-            <button id="st-probe" data-i18n="settings.sync.check">Check server</button>
-            <button id="st-accept" class="st-primary hidden" data-i18n="settings.sync.accept">Accept and pin</button>
-          </div>
-        </div>
-
-        <div class="st-field">
-          <div class="st-row">
-            <button id="st-test" data-i18n="settings.sync.test">Test connection</button>
-          </div>
-          <p id="st-test-out" class="st-hint"></p>
-        </div>
-        </details>
-        <!-- Project files. Hidden until the connection is set up and pinned:
+            <div class="st-field">
+              <div class="st-row">
+                <button id="st-test" data-i18n="settings.sync.test">Test connection</button>
+              </div>
+              <p id="st-test-out" class="st-hint"></p>
+            </div>
+          </details>
+          <!-- Project files. Hidden until the connection is set up and pinned:
              picking folders to send before there is anywhere to send them is
              just a list that errors later. -->
-        <div id="st-files" class="st-files hidden">
-          <hr class="st-sep" />
-          <div class="st-field">
-            <label data-i18n="settings.files.title">Projects to send</label>
-            <p class="st-hint" data-i18n="settings.files.hint">
-              Ticked projects upload when their files stop changing. Nothing is ever deleted on the other side.
-            </p>
-            <div class="st-listwrap"><ul id="st-files-list"></ul></div>
-          </div>
-
-          <div class="st-field">
-            <label for="st-ignores" data-i18n="settings.files.ignores">Also ignore</label>
-            <input id="st-ignores" type="text" spellcheck="false"
-                   placeholder="tmp, secrets, *.log" />
-            <p class="st-hint" data-i18n="settings.files.ignores.hint">
-              Comma separated, in addition to .git, node_modules, .venv, dist, build and the project’s .gitignore.
-            </p>
-          </div>
-
-          <div class="st-row">
-            <div class="st-field st-narrowish">
-              <label for="st-maxmb" data-i18n="settings.files.max">Max file size (MB)</label>
-              <input id="st-maxmb" type="number" min="1" max="4096" placeholder="50" />
+          <div id="st-files" class="st-files hidden">
+            <hr class="st-sep" />
+            <div class="st-field">
+              <label data-i18n="settings.files.title">Projects to send</label>
+              <p class="st-hint" data-i18n="settings.files.hint">
+                Ticked projects upload when their files stop changing. Nothing is ever deleted on
+                the other side.
+              </p>
+              <div class="st-listwrap"><ul id="st-files-list"></ul></div>
             </div>
-            <div class="st-field st-grow">
-              <label class="st-check">
-                <input type="checkbox" id="st-usegitignore" checked />
-                <span data-i18n="settings.files.gitignore">Honour .gitignore</span>
-              </label>
+
+            <div class="st-field">
+              <label for="st-ignores" data-i18n="settings.files.ignores">Also ignore</label>
+              <input
+                id="st-ignores"
+                type="text"
+                spellcheck="false"
+                placeholder="tmp, secrets, *.log"
+              />
+              <p class="st-hint" data-i18n="settings.files.ignores.hint">
+                Comma separated, in addition to .git, node_modules, .venv, dist, build and the
+                project’s .gitignore.
+              </p>
             </div>
-          </div>
 
-          <p id="st-files-out" class="st-hint"></p>
-
-          <hr class="st-sep" />
-          <div class="st-field">
-            <label data-i18n="settings.pull.title">Projects to receive</label>
-            <p class="st-hint" data-i18n="settings.pull.hint">
-              These arrive on their own when the other machine sends them. They land in your projects folder and appear in the rail.
-            </p>
-            <div class="st-listwrap"><ul id="st-pull-list"></ul></div>
             <div class="st-row">
-              <button id="st-pull-refresh" data-i18n="settings.pull.refresh">Refresh</button>
-              <span class="st-spacer"></span>
-              <span id="st-pull-state" class="st-file-state"></span>
+              <div class="st-field st-narrowish">
+                <label for="st-maxmb" data-i18n="settings.files.max">Max file size (MB)</label>
+                <input id="st-maxmb" type="number" min="1" max="4096" placeholder="50" />
+              </div>
+              <div class="st-field st-grow">
+                <label class="st-check">
+                  <input type="checkbox" id="st-usegitignore" checked />
+                  <span data-i18n="settings.files.gitignore">Honour .gitignore</span>
+                </label>
+              </div>
+            </div>
+
+            <p id="st-files-out" class="st-hint"></p>
+
+            <hr class="st-sep" />
+            <div class="st-field">
+              <label data-i18n="settings.pull.title">Projects to receive</label>
+              <p class="st-hint" data-i18n="settings.pull.hint">
+                These arrive on their own when the other machine sends them. They land in your
+                projects folder and appear in the rail.
+              </p>
+              <div class="st-listwrap"><ul id="st-pull-list"></ul></div>
+              <div class="st-row">
+                <button id="st-pull-refresh" data-i18n="settings.pull.refresh">Refresh</button>
+                <span class="st-spacer"></span>
+                <span id="st-pull-state" class="st-file-state"></span>
+              </div>
             </div>
           </div>
-        </div>
 
-        <!-- Carrying your setup by hand, for when there is no server in it: the
+          <!-- Carrying your setup by hand, for when there is no server in it: the
              same window the rail used to open with its ⇄ button. Outside
              #st-files deliberately — a bundle needs no connection, so hiding it
              until one is configured would hide the offline answer. -->
-        <hr class="st-sep" />
-        <div class="st-field">
-          <label data-i18n="settings.portable.title">Move your setup by file</label>
-          <p class="st-hint" data-i18n="settings.portable.hint">
-            Memory, CLAUDE.md and preferences as one file you can carry to another machine. No server needed.
-          </p>
-          <div class="st-row">
-            <button id="st-portable" data-i18n="settings.portable.open">⇄ Export / import…</button>
+          <hr class="st-sep" />
+          <div class="st-field">
+            <label data-i18n="settings.portable.title">Move your setup by file</label>
+            <p class="st-hint" data-i18n="settings.portable.hint">
+              Memory, instruction files and preferences as one file you can carry to another
+              machine. No server needed.
+            </p>
+            <div class="st-row">
+              <button id="st-portable" data-i18n="settings.portable.open">
+                ⇄ Export / import…
+              </button>
+            </div>
           </div>
-        </div>
-      </section>
+        </section>
 
-      <!-- Statistics. These two numbers used to sit in the status bar, which is
+        <!-- Statistics. These two numbers used to sit in the status bar, which is
            the wrong place for them: they change slowly and you read them on
            purpose, not out of the corner of your eye. -->
-      <section class="st-section hidden" data-section="stats">
-        <div class="st-field">
-          <label data-i18n="settings.stats.usage">Usage across all projects</label>
-          <dl class="st-stats" id="st-stats">
-            <div><dt data-i18n="settings.stats.total">Total</dt><dd id="st-total">–</dd></div>
-            <div><dt data-i18n="settings.stats.week">Last 7 days</dt><dd id="st-week">–</dd></div>
-            <div><dt data-i18n="settings.stats.msgs">Messages today</dt><dd id="st-msgs">–</dd></div>
-            <div><dt data-i18n="settings.stats.span">Measured over</dt><dd id="st-span">–</dd></div>
-          </dl>
-          <p class="st-hint" data-i18n="settings.stats.hint">
-            Counted from local transcripts and session databases on this machine. Nothing is sent over the network.
-          </p>
-        </div>
-        <div class="st-field">
-          <label data-i18n="settings.stats.byRuntime">By runtime</label>
-          <dl class="st-stats" id="st-by-runtime"></dl>
-          <p class="st-hint hidden" id="st-by-runtime-empty" data-i18n="settings.stats.empty">
-            No local usage found yet.
-          </p>
-        </div>
-      </section>
-
-      <section class="st-section hidden" data-section="about">
-        <div class="st-field">
-          <label data-i18n="settings.about.heading">TabDesk</label>
-          <dl class="st-stats">
-            <div><dt data-i18n="settings.about.version">Version</dt><dd id="st-version">–</dd></div>
-            <div><dt data-i18n="settings.about.licence">Licence</dt><dd>MIT</dd></div>
-            <div><dt data-i18n="settings.about.author">By</dt><dd>Andreas Thun</dd></div>
-          </dl>
-          <div class="st-row">
-            <button id="st-repo" data-i18n="settings.about.repo">Source on GitHub</button>
-            <button id="st-origin" data-i18n="settings.about.origin">Based on TabDesk by Jonaz Thern</button>
+        <section class="st-section hidden" data-section="stats">
+          <div class="st-field">
+            <label data-i18n="settings.stats.usage">Usage across all projects</label>
+            <dl class="st-stats" id="st-stats">
+              <div>
+                <dt data-i18n="settings.stats.total">Total</dt>
+                <dd id="st-total">–</dd>
+              </div>
+              <div>
+                <dt data-i18n="settings.stats.week">Last 7 days</dt>
+                <dd id="st-week">–</dd>
+              </div>
+              <div>
+                <dt data-i18n="settings.stats.msgs">Messages today</dt>
+                <dd id="st-msgs">–</dd>
+              </div>
+              <div>
+                <dt data-i18n="settings.stats.span">Measured over</dt>
+                <dd id="st-span">–</dd>
+              </div>
+            </dl>
+            <p class="st-hint" data-i18n="settings.stats.hint">
+              Counted from local transcripts and session databases on this machine. Nothing is sent
+              over the network.
+            </p>
           </div>
-          <p class="st-hint" data-i18n="settings.about.hint">
-            Bugs and ideas go through “🐞 Bugs &amp; Feedback” in the status bar — it opens the project’s issue tracker.
-          </p>
-        </div>
-      </section>
+          <div class="st-field">
+            <label data-i18n="settings.stats.byRuntime">By runtime</label>
+            <dl class="st-stats" id="st-by-runtime"></dl>
+            <p class="st-hint hidden" id="st-by-runtime-empty" data-i18n="settings.stats.empty">
+              No local usage found yet.
+            </p>
+          </div>
+        </section>
+
+        <section class="st-section hidden" data-section="about">
+          <div class="st-field">
+            <label data-i18n="settings.about.heading">TabDesk</label>
+            <dl class="st-stats">
+              <div>
+                <dt data-i18n="settings.about.version">Version</dt>
+                <dd id="st-version">–</dd>
+              </div>
+              <div>
+                <dt data-i18n="settings.about.licence">Licence</dt>
+                <dd>MIT</dd>
+              </div>
+              <div>
+                <dt data-i18n="settings.about.author">By</dt>
+                <dd>Andreas Thun</dd>
+              </div>
+            </dl>
+            <div class="st-row">
+              <button id="st-repo" data-i18n="settings.about.repo">Source on GitHub</button>
+              <button id="st-origin" data-i18n="settings.about.origin">
+                Based on TabDesk by Jonaz Thern
+              </button>
+            </div>
+            <p class="st-hint" data-i18n="settings.about.hint">
+              Bugs and ideas go through “🐞 Bugs &amp; Feedback” in the status bar — it opens the
+              project’s issue tracker.
+            </p>
+          </div>
+        </section>
+      </div>
+
+      <footer id="st-foot">
+        <span id="st-saved" class="st-saved" role="status" aria-live="polite"></span>
+        <span class="st-spacer"></span>
+        <button id="st-close" data-i18n="settings.close">Close</button>
+      </footer>
     </div>
 
-    <footer id="st-foot">
-      <span id="st-saved" class="st-saved" role="status" aria-live="polite"></span>
-      <span class="st-spacer"></span>
-      <button id="st-close" data-i18n="settings.close">Close</button>
-    </footer>
-  </div>
-
-  <script src="ui.js"></script>
-  <script src="root-change.js"></script>
-  <script src="settings.js"></script>
-</body>
+    <script src="ui.js"></script>
+    <script src="root-change.js"></script>
+    <script src="settings.js"></script>
+  </body>
 </html>

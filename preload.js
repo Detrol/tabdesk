@@ -4,15 +4,35 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 // Theme + strings are fetched synchronously: the renderer applies them before
 // its first paint, so the UI never flashes in the wrong colours or language.
-let boot = { theme: null, i18n: null, settings: {} };
-try { boot = ipcRenderer.sendSync('app:boot') || boot; } catch (_) { /* main not ready */ }
+let boot = { theme: null, i18n: null, settings: {}, runtimes: null };
+try {
+  boot = ipcRenderer.sendSync('app:boot') || boot;
+} catch (_) {
+  /* main not ready */
+}
 
 let rootDecisionToken = null;
+
+contextBridge.exposeInMainWorld('runtimes', {
+  bootSnapshot: () => ipcRenderer.invoke('runtimes:boot-snapshot'),
+  getState: (projectPathOrOpts) => ipcRenderer.invoke('runtimes:state', projectPathOrOpts),
+  selectRuntime: (args) => ipcRenderer.invoke('runtimes:select', args),
+  setDefaultRuntime: (runtimeId) => ipcRenderer.invoke('runtimes:set-default', runtimeId),
+  setLaunchOption: (args) => ipcRenderer.invoke('runtimes:set-option', args),
+  listSessions: (args) => ipcRenderer.invoke('runtimes:sessions', args),
+  getQuota: (runtimeId) => ipcRenderer.invoke('runtimes:quota', runtimeId),
+  getStats: () => ipcRenderer.invoke('runtimes:stats'),
+  onChanged: (cb) => {
+    const listener = (_event, data) => cb(data);
+    ipcRenderer.on('runtimes:changed', listener);
+    return () => ipcRenderer.removeListener('runtimes:changed', listener);
+  },
+});
 
 contextBridge.exposeInMainWorld('api', {
   boot,
 
-  // ---- Theme / language (backing for the future theme manager) ----
+  // ---- Theme / language ----
   listThemes: () => ipcRenderer.invoke('theme:list'),
   setTheme: (id) => ipcRenderer.invoke('theme:set', id),
   onThemeChanged: (cb) => {
@@ -28,26 +48,7 @@ contextBridge.exposeInMainWorld('api', {
     return () => ipcRenderer.removeListener('i18n:changed', listener);
   },
 
-  // ---- Claude model, chosen per project ----
-  listModels: (agent) => ipcRenderer.invoke('model:list', agent),
-  getGlobalModel: () => ipcRenderer.invoke('model:global'),
-  getModel: (projectPath, agent) => ipcRenderer.invoke('model:get', { path: projectPath, agent }),
-  setModel: (projectPath, agent, id) => ipcRenderer.invoke('model:set', { path: projectPath, agent, id }),
-  listEfforts: (agent) => ipcRenderer.invoke('effort:list', agent),
-  getEffort: (projectPath, agent) => ipcRenderer.invoke('effort:get', { path: projectPath, agent }),
-  setEffort: (projectPath, agent, id) => ipcRenderer.invoke('effort:set', { path: projectPath, agent, id }),
-  listAutonomies: (agent) => ipcRenderer.invoke('autonomy:list', agent),
-  getAutonomy: (projectPath, agent) => ipcRenderer.invoke('autonomy:get', { path: projectPath, agent }),
-  setAutonomy: (projectPath, agent, id) => ipcRenderer.invoke('autonomy:set', { path: projectPath, agent, id }),
-
-  // Which CLI a project's terminal starts. listAgents() returns only what is
-  // actually installed, each with the command line it starts — those strings
-  // are main's own constants, never anything the user typed.
-  listAgents: () => ipcRenderer.invoke('agents:list'),
-  getAgent: (projectPath) => ipcRenderer.invoke('agents:get', projectPath),
-  setAgent: (projectPath, id) => ipcRenderer.invoke('agents:set', { path: projectPath, id }),
-
-  // Instruction files (CLAUDE.md, AGENTS.md, …): the overlay picks
+  // Instruction files (CLAUDE.md, AGENTS.md, GEMINI.md, …): the overlay picks
   // (project, agent, scope) — main resolves and validates the path itself.
   instructionsList: (projectPath) => ipcRenderer.invoke('instructions:list', projectPath),
   instructionsRead: (args) => ipcRenderer.invoke('instructions:read', args),
@@ -61,11 +62,6 @@ contextBridge.exposeInMainWorld('api', {
   extensionsRemove: (args) => ipcRenderer.invoke('extensions:remove', args),
   extensionsSetEnabled: (args) => ipcRenderer.invoke('extensions:set-enabled', args),
   extensionsChooseSource: () => ipcRenderer.invoke('extensions:choose-source'),
-  onGlobalModelChanged: (cb) => {
-    const listener = (_event, id) => cb(id);
-    ipcRenderer.on('model:global-changed', listener);
-    return () => ipcRenderer.removeListener('model:global-changed', listener);
-  },
 
   getPreviewPreloadUrl: () => ipcRenderer.invoke('preview:preload-url'),
   startPreview: (cwd) => ipcRenderer.invoke('preview:start', cwd),
@@ -91,16 +87,14 @@ contextBridge.exposeInMainWorld('api', {
   openTerminalFile: (args) => ipcRenderer.invoke('term-links:open', args),
   appVersion: () => ipcRenderer.invoke('app:version'),
 
-  // Export / import of the portable light layer (memory, CLAUDE.md, prefs).
-  // Opening that window is Settings' job now; the rail only listens for what
-  // an import changed, so it can repaint the tabs it touched.
+  // Export / import of the portable layer (memory, instruction files, prefs).
   onPortableImported: (cb) => {
     const listener = (_event, data) => cb(data);
     ipcRenderer.on('portable:imported', listener);
     return () => ipcRenderer.removeListener('portable:imported', listener);
   },
 
-  // Settings: theme and language today, sync configuration next.
+  // Settings: theme, default runtime, language, sync, statistics.
   openSettings: () => ipcRenderer.invoke('settings:open'),
 
   // Updates: a background check raises the chip in the system bar; the window
@@ -124,7 +118,11 @@ contextBridge.exposeInMainWorld('api', {
     const onDecision = async (_event, { token } = {}) => {
       rootDecisionToken = token;
       let approved = false;
-      try { approved = await cb() === true; } catch (_) { /* cancellation is the safe default */ }
+      try {
+        approved = (await cb()) === true;
+      } catch (_) {
+        /* cancellation is the safe default */
+      }
       if (rootDecisionToken !== token) return;
       rootDecisionToken = null;
       ipcRenderer.send('projects:root-leave-response', { token, approved });
@@ -159,8 +157,6 @@ contextBridge.exposeInMainWorld('api', {
   markProjectUsed: (dir) => ipcRenderer.send('projects:used', { path: dir }),
   // Opens the "new tab" picker window; resolves with the choice, or null.
   pickProject: () => ipcRenderer.invoke('projects:pick'),
-  getUsageStats: () => ipcRenderer.invoke('usage:stats'),
-  getUsageLimits: (agent) => ipcRenderer.invoke('usage:limits', agent),
   getSystemStats: () => ipcRenderer.invoke('system:stats'),
   // Branch of a checkout (.git/HEAD). Null when cwd is not a git work tree.
   gitBranch: (cwd) => ipcRenderer.invoke('git:branch', cwd),
@@ -168,26 +164,23 @@ contextBridge.exposeInMainWorld('api', {
   // of the app's own surface, so it has to be cut out of the screen instead.
   captureTerminal: (rect, name, embed) =>
     ipcRenderer.invoke('screenshot:capture', { rect, name, embed }),
-  createTerminal: (id, cols, rows, cwd, startCmd, agent, session, name) =>
-    ipcRenderer.send('term:create', { id, cols, rows, cwd, startCmd, agent, session, name }),
+  createTerminal: (intent) => ipcRenderer.send('term:create', intent),
 
   // Reserve a session name (and its registry record) for a second tab on a
   // project; release one that a tab gave up before it ever started.
-  allocateSession: (cwd, agent, name, basePromised) =>
-    ipcRenderer.invoke('tabs:allocate', { cwd, agent, name, basePromised }),
+  allocateSession: (cwd, runtimeId, name, basePromised) =>
+    ipcRenderer.invoke('tabs:allocate', { cwd, runtimeId, name, basePromised }),
   restoreTabs: () => ipcRenderer.invoke('tabs:restore'),
   reorderTabs: (sessions) => ipcRenderer.invoke('tabs:reorder', sessions),
   releaseSession: (session) => ipcRenderer.send('tabs:release', { session }),
-  renameTab: (session, name, agentSession) => ipcRenderer.send('tabs:rename', { session, name, agentSession }),
+  renameTab: (session, name, agentSession) =>
+    ipcRenderer.send('tabs:rename', { session, name, agentSession }),
   copySelection: (text) => ipcRenderer.send('clipboard:copy-selection', text),
   scrollback: (args) => ipcRenderer.invoke('term:scrollback', args),
   readClipboard: () => ipcRenderer.invoke('clipboard:read'),
-  // The conversations the installed agents can still resume in this project.
-  previousSessions: (cwd) => ipcRenderer.invoke('sessions:previous', cwd),
 
   // Embedded native terminal (xterm as a real X11 window reparented into a panel).
-  createEmbedTerminal: (id, cwd, startCmd, agent, session, name) =>
-    ipcRenderer.send('embed:create', { id, cwd, startCmd, agent, session, name }),
+  createEmbedTerminal: (intent) => ipcRenderer.send('embed:create', intent),
   // Main refused to start a terminal for an untrusted synced project. The tab
   // has to be put back to unmaterialized, or its panel stays empty and the
   // only way to retry is closing and reopening it.
@@ -204,7 +197,11 @@ contextBridge.exposeInMainWorld('api', {
   // Electron 31, but it is gone in 32 and webUtils is the replacement, so ask
   // webUtils first and keep the old property only as a fallback.
   pathForFile: (file) => {
-    try { return webUtils.getPathForFile(file) || ''; } catch (_) { return file.path || ''; }
+    try {
+      return webUtils.getPathForFile(file) || '';
+    } catch (_) {
+      return file.path || '';
+    }
   },
   // Types text into the native terminal window. Resolves false when it could
   // not be delivered, so a drop that goes nowhere can say so.
@@ -215,9 +212,10 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.on('embed:ready', listener);
     return () => ipcRenderer.removeListener('embed:ready', listener);
   },
-  // Has this session put a question on the screen, or did it just stop? See
-  // asking.js — the screen is read and judged in main.
-  sessionAsking: (session) => ipcRenderer.invoke('session:asking', { session }),
+  // Has this session put a question on the screen, or did it just stop?
+  // Screen classification lives in AgentRuntimes in main.
+  sessionAsking: (session, runtimeId) =>
+    ipcRenderer.invoke('session:asking', { session, runtimeId }),
 
   // tmux's own view of every session, polled in main: the only news a tab
   // without a terminal of its own can bring. See activity.js.

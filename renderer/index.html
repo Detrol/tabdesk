@@ -1,316 +1,409 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'" />
-  <title>TabDesk</title>
-  <link rel="stylesheet" href="../node_modules/@fontsource/fira-code/400.css" />
-  <link rel="stylesheet" href="../node_modules/@xterm/xterm/css/xterm.css" />
-  <link rel="stylesheet" href="styles.css" />
-</head>
-<body>
-  <div id="root">
-  <div id="app">
-    <!-- Left rail: ~10% of the app width. Tabs live here. -->
-    <aside id="rail">
-      <div id="rail-header">
-        <span class="brand">TabDesk</span>
-        <button id="add-terminal" data-i18n-title="rail.new">+</button>
-      </div>
-      <ul id="tab-list"></ul>
-      <div id="rail-footer">
-        <button id="grid-btn" data-i18n-title="rail.grid.title">▦ Grid 1</button>
-        <!-- Run menu: start the project as a real app, or open its site in the
-             desktop browser. The menu is anchored to the button below it. -->
-        <div id="run-wrap">
-          <button id="run-btn" data-i18n="rail.run" data-i18n-title="rail.run.title" aria-haspopup="menu" aria-expanded="false">▶ Run ▾</button>
-          <div id="run-menu" class="menu hidden" role="menu">
-            <button class="menu-item" data-run="app" role="menuitem">
-              <span class="mi-label" data-i18n="run.startApp">▶ Start the app</span>
-              <span class="mi-hint" data-i18n="run.startApp.hint">Runs it in its own window</span>
-            </button>
-            <button class="menu-item" data-run="site" role="menuitem">
-              <span class="mi-label" data-i18n="run.openSite">🌐 Open the website</span>
-              <span class="mi-hint" data-i18n="run.openSite.hint">Opens it in your browser</span>
-            </button>
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'"
+    />
+    <title>TabDesk</title>
+    <link rel="stylesheet" href="../node_modules/@fontsource/fira-code/400.css" />
+    <link rel="stylesheet" href="../node_modules/@xterm/xterm/css/xterm.css" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div id="root">
+      <div id="app">
+        <!-- Left rail: ~10% of the app width. Tabs live here. -->
+        <aside id="rail">
+          <div id="rail-header">
+            <span class="brand">TabDesk</span>
+            <button id="add-terminal" data-i18n-title="rail.new">+</button>
           </div>
-        </div>
-        <!-- What the active project's terminal starts. The menu lists the agent
+          <ul id="tab-list"></ul>
+          <div id="rail-footer">
+            <button id="grid-btn" data-i18n-title="rail.grid.title">▦ Grid 1</button>
+            <!-- Run menu: start the project as a real app, or open its site in the
+             desktop browser. The menu is anchored to the button below it. -->
+            <div id="run-wrap">
+              <button
+                id="run-btn"
+                data-i18n="rail.run"
+                data-i18n-title="rail.run.title"
+                aria-haspopup="menu"
+                aria-expanded="false"
+              >
+                ▶ Run ▾
+              </button>
+              <div id="run-menu" class="menu hidden" role="menu">
+                <button class="menu-item" data-run="app" role="menuitem">
+                  <span class="mi-label" data-i18n="run.startApp">▶ Start the app</span>
+                  <span class="mi-hint" data-i18n="run.startApp.hint"
+                    >Runs it in its own window</span
+                  >
+                </button>
+                <button class="menu-item" data-run="site" role="menuitem">
+                  <span class="mi-label" data-i18n="run.openSite">🌐 Open the website</span>
+                  <span class="mi-hint" data-i18n="run.openSite.hint"
+                    >Opens it in your browser</span
+                  >
+                </button>
+              </div>
+            </div>
+            <!-- What the active project's terminal starts. The menu lists the agent
              CLIs actually installed, plus a plain shell. -->
-        <div id="agent-wrap">
-          <button id="agent-btn" data-i18n-title="rail.agent.title" aria-haspopup="menu" aria-expanded="false">🤖 Agent ▾</button>
-          <div id="agent-menu" class="menu hidden" role="menu"></div>
-        </div>
-        <!-- The session's whole output as selectable text. The terminal can
+            <div id="agent-wrap">
+              <button
+                id="agent-btn"
+                data-i18n-title="rail.agent.title"
+                aria-haspopup="menu"
+                aria-expanded="false"
+              >
+                🤖 Agent ▾
+              </button>
+              <div id="agent-menu" class="menu hidden" role="menu"></div>
+            </div>
+            <!-- The session's whole output as selectable text. The terminal can
              only ever offer the screen you can see; this is where a selection
              that needs scrolling is made. -->
-        <button id="history-btn" data-i18n="rail.history" data-i18n-title="rail.history.title">📜 Output</button>
-        <button id="extensions-btn" data-i18n="rail.extensions" data-i18n-title="rail.extensions.title">🧩 Skills &amp; plugins</button>
-        <!-- The project's — or the runtime's user-wide — instruction file
+            <button id="history-btn" data-i18n="rail.history" data-i18n-title="rail.history.title">
+              📜 Output
+            </button>
+            <button
+              id="extensions-btn"
+              data-i18n="rail.extensions"
+              data-i18n-title="rail.extensions.title"
+            >
+              🧩 Skills &amp; plugins
+            </button>
+            <!-- The project's — or the runtime's user-wide — instruction file
              (CLAUDE.md, AGENTS.md, …), edited in place. -->
-        <button id="instr-btn" data-i18n="rail.instructions" data-i18n-title="rail.instructions.title">📝 Instructions</button>
-        <button id="shot-btn" data-i18n="rail.screenshot" data-i18n-title="rail.screenshot.title">📷 Screenshot</button>
-        <button id="settings-btn" data-i18n="rail.settings" data-i18n-title="rail.settings.title">⚙ Settings</button>
-        <button id="fullscreen-btn" data-i18n="rail.fullscreen" data-i18n-title="rail.fullscreen.title">⛶ Fullscreen</button>
-      </div>
-    </aside>
+            <button
+              id="instr-btn"
+              data-i18n="rail.instructions"
+              data-i18n-title="rail.instructions.title"
+            >
+              📝 Instructions
+            </button>
+            <button
+              id="shot-btn"
+              data-i18n="rail.screenshot"
+              data-i18n-title="rail.screenshot.title"
+            >
+              📷 Screenshot
+            </button>
+            <button
+              id="settings-btn"
+              data-i18n="rail.settings"
+              data-i18n-title="rail.settings.title"
+            >
+              ⚙ Settings
+            </button>
+            <button
+              id="fullscreen-btn"
+              data-i18n="rail.fullscreen"
+              data-i18n-title="rail.fullscreen.title"
+            >
+              ⛶ Fullscreen
+            </button>
+          </div>
+        </aside>
 
-    <!-- Middle area: terminals. Flexes to fill space left by rail + preview.
+        <!-- Middle area: terminals. Flexes to fill space left by rail + preview.
          The strip on top holds the selected project's sessions — the rail
          chooses a project, this chooses which of its sessions you are in. -->
-    <main id="content">
-      <div id="strip" class="hidden"></div>
-      <div id="empty-state">
-        <p data-i18n-html="empty.select">Select a <strong>project</strong> on the left to open a terminal.</p>
-        <p data-i18n-html="empty.grid">Use <strong>▦ Grid</strong> to show 1–6 at once.</p>
-      </div>
-      <!-- Shown instead of the rail's advice when no projects folder has been
+        <main id="content">
+          <div id="strip" class="hidden"></div>
+          <div id="empty-state">
+            <p data-i18n-html="empty.select">
+              Select a <strong>project</strong> on the left to open a terminal.
+            </p>
+            <p data-i18n-html="empty.grid">Use <strong>▦ Grid</strong> to show 1–6 at once.</p>
+          </div>
+          <!-- Shown instead of the rail's advice when no projects folder has been
            chosen yet (or the chosen one is gone) — the one thing to do first. -->
-      <div id="first-run" class="hidden">
-        <div id="fr-card">
-          <h2 data-i18n="firstrun.title">Welcome to TabDesk</h2>
-          <p data-i18n="firstrun.lead">Pick your projects folder — the folder whose subfolders are your projects. Each one becomes a row in the rail on the left.</p>
-          <button id="fr-choose" data-i18n="firstrun.choose">📁 Choose projects folder…</button>
-          <p id="fr-error" class="hidden"></p>
-        </div>
-      </div>
-      <div id="panels"></div>
-      <div id="toast"></div>
-    </main>
+          <div id="first-run" class="hidden">
+            <div id="fr-card">
+              <h2 data-i18n="firstrun.title">Welcome to TabDesk</h2>
+              <p data-i18n="firstrun.lead">
+                Pick your projects folder — the folder whose subfolders are your projects. Each one
+                becomes a row in the rail on the left.
+              </p>
+              <button id="fr-choose" data-i18n="firstrun.choose">📁 Choose projects folder…</button>
+              <p id="fr-error" class="hidden"></p>
+            </div>
+          </div>
+          <div id="panels"></div>
+          <div id="toast"></div>
+        </main>
 
-    <!-- Fixed right dock (~20%): live app preview with the source below it.
+        <!-- Fixed right dock (~20%): live app preview with the source below it.
          Runs the project (HTML, Python, Rust, Node, Go…) and reveals the
          source of whatever element you hover / click in the rendered page. -->
-    <aside id="preview">
-      <div id="preview-head">
-        <span id="preview-title" data-i18n="preview.title">👁 Preview</span>
-        <div class="preview-actions">
-          <!-- Starting a preview belongs to the dock it fills, not to the rail. -->
-          <button id="preview-btn" data-i18n-title="rail.preview.title">▶</button>
-          <button id="preview-reload" data-i18n-title="preview.reload">⟳</button>
-          <button id="preview-collapse" data-i18n-title="preview.collapse">⟩</button>
-        </div>
-      </div>
-      <div id="preview-body">
-        <div id="preview-stage">
-          <!-- The <webview> is built in JS on first preview, not declared here:
+        <aside id="preview">
+          <div id="preview-head">
+            <span id="preview-title" data-i18n="preview.title">👁 Preview</span>
+            <div class="preview-actions">
+              <!-- Starting a preview belongs to the dock it fills, not to the rail. -->
+              <button id="preview-btn" data-i18n-title="rail.preview.title">▶</button>
+              <button id="preview-reload" data-i18n-title="preview.reload">⟳</button>
+              <button id="preview-collapse" data-i18n-title="preview.collapse">⟩</button>
+            </div>
+          </div>
+          <div id="preview-body">
+            <div id="preview-stage">
+              <!-- The <webview> is built in JS on first preview, not declared here:
                Electron reads its `preload` attribute when the element attaches,
                and the inspector's preload path is only known after a round trip
                to main. Declared here it would attach preload-less, and hovering
                the running app would never report any code. -->
-          <div id="preview-empty">
-            <p>👁</p>
-            <p data-i18n-html="preview.empty">Select a project and press <strong>▶</strong> up here.</p>
-            <p class="hint" data-i18n="preview.hint">HTML, Python, Rust, Node, Go … run live here.</p>
+              <div id="preview-empty">
+                <p>👁</p>
+                <p data-i18n-html="preview.empty">
+                  Select a project and press <strong>▶</strong> up here.
+                </p>
+                <p class="hint" data-i18n="preview.hint">
+                  HTML, Python, Rust, Node, Go … run live here.
+                </p>
+              </div>
+            </div>
+            <div id="preview-code">
+              <div id="preview-crumb" data-i18n="preview.none">No preview active.</div>
+              <pre id="preview-html"></pre>
+            </div>
           </div>
-        </div>
-        <div id="preview-code">
-          <div id="preview-crumb" data-i18n="preview.none">No preview active.</div>
-          <pre id="preview-html"></pre>
-        </div>
+        </aside>
       </div>
-    </aside>
-  </div>
 
-  <!-- Bottom system bar: usage meters + live machine stats -->
-  <footer id="systembar" tabindex="0">
-    <span class="sb-brand">⚡ TABDESK</span>
+      <!-- Bottom system bar: usage meters + live machine stats -->
+      <footer id="systembar" tabindex="0">
+        <span class="sb-brand">⚡ TABDESK</span>
 
-    <!-- Focused session's project, and its worktree branch when the cwd lives
+        <!-- Focused session's project, and its worktree branch when the cwd lives
          under .worktrees/. Read-only context beside the brand so model/effort
          stay about the runtime, not the checkout. -->
-    <div class="stat hidden" id="m-place">
-      <span class="m-label" data-i18n="bar.place">Place</span>
-      <span class="m-val" id="place-val">–</span>
-    </div>
+        <div class="stat hidden" id="m-place">
+          <span class="m-label" data-i18n="bar.place">Place</span>
+          <span class="m-val" id="place-val">–</span>
+        </div>
 
-    <!-- Model of the project in focus. Sits by the brand, ahead of the usage
-         meters, because it's the one control here — the rest are readouts. The
-         menu itself lives outside the bar (see below), clear of its overflow
-         clip. -->
-    <div class="stat" id="m-model">
-      <span class="m-label" data-i18n="bar.model">Model</span>
-      <button id="model-btn" aria-haspopup="menu" aria-expanded="false">–</button>
-    </div>
+        <!-- Schema-driven Launch Options for the focused session's Agent Runtime
+         (rendered in declared order). The shared popover menu lives outside
+         the bar (see below), clear of its overflow clip. -->
+        <div id="launch-options" class="launch-options"></div>
 
-    <!-- How hard that agent thinks. Beside the model because it is the same
-         kind of choice about the same session; hidden entirely for agents
-         with no such setting. Its menu, like the model's, lives outside the
-         bar so it isn't clipped. -->
-    <div class="stat hidden" id="m-effort">
-      <span class="m-label" data-i18n="bar.effort">Effort</span>
-      <button id="effort-btn" aria-haspopup="menu" aria-expanded="false">–</button>
-    </div>
-
-    <!-- How much freedom the agent has to act on its own. Only Droid has an
-         autonomy level (`--auto`), so this is hidden for every other runtime.
-         Its menu, like the model's and effort's, lives outside the bar so it
-         isn't clipped. -->
-    <div class="stat hidden" id="m-autonomy">
-      <span class="m-label" data-i18n="bar.autonomy">Autonomy</span>
-      <button id="autonomy-btn" aria-haspopup="menu" aria-expanded="false">–</button>
-    </div>
-
-    <!-- The plan's own limit windows, the same three /usage reports. Labels are
-         set from JS: if the account's quota can't be read these fall back to
-         the local token estimate and rename themselves accordingly. -->
-    <div class="meter hidden" id="m-credits">
-      <span class="m-label" data-i18n="bar.credits">Credits</span>
-      <span class="m-val">–</span>
-    </div>
-    <div class="meter" id="m-session">
-      <span class="m-label" data-i18n="bar.session">Session</span>
-      <div class="m-track"><div class="m-fill"></div></div>
-      <span class="m-val">–</span>
-      <span class="m-reset">(–)</span>
-    </div>
-    <div class="meter" id="m-week">
-      <span class="m-label" data-i18n="bar.week">Week</span>
-      <div class="m-track"><div class="m-fill"></div></div>
-      <span class="m-val">–</span>
-      <span class="m-reset">(–)</span>
-    </div>
-    <!-- The weekly per-model cap, when the plan has one. Its label is the model
+        <!-- Live Usage Quota windows for the focused session or active project's
+         Agent Runtime. Hidden on plain shell sessions and runtimes without a
+         quota source. -->
+        <div class="meter hidden" id="m-credits">
+          <span class="m-label" data-i18n="bar.credits">Credits</span>
+          <span class="m-val">–</span>
+        </div>
+        <div class="meter hidden" id="m-session">
+          <span class="m-label" data-i18n="bar.session">Session</span>
+          <div class="m-track"><div class="m-fill"></div></div>
+          <span class="m-val">–</span>
+          <span class="m-reset">(–)</span>
+        </div>
+        <div class="meter hidden" id="m-week">
+          <span class="m-label" data-i18n="bar.week">Week</span>
+          <div class="m-track"><div class="m-fill"></div></div>
+          <span class="m-val">–</span>
+          <span class="m-reset">(–)</span>
+        </div>
+        <!-- The weekly per-model cap, when the plan has one. Its label is the model
          the API says it's scoped to, so it isn't pinned to any one model. -->
-    <div class="meter hidden" id="m-scoped">
-      <span class="m-label" data-i18n="bar.scoped">Model</span>
-      <div class="m-track"><div class="m-fill"></div></div>
-      <span class="m-val">–</span>
-      <span class="m-reset">(–)</span>
-    </div>
+        <div class="meter hidden" id="m-scoped">
+          <span class="m-label" data-i18n="bar.scoped">Model</span>
+          <div class="m-track"><div class="m-fill"></div></div>
+          <span class="m-val">–</span>
+          <span class="m-reset">(–)</span>
+        </div>
 
-    <!-- Where Total and Msgs-today used to sit. Those are numbers you read
+        <!-- Where Total and Msgs-today used to sit. Those are numbers you read
          occasionally, not while you work, so they moved to Settings →
          Statistics. -->
-    <button id="feedback-btn" class="sb-link" data-i18n="bar.feedback">🐞 Bugs &amp; Feedback</button>
+        <button id="feedback-btn" class="sb-link" data-i18n="bar.feedback">
+          🐞 Bugs &amp; Feedback
+        </button>
 
-    <div class="sb-spacer"></div>
+        <div class="sb-spacer"></div>
 
-    <!-- Raised by the background update check; hidden until there's something
+        <!-- Raised by the background update check; hidden until there's something
          newer than the installed .deb. -->
-    <button id="update-btn" class="hidden" data-i18n-title="update.chip.title">⬆ <span id="update-ver">–</span></button>
+        <button id="update-btn" class="hidden" data-i18n-title="update.chip.title">
+          ⬆ <span id="update-ver">–</span>
+        </button>
 
-    <div class="meter mini" id="m-cpu">
-      <span class="m-label" data-i18n="bar.cpu">CPU</span>
-      <div class="m-track"><div class="m-fill"></div></div>
-      <span class="m-val">–</span>
-    </div>
-    <div class="meter mini" id="m-ram">
-      <span class="m-label" data-i18n="bar.ram">RAM</span>
-      <div class="m-track"><div class="m-fill"></div></div>
-      <span class="m-val">–</span>
-    </div>
-    <div class="meter mini" id="m-disk">
-      <span class="m-label" data-i18n="bar.disk">DISK</span>
-      <div class="m-track"><div class="m-fill"></div></div>
-      <span class="m-val">–</span>
-    </div>
-    <span class="sb-clock" id="m-clock">--:--:--</span>
-  </footer>
+        <div class="meter mini" id="m-cpu">
+          <span class="m-label" data-i18n="bar.cpu">CPU</span>
+          <div class="m-track"><div class="m-fill"></div></div>
+          <span class="m-val">–</span>
+        </div>
+        <div class="meter mini" id="m-ram">
+          <span class="m-label" data-i18n="bar.ram">RAM</span>
+          <div class="m-track"><div class="m-fill"></div></div>
+          <span class="m-val">–</span>
+        </div>
+        <div class="meter mini" id="m-disk">
+          <span class="m-label" data-i18n="bar.disk">DISK</span>
+          <div class="m-track"><div class="m-fill"></div></div>
+          <span class="m-val">–</span>
+        </div>
+        <span class="sb-clock" id="m-clock">--:--:--</span>
+      </footer>
 
-  <!-- Model menu. Anchored to the window's bottom-left so it rises over the
-       rail, which is ordinary DOM: over the panels it would be hidden behind
-       the embedded terminals (native X windows stacked above the page). -->
-  <div id="model-menu" class="menu hidden" role="menu"></div>
-  <div id="effort-menu" class="menu hidden" role="menu"></div>
-  <div id="autonomy-menu" class="menu hidden" role="menu"></div>
+      <!-- Shared Launch Option menu. Anchored above the status bar so it escapes
+       overflow clipping and stays clear of embedded native terminals. -->
+      <div id="launch-option-menu" class="menu hidden" role="menu"></div>
 
-  <!-- The focused session's output, history included, as ordinary selectable
+      <!-- The focused session's output, history included, as ordinary selectable
        text: drag across as much of it as you like, scrolling as you go, which
        is the one thing a terminal driven by tmux cannot offer. -->
-  <div id="history" class="hidden">
-    <div id="history-box">
-    <div id="history-head">
-      <span id="history-title"></span>
-      <span id="history-hint" data-i18n="history.hint">Select freely — Esc closes</span>
-      <div class="history-actions">
-        <button id="history-copy" data-i18n="history.copyAll">Copy all</button>
-        <button id="history-close" data-i18n-title="history.close">✕</button>
+      <div id="history" class="hidden">
+        <div id="history-box">
+          <div id="history-head">
+            <span id="history-title"></span>
+            <span id="history-hint" data-i18n="history.hint">Select freely — Esc closes</span>
+            <div class="history-actions">
+              <button id="history-copy" data-i18n="history.copyAll">Copy all</button>
+              <button id="history-close" data-i18n-title="history.close">✕</button>
+            </div>
+          </div>
+          <pre id="history-body"></pre>
+        </div>
       </div>
-    </div>
-    <pre id="history-body"></pre>
-    </div>
-  </div>
 
-  <!-- The instruction file a runtime reads — the project's own or the
+      <!-- The instruction file a runtime reads — the project's own or the
        user-wide one — as an editable sheet. Same overlay pattern as the
        output viewer above: Esc or a click on the dimmed surround closes. -->
-  <div id="instr" class="hidden">
-    <div id="instr-box">
-    <div id="instr-head">
-      <span id="instr-title"></span>
-      <span id="instr-hint" data-i18n="instructions.hint">Esc closes</span>
-      <div class="history-actions">
-        <button id="instr-save" data-i18n="instructions.save">Save</button>
-        <button id="instr-close" data-i18n-title="history.close">✕</button>
-      </div>
-    </div>
-    <div id="instr-picks">
-      <select id="instr-project"></select>
-      <select id="instr-agent"></select>
-      <select id="instr-scope"></select>
-    </div>
-    <textarea id="instr-body" spellcheck="false"></textarea>
-    <div id="instr-foot"><span id="instr-status"></span></div>
-    </div>
-  </div>
-
-  <!-- Skills and plugins from shared, runtime and project sources. -->
-  <div id="extensions" class="hidden" aria-hidden="true">
-    <section id="extensions-box" role="dialog" aria-modal="true" aria-labelledby="extensions-title">
-      <header id="extensions-head">
-        <div>
-          <h2 id="extensions-title" data-i18n="extensions.title">Skills &amp; plugins</h2>
-          <p id="extensions-hint" data-i18n="extensions.hint">Changes may require a new agent session.</p>
+      <div id="instr" class="hidden">
+        <div id="instr-box">
+          <div id="instr-head">
+            <span id="instr-title"></span>
+            <span id="instr-hint" data-i18n="instructions.hint">Esc closes</span>
+            <div class="history-actions">
+              <button id="instr-save" data-i18n="instructions.save">Save</button>
+              <button id="instr-close" data-i18n-title="history.close">✕</button>
+            </div>
+          </div>
+          <div id="instr-picks">
+            <select id="instr-project"></select>
+            <select id="instr-agent"></select>
+            <select id="instr-scope"></select>
+          </div>
+          <textarea id="instr-body" spellcheck="false"></textarea>
+          <div id="instr-foot"><span id="instr-status"></span></div>
         </div>
-        <button id="extensions-close" data-i18n-title="history.close"><span aria-hidden="true">✕</span><span class="sr-only" data-i18n="history.close">Close</span></button>
-      </header>
-      <nav id="extensions-tabs" role="tablist" aria-label="Skills and plugins">
-        <button id="extensions-tab-skills" role="tab" aria-controls="extensions-workspace" aria-selected="true" data-kind="skill" data-i18n="extensions.skills">Skills</button>
-        <button id="extensions-tab-plugins" role="tab" aria-controls="extensions-workspace" aria-selected="false" data-kind="plugin" data-i18n="extensions.plugins">Plugins</button>
-      </nav>
-      <div id="extensions-actions">
-        <button id="extensions-create" data-i18n="extensions.create">Create skill</button>
-        <button id="extensions-install" class="primary" data-i18n="extensions.install">Install package</button>
       </div>
-      <div id="extensions-filters">
-        <label><span data-i18n="extensions.project">Project</span><select id="extensions-project"></select></label>
-        <label><span data-i18n="extensions.agent">Agent</span><select id="extensions-agent"></select></label>
-        <label><span data-i18n="extensions.scope">Scope</span><select id="extensions-scope"></select></label>
-        <label><span data-i18n="extensions.state">State</span><select id="extensions-state"></select></label>
-        <label class="extensions-search"><span data-i18n="extensions.search">Search</span><input id="extensions-search" type="search" data-i18n-placeholder="extensions.searchPlaceholder" /></label>
-      </div>
-      <div id="extensions-counts" role="status" aria-live="polite"></div>
-      <div id="extensions-workspace">
-        <aside id="extensions-list"></aside>
-        <section id="extensions-detail" role="tabpanel" aria-labelledby="extensions-tab-skills" aria-live="polite"></section>
-      </div>
-      <div id="extensions-status" role="status" aria-live="polite"></div>
-    </section>
-  </div>
 
-  <!-- What the strip's + offers: the agent CLIs installed, and the project's
+      <!-- Skills and plugins from shared, runtime and project sources. -->
+      <div id="extensions" class="hidden" aria-hidden="true">
+        <section
+          id="extensions-box"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="extensions-title"
+        >
+          <header id="extensions-head">
+            <div>
+              <h2 id="extensions-title" data-i18n="extensions.title">Skills &amp; plugins</h2>
+              <p id="extensions-hint" data-i18n="extensions.hint">
+                Changes may require a new agent session.
+              </p>
+            </div>
+            <button id="extensions-close" data-i18n-title="history.close">
+              <span aria-hidden="true">✕</span
+              ><span class="sr-only" data-i18n="history.close">Close</span>
+            </button>
+          </header>
+          <nav id="extensions-tabs" role="tablist" aria-label="Skills and plugins">
+            <button
+              id="extensions-tab-skills"
+              role="tab"
+              aria-controls="extensions-workspace"
+              aria-selected="true"
+              data-kind="skill"
+              data-i18n="extensions.skills"
+            >
+              Skills
+            </button>
+            <button
+              id="extensions-tab-plugins"
+              role="tab"
+              aria-controls="extensions-workspace"
+              aria-selected="false"
+              data-kind="plugin"
+              data-i18n="extensions.plugins"
+            >
+              Plugins
+            </button>
+          </nav>
+          <div id="extensions-actions">
+            <button id="extensions-create" data-i18n="extensions.create">Create skill</button>
+            <button id="extensions-install" class="primary" data-i18n="extensions.install">
+              Install package
+            </button>
+          </div>
+          <div id="extensions-filters">
+            <label
+              ><span data-i18n="extensions.project">Project</span
+              ><select id="extensions-project"></select
+            ></label>
+            <label
+              ><span data-i18n="extensions.agent">Agent</span
+              ><select id="extensions-agent"></select
+            ></label>
+            <label
+              ><span data-i18n="extensions.scope">Scope</span
+              ><select id="extensions-scope"></select
+            ></label>
+            <label
+              ><span data-i18n="extensions.state">State</span
+              ><select id="extensions-state"></select
+            ></label>
+            <label class="extensions-search"
+              ><span data-i18n="extensions.search">Search</span
+              ><input
+                id="extensions-search"
+                type="search"
+                data-i18n-placeholder="extensions.searchPlaceholder"
+            /></label>
+          </div>
+          <div id="extensions-counts" role="status" aria-live="polite"></div>
+          <div id="extensions-workspace">
+            <aside id="extensions-list"></aside>
+            <section
+              id="extensions-detail"
+              role="tabpanel"
+              aria-labelledby="extensions-tab-skills"
+              aria-live="polite"
+            ></section>
+          </div>
+          <div id="extensions-status" role="status" aria-live="polite"></div>
+        </section>
+      </div>
+
+      <!-- What the strip's + offers: the agent CLIs installed, and the project's
        worktrees. Placed on the window rather than in the strip so it isn't
        clipped by the strip's own horizontal scroll. -->
-  <div id="strip-menu" class="menu hidden" role="menu"></div>
-  </div>
+      <div id="strip-menu" class="menu hidden" role="menu"></div>
+    </div>
 
-  <script src="ui.js"></script>
-  <script src="../node_modules/@xterm/xterm/lib/xterm.js"></script>
-  <script src="../node_modules/@xterm/addon-fit/lib/addon-fit.js"></script>
-  <script src="../node_modules/@xterm/addon-web-links/lib/addon-web-links.js"></script>
-  <script src="../node_modules/@xterm/addon-clipboard/lib/addon-clipboard.js"></script>
-  <script src="../node_modules/@xterm/addon-image/lib/addon-image.js"></script>
-  <script src="../node_modules/@xterm/addon-progress/lib/addon-progress.js"></script>
-  <script src="../node_modules/@xterm/addon-unicode11/lib/addon-unicode11.js"></script>
-  <script src="tab-order.js"></script>
-  <script src="files.bundle.js"></script>
-  <script src="navigation.js"></script>
-  <script src="../asking.js"></script>
-  <script src="root-change.js"></script>
-  <script src="terminal-links.js"></script>
-  <script src="renderer.js"></script>
-  <script src="extensions.js"></script>
-</body>
+    <script src="ui.js"></script>
+    <script src="../node_modules/@xterm/xterm/lib/xterm.js"></script>
+    <script src="../node_modules/@xterm/addon-fit/lib/addon-fit.js"></script>
+    <script src="../node_modules/@xterm/addon-web-links/lib/addon-web-links.js"></script>
+    <script src="../node_modules/@xterm/addon-clipboard/lib/addon-clipboard.js"></script>
+    <script src="../node_modules/@xterm/addon-image/lib/addon-image.js"></script>
+    <script src="../node_modules/@xterm/addon-progress/lib/addon-progress.js"></script>
+    <script src="../node_modules/@xterm/addon-unicode11/lib/addon-unicode11.js"></script>
+    <script src="tab-order.js"></script>
+    <script src="files.bundle.js"></script>
+    <script src="navigation.js"></script>
+    <script src="root-change.js"></script>
+    <script src="terminal-links.js"></script>
+    <script src="renderer.js"></script>
+    <script src="extensions.js"></script>
+  </body>
 </html>

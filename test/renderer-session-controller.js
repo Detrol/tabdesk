@@ -31,7 +31,8 @@ async function waitFor(window, expression, label) {
   throw new Error(`timed out waiting for ${label}`);
 }
 
-function setup(stage, { installedAgents, restoredTabs }) {
+function setup(stage, fixture = {}) {
+  const { installedAgents, restoredTabs } = fixture;
   return `(() => {
     const state = window.__sessionTest = {
       releases: 0,
@@ -57,6 +58,11 @@ function setup(stage, { installedAgents, restoredTabs }) {
       observerDisconnects: 0,
       backendStarts: 0,
       backendKills: 0,
+      terminalIntents: [],
+      quotaRequests: [],
+      optionWrites: [],
+      runtimeSelections: [],
+      runtimeChangedListeners: [],
       dataListeners: 0,
       dataListenerCleanups: 0,
       dataCallbacks: new Map(),
@@ -75,7 +81,10 @@ function setup(stage, { installedAgents, restoredTabs }) {
     };
     const stage = ${JSON.stringify(stage)};
 
-    window.t = (key) => key;
+    window.t = (key, vars) => {
+      if (stage === 'runtime-capabilities' && vars) return key + ':' + JSON.stringify(vars);
+      return key;
+    };
     window.ui = { theme: { terminal: {} }, onChange() {} };
     window.TabDeskFiles = {
       createFileView() {
@@ -195,19 +204,154 @@ function setup(stage, { installedAgents, restoredTabs }) {
 
     const events = () => () => {};
     const asyncNull = async () => null;
+    const defaultInstalled = stage === 'workspace-overview'
+      ? [
+        {
+          id: 'codex',
+          label: 'Codex',
+          hint: 'agent.hint.codex',
+          installed: true,
+          capabilities: {
+            resume: true, continue: true, sessionStore: true, transcript: true,
+            transcriptLinks: true, quota: true, localUsage: true, instructions: true,
+            globalInstructions: true, memory: true, skills: true, plugins: true,
+            pluginTrust: false, nativeSelection: false, dedupeRedraws: false,
+          },
+          options: [
+            { id: 'model', labelKey: 'bar.model', order: 10, onDefault: 'omit', defaultValue: 'default' },
+          ],
+          tui: {
+            nativeSelection: false,
+            dedupeRedraws: false,
+            askingTitlePattern: { source: '^\\\\[\\\\s*[!.]\\\\s*\\\\]\\\\s*Action Required\\\\b', flags: '' },
+          },
+        },
+      ]
+      : ${JSON.stringify(
+        installedAgents || [
+          {
+            id: 'codex',
+            label: 'Codex',
+            hint: 'agent.hint.codex',
+            installed: true,
+            capabilities: {
+              resume: true,
+              continue: true,
+              sessionStore: true,
+              transcript: true,
+              transcriptLinks: true,
+              quota: true,
+              localUsage: true,
+              instructions: true,
+              globalInstructions: true,
+              memory: true,
+              skills: true,
+              plugins: true,
+              pluginTrust: false,
+              nativeSelection: false,
+              dedupeRedraws: false,
+            },
+            options: [],
+            tui: {
+              nativeSelection: false,
+              dedupeRedraws: false,
+              askingTitlePattern: {
+                source: '^\\[\\s*[!.]\\s*\\]\\s*Action Required\\b',
+                flags: '',
+              },
+            },
+          },
+        ],
+      )};
+    const runtimeSnapshot = {
+      installed: defaultInstalled,
+      catalog: defaultInstalled,
+      defaultRuntime: null,
+      fallbackRuntime: ${JSON.stringify(fixture.fallbackRuntime !== undefined ? fixture.fallbackRuntime : null)},
+      byProject: { ...(${JSON.stringify(fixture.byProject || {})}) },
+      launchOptions: { ...(${JSON.stringify(fixture.launchOptions || {})}) },
+    };
+    state.runtimeSnapshot = runtimeSnapshot;
+    state.runtimeOptions = ${JSON.stringify(fixture.runtimeOptions || {})};
+    state.quotaByRuntime = ${JSON.stringify(fixture.quotaByRuntime || {})};
+
+    window.runtimes = {
+      bootSnapshot: async () => JSON.parse(JSON.stringify(state.runtimeSnapshot)),
+      getState: async (arg) => {
+        const opts = typeof arg === 'string' ? { projectPath: arg } : (arg || {});
+        const projectPath = opts.projectPath || null;
+        const runtimeId = opts.runtimeId !== undefined
+          ? opts.runtimeId
+          : (Object.prototype.hasOwnProperty.call(state.runtimeSnapshot.byProject, projectPath)
+            ? state.runtimeSnapshot.byProject[projectPath]
+            : state.runtimeSnapshot.fallbackRuntime);
+        if (runtimeId === null) {
+          return { projectPath, runtimeId: null, descriptor: null, capabilities: {}, options: [] };
+        }
+        const descriptor = state.runtimeSnapshot.installed.find((d) => d.id === runtimeId) || null;
+        const rawOpts = state.runtimeOptions[runtimeId] || (descriptor && descriptor.options) || [];
+        const options = rawOpts.map((opt) => ({
+          id: opt.id,
+          labelKey: opt.labelKey,
+          order: opt.order || 0,
+          onDefault: opt.onDefault || 'omit',
+          resolvedDefault: opt.resolvedDefault !== undefined ? opt.resolvedDefault : (opt.defaultValue || 'default'),
+          value: (projectPath && state.runtimeSnapshot.launchOptions[opt.id + '|' + runtimeId + '|' + projectPath]) || 'default',
+          choices: opt.choices || [{ id: 'default', label: 'Default', hint: null }],
+        }));
+        return {
+          projectPath,
+          runtimeId,
+          descriptor,
+          capabilities: (descriptor && descriptor.capabilities) || {},
+          options,
+        };
+      },
+      selectRuntime: async ({ projectPath, runtimeId }) => {
+        state.runtimeSelections.push({ projectPath, runtimeId });
+        state.runtimeSnapshot.byProject[projectPath] = runtimeId;
+        return { ok: true, runtimeId };
+      },
+      setDefaultRuntime: async (runtimeId) => {
+        state.runtimeSnapshot.defaultRuntime = runtimeId;
+        return { ok: true, defaultRuntime: runtimeId, fallbackRuntime: runtimeId };
+      },
+      setLaunchOption: async ({ projectPath, runtimeId, optionId, value }) => {
+        state.optionWrites.push({ projectPath, runtimeId, optionId, value });
+        const key = optionId + '|' + runtimeId + '|' + projectPath;
+        if (value === 'default') delete state.runtimeSnapshot.launchOptions[key];
+        else state.runtimeSnapshot.launchOptions[key] = value;
+        return { ok: true, value };
+      },
+      listSessions: async ({ cwd } = {}) => {
+        state.historyRequests.push(cwd);
+        return stage === 'workspace-overview' && cwd === '/srv/dev/trading/tradingagents'
+          ? [{ runtimeId: 'codex', id: 'earlier-analysis', title: 'Earlier analysis', at: Date.now() }]
+          : state.historyRows;
+      },
+      getQuota: async (runtimeId) => {
+        state.quotaRequests.push(runtimeId);
+        if (runtimeId && state.quotaByRuntime[runtimeId]) return state.quotaByRuntime[runtimeId];
+        return { ok: false, reason: 'no-token' };
+      },
+      getStats: async () => null,
+      onChanged: (listener) => {
+        state.runtimeChangedListeners.push(listener);
+        return () => {
+          const i = state.runtimeChangedListeners.indexOf(listener);
+          if (i >= 0) state.runtimeChangedListeners.splice(i, 1);
+        };
+      },
+    };
+    window.__emitRuntimeChanged = (ev) => {
+      const payload = { ...ev, snapshot: JSON.parse(JSON.stringify(state.runtimeSnapshot)) };
+      for (const listener of [...state.runtimeChangedListeners]) listener(payload);
+    };
+
     const api = {
       boot: {
         projectsRoot: { configured: true },
-        agents: {
-          list: stage === 'workspace-overview'
-            ? [
-              { id: 'shell', label: 'Shell', command: null },
-              { id: 'codex', label: 'Codex', command: 'codex' },
-            ]
-            : ${JSON.stringify(installedAgents || [{ id: 'shell', label: 'Shell', command: null }])},
-          byProject: {},
-          fallback: 'shell',
-        },
+        runtimes: JSON.parse(JSON.stringify(runtimeSnapshot)),
       },
       listProjects: async () => stage === 'workspace-overview'
         ? [{
@@ -233,44 +377,39 @@ function setup(stage, { installedAgents, restoredTabs }) {
             session: 'td-shell-tradingagents',
             cwd: '/srv/dev/trading/tradingagents',
             projectPath: '/srv/dev/trading/tradingagents',
-            agent: 'shell',
+            runtimeId: null,
             name: 'Terminal',
           },
           {
             session: 'td-codex-tradingagents',
             cwd: '/srv/dev/trading/tradingagents',
             projectPath: '/srv/dev/trading/tradingagents',
-            agent: 'shell',
+            runtimeId: null,
             name: 'Crypto analysis',
           },
           {
             session: 'td-shell-daily-report',
             cwd: '/srv/dev/trading/reports/daily',
             projectPath: '/srv/dev/trading/reports/daily',
-            agent: 'shell',
+            runtimeId: null,
             name: 'Daily report',
           },
         ]
         : ${JSON.stringify(restoredTabs || [])},
       activityNow: async () => ({}),
-      previousSessions: async (cwd) => {
-        state.historyRequests.push(cwd);
-        return stage === 'workspace-overview' && cwd === '/srv/dev/trading/tradingagents'
-          ? [{ agent: 'codex', id: 'earlier-analysis', title: 'Earlier analysis', at: Date.now() }]
-          : state.historyRows;
-      },
       renameTab: (...args) => state.renames.push(args),
       allocateSession: async (...args) => {
         state.allocations.push(args);
         return { session: 'reserved-session', suffix: 0 };
       },
-      getModel: async () => 'default',
-      getEffort: async () => 'default',
       releaseSession: (session) => {
         state.releases += 1;
         state.releasedSessions.push(session);
       },
-      createTerminal: () => { state.backendStarts += 1; },
+      createTerminal: (intent) => {
+        state.backendStarts += 1;
+        state.terminalIntents.push(intent);
+      },
       killTerminal: () => { state.backendKills += 1; },
       onData: (id, callback) => {
         state.dataListeners += 1;
@@ -288,6 +427,10 @@ function setup(stage, { installedAgents, restoredTabs }) {
         window.__declineTerminal = callback;
         return () => { window.__declineTerminal = null; };
       },
+      onUpdateTerminal: (callback) => {
+        window.__triggerUpdateTerminal = callback;
+        return () => { window.__triggerUpdateTerminal = null; };
+      },
       syncTray: (snapshot) => { state.tray = snapshot; },
       onProjectsRootLeaveRequested: (callback) => {
         state.rootLeaveSubscriptions += 1;
@@ -295,8 +438,6 @@ function setup(stage, { installedAgents, restoredTabs }) {
         state.rootLeaveChecks += 1;
         return () => {};
       },
-      getUsageLimits: async () => ({ ok: false, reason: 'network' }),
-      getUsageStats: async () => null,
       getSystemStats: async () => null,
       copySelection: (text) => { state.clipboardWrites.push(text); },
       readClipboard: async () => {
@@ -337,14 +478,6 @@ function setup(stage, { installedAgents, restoredTabs }) {
         }
         return { ok: false, reason: 'blocked-executable', resolvedPath: args.target || '' };
       },
-      listModels: async () => ({
-        list: stage === 'workspace-overview'
-          ? [{ id: 'default', label: 'Default', hint: 'model.hint.default' }]
-          : [],
-        global: 'default',
-      }),
-      getGlobalModel: async () => 'default',
-      listEfforts: async () => ({ list: [], global: 'default' }),
       gitBranch: async () => null,
     };
     window.api = new Proxy(api, {
@@ -365,15 +498,16 @@ async function createRenderer(stage, fixture = {}) {
   });
   windows.push(window);
   await window.loadFile(FIXTURE, { query: { stage } });
-  await window.webContents.executeJavaScript([
-    setup(stage, fixture),
-    source('renderer/tab-order.js'),
-    source('renderer/navigation.js'),
-    source('asking.js'),
-    source('renderer/terminal-links.js'),
-    source('renderer/renderer.js'),
-    'void 0;',
-  ].join('\n'));
+  await window.webContents.executeJavaScript(
+    [
+      setup(stage, fixture),
+      source('renderer/tab-order.js'),
+      source('renderer/navigation.js'),
+      source('renderer/terminal-links.js'),
+      source('renderer/renderer.js'),
+      'void 0;',
+    ].join('\n'),
+  );
   return window;
 }
 
@@ -382,7 +516,7 @@ async function runGeneratedDeclineScenario() {
   return window.webContents.executeJavaScript(`(() => {
     const state = window.__sessionTest;
     const generated = 'td-shell-main-generated';
-    const id = buildTab({ name: 'Shell', cwd: '/fixture', projectCwd: '/fixture', agent: 'shell' });
+    const id = buildTab({ name: 'Shell', cwd: '/fixture', projectCwd: '/fixture', runtimeId: null });
     const tab = tabs.get(id);
     tab.materialized = true;
     window.__declineTerminal({ id, session: generated });
@@ -436,7 +570,11 @@ async function runWorkspaceOverviewScenario() {
   })()`);
   await window.webContents.executeJavaScript(`document.querySelector(
     '.ov-workspace[data-path="/srv/dev/trading/tradingagents"]')?.click()`);
-  await waitFor(window, "document.querySelectorAll('.ov-row.past').length === 1", 'workspace history');
+  await waitFor(
+    window,
+    "document.querySelectorAll('.ov-row.past').length === 1",
+    'workspace history',
+  );
   const selected = await window.webContents.executeJavaScript(`(() => ({
     name: document.querySelector('.ov-head h2')?.textContent || '',
     activeSessions: document.querySelectorAll('.ov-row:not(.past)').length,
@@ -454,78 +592,359 @@ async function runWorkspaceOverviewScenario() {
   })()`);
   await window.webContents.executeJavaScript(`document.querySelector(
     '.ov-workspace[data-path="/srv/dev/trading/tradingagents"]')?.click()`);
-  await waitFor(window, "document.querySelector('.ov-chip[data-agent=\"codex\"]') !== null",
-    'Codex workspace start button');
+  await waitFor(
+    window,
+    'document.querySelector(\'.ov-chip[data-agent="codex"]\') !== null',
+    'Codex workspace start button',
+  );
   await window.webContents.executeJavaScript(
-    `document.querySelector('.ov-chip[data-agent="codex"]')?.click()`);
-  await waitFor(window, 'window.__sessionTest.allocations.length === 1', 'workspace session allocation');
+    `document.querySelector('.ov-chip[data-agent="codex"]')?.click()`,
+  );
+  await waitFor(
+    window,
+    'window.__sessionTest.allocations.length === 1',
+    'workspace session allocation',
+  );
   const allocation = await window.webContents.executeJavaScript(
-    'window.__sessionTest.allocations[0] || null');
+    'window.__sessionTest.allocations[0] || null',
+  );
   return { ...initial, selected, back, allocation };
 }
 
-async function runAntigravityScenario() {
-  const runtime = {
-    id: 'antigravity', label: 'Antigravity CLI', command: 'agy --dangerously-skip-permissions', takesModel: true,
-    resumeArgs: '--conversation {id}', continueArgs: '--continue',
-  };
+async function runRuntimeCapabilitiesScenario() {
+  const mkDesc = (id, label, caps, options = [], tui = {}) => ({
+    id,
+    label,
+    hint: `agent.hint.${id}`,
+    installed: true,
+    capabilities: {
+      resume: true,
+      continue: true,
+      sessionStore: true,
+      transcript: true,
+      transcriptLinks: true,
+      quota: false,
+      localUsage: true,
+      instructions: true,
+      globalInstructions: true,
+      memory: false,
+      skills: true,
+      plugins: false,
+      pluginTrust: false,
+      nativeSelection: false,
+      dedupeRedraws: false,
+      ...caps,
+    },
+    options,
+    tui: {
+      nativeSelection: Boolean(caps.nativeSelection),
+      dedupeRedraws: Boolean(caps.dedupeRedraws),
+      askingTitlePattern: null,
+      ...tui,
+    },
+  });
+
+  const antigravity = mkDesc(
+    'antigravity',
+    'Antigravity CLI',
+    {
+      quota: true,
+      nativeSelection: true,
+      dedupeRedraws: true,
+    },
+    [
+      {
+        id: 'model',
+        labelKey: 'bar.model',
+        order: 10,
+        onDefault: 'omit',
+        defaultValue: 'Orchestrator (Neon)',
+      },
+      {
+        id: 'effort',
+        labelKey: 'bar.effort',
+        order: 20,
+        onDefault: 'omit',
+        defaultValue: 'default',
+      },
+    ],
+  );
+  const opencode = mkDesc(
+    'opencode',
+    'opencode',
+    {
+      quota: false,
+      nativeSelection: false,
+      sessionStore: true,
+    },
+    [
+      {
+        id: 'model',
+        labelKey: 'bar.model',
+        order: 10,
+        onDefault: 'omit',
+        defaultValue: 'anthropic/claude',
+      },
+    ],
+  );
+  const kimi = mkDesc(
+    'kimi',
+    'Kimi Code',
+    {
+      quota: true,
+      nativeSelection: false,
+      sessionStore: true,
+    },
+    [{ id: 'effort', labelKey: 'bar.effort', order: 20, onDefault: 'omit', defaultValue: 'high' }],
+  );
+  const droid = mkDesc(
+    'droid',
+    'Droid',
+    {
+      quota: true,
+      nativeSelection: true,
+      sessionStore: true,
+    },
+    [
+      {
+        id: 'autonomy',
+        labelKey: 'bar.autonomy',
+        order: 30,
+        onDefault: 'inject',
+        defaultValue: 'medium',
+      },
+    ],
+  );
+
   const createdAt = Date.UTC(2026, 0, 1);
   const restoredTabs = [
-    { session: 'td-antigravity-recovered', cwd: '/fixture', agent: 'antigravity', createdAt },
-    { session: 'td-antigravity-ambiguous', cwd: '/fixture', agent: 'antigravity',
-      createdAt: createdAt + 600_000 },
+    { session: 'td-antigravity-recovered', cwd: '/fixture', runtimeId: 'antigravity', createdAt },
+    {
+      session: 'td-antigravity-ambiguous',
+      cwd: '/fixture',
+      runtimeId: 'antigravity',
+      createdAt: createdAt + 600_000,
+    },
   ];
-  const window = await createRenderer('antigravity', {
-    installedAgents: [runtime, { id: 'shell', label: 'Shell', command: null }],
+  const window = await createRenderer('runtime-capabilities', {
+    installedAgents: [antigravity, opencode, kimi, droid],
+    fallbackRuntime: 'antigravity',
     restoredTabs,
+    runtimeOptions: {
+      antigravity: [
+        {
+          id: 'model',
+          labelKey: 'bar.model',
+          order: 10,
+          onDefault: 'omit',
+          resolvedDefault: 'Orchestrator (Neon)',
+          choices: [
+            { id: 'default', label: 'Default', hint: null },
+            { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', hint: null },
+          ],
+        },
+        {
+          id: 'effort',
+          labelKey: 'bar.effort',
+          order: 20,
+          onDefault: 'omit',
+          resolvedDefault: 'default',
+          choices: [
+            { id: 'default', label: 'Default', hint: null },
+            { id: 'high', label: 'high', hint: null },
+            { id: 'max', label: 'max', hint: null },
+          ],
+        },
+      ],
+      opencode: [
+        {
+          id: 'model',
+          labelKey: 'bar.model',
+          order: 10,
+          onDefault: 'omit',
+          resolvedDefault: 'anthropic/claude',
+          choices: [{ id: 'default', label: 'Default', hint: null }],
+        },
+      ],
+      droid: [
+        {
+          id: 'autonomy',
+          labelKey: 'bar.autonomy',
+          order: 30,
+          onDefault: 'inject',
+          resolvedDefault: 'medium',
+          choices: [
+            { id: 'default', label: 'Default', hint: null },
+            { id: 'low', label: 'low', hint: null },
+            { id: 'high', label: 'high', hint: null },
+          ],
+        },
+      ],
+    },
+    quotaByRuntime: {
+      antigravity: {
+        ok: true,
+        session: { pct: 42, resetsAt: Date.now() + 3600_000 },
+        week: { pct: 18, resetsAt: Date.now() + 86400_000 },
+        credits: { balance: 25, currency: 'USD' },
+      },
+      kimi: { ok: false, reason: 'no-token' },
+      droid: { ok: false, reason: 'keyring-locked' },
+    },
   });
   await waitFor(window, 'tabs.size === 2', 'restored Antigravity tabs');
   return window.webContents.executeJavaScript(`(async () => {
     const state = window.__sessionTest;
-    agentByProject['/fixture'] = 'gemini';
-    const id = buildTab({ name: 'Antigravity CLI', cwd: '/fixture', agent: 'gemini',
-      model: 'gemini-3.5-flash-medium', effort: 'high' });
-    const tab = tabs.get(id);
-    const fresh = startCmdFor(tab);
-    tab.resume = { id: 'conversation-123' };
-    const resume = startCmdFor(tab);
-    tab.resume = {};
-    const latest = startCmdFor(tab);
-    const defaults = startCmdFor({ cwd: '/fixture' });
-    const safeEffort = effortFlag('antigravity', 'ultra') === ''
-      && effortFlag('antigravity', 'high;whoami') === '';
-    const noQuota = NO_QUOTA_AGENTS.has('antigravity');
-    const terminal = new window.Terminal();
-    loadTerminalAddons(terminal, tab.tabEl, document.createElement('div'), 'antigravity');
-    const nativeMouse = !terminal._core._selectionService.shouldForceSelection();
-    const migrated = tab.agent === 'antigravity' && agentFor({ cwd: '/fixture' }) === 'antigravity';
+    const waitTick = () => new Promise((r) => setTimeout(r, 30));
 
-    tab.resume = null;
+    // 1. Deleted legacy renderer symbols
+    const legacyRemoved = typeof startCmdFor === 'undefined'
+      && typeof EFFORT_LEVELS === 'undefined'
+      && typeof AUTONOMY_LEVELS === 'undefined'
+      && typeof SELECTS_ITSELF === 'undefined'
+      && typeof NO_QUOTA_AGENTS === 'undefined'
+      && typeof TITLED_AGENTS === 'undefined';
+
+    // 2. Structured launch intent (no startCmd shell string)
+    const id = buildTab({
+      name: 'Antigravity CLI',
+      cwd: '/fixture',
+      runtimeId: 'antigravity',
+      options: { model: 'gemini-4-neon-high', effort: 'high' },
+    });
+    const tab = tabs.get(id);
     tab.session = 'td-antigravity-fresh';
-    materialize(tab);
-    const freshRow = { agent: 'antigravity', id: 'new-conversation', born: tab.bornAt + 1000, title: null };
-    const oldRow = { agent: 'antigravity', id: 'old-conversation', born: ${createdAt} + 66_000,
+    setActive(id);
+    await waitTick();
+    const launchIntent = state.terminalIntents.at(-1);
+
+    // 3. Generic Launch Options bar renders ordered options, menu selection sets pending badge,
+    //    and live config change updates default label
+    const optButtons = [...document.querySelectorAll('#launch-options .launch-opt-btn')]
+      .map((btn) => ({ id: btn.dataset.optionId, text: btn.textContent, disabled: btn.disabled }));
+    const effortBtn = document.querySelector('#launch-options .launch-opt-btn[data-option-id="effort"]');
+    effortBtn.click();
+    await waitTick();
+    const menuItems = [...document.querySelectorAll('#launch-option-menu .menu-item')]
+      .map((item) => item.dataset.value);
+    document.querySelector('#launch-option-menu .menu-item[data-value="max"]').click();
+    await waitTick();
+    const pendingAfterPick = effortBtn.classList.contains('pending')
+      && effortBtn.textContent.includes('•');
+
+    // Read-only single-choice option (opencode) & onDefault:'inject' option (droid)
+    const ocId = buildTab({ name: 'opencode', cwd: '/fixture', runtimeId: 'opencode' });
+    const ocTab = tabs.get(ocId);
+    ocTab.session = 'td-opencode-1';
+    setActive(ocId);
+    await waitTick();
+    const ocOptBtn = document.querySelector('#launch-options .launch-opt-btn[data-option-id="model"]');
+    const ocReadOnly = Boolean(ocOptBtn && ocOptBtn.disabled && ocOptBtn.textContent.includes('anthropic/claude'));
+    // Live config change updates opencode default label
+    state.runtimeOptions.opencode[0].resolvedDefault = 'openai/gpt-5';
+    window.__emitRuntimeChanged({ kind: 'config', runtimeId: 'opencode', defaults: { model: 'openai/gpt-5' } });
+    await waitTick();
+    const ocUpdatedLive = Boolean(document.querySelector('#launch-options .launch-opt-btn[data-option-id="model"]')?.textContent.includes('openai/gpt-5'));
+
+    // Non-quota runtime (opencode) hides all quota meters
+    const ocQuotaHidden = document.getElementById('m-session').classList.contains('hidden')
+      && document.getElementById('m-week').classList.contains('hidden')
+      && document.getElementById('m-credits').classList.contains('hidden');
+
+    // Droid onDefault:'inject' option shows Default (medium)
+    const droidId = buildTab({ name: 'Droid', cwd: '/fixture', runtimeId: 'droid' });
+    setActive(droidId);
+    await waitTick();
+    const droidAutonomyText = document.querySelector('#launch-options .launch-opt-btn[data-option-id="autonomy"]')?.textContent || '';
+
+    // 4. Plain login shell session (runtimeId: null) hides launch options & quota meters
+    const shellId = buildTab({ name: 'Shell', cwd: '/fixture', runtimeId: null });
+    const shellTab = tabs.get(shellId);
+    shellTab.session = 'td-shell-1';
+    const quotaCountBeforeShell = state.quotaRequests.length;
+    setActive(shellId);
+    await waitTick();
+    const shellLaunchIntent = state.terminalIntents.at(-1);
+    const shellNoOptions = document.querySelectorAll('#launch-options .launch-opt-btn').length === 0;
+    const shellQuotaHidden = document.getElementById('m-session').classList.contains('hidden')
+      && document.getElementById('m-week').classList.contains('hidden')
+      && document.getElementById('m-credits').classList.contains('hidden')
+      && state.quotaRequests.length === quotaCountBeforeShell;
+
+    // 5. Quota-capable runtime live meters (Antigravity) & unavailable dashed meters (Kimi, no Claude local fallback)
+    setActive(id);
+    await waitTick();
+    const agyQuotaLive = !document.getElementById('m-session').classList.contains('hidden')
+      && document.querySelector('#m-session .m-val').textContent === '42%'
+      && document.querySelector('#m-week .m-val').textContent === '18%'
+      && !document.getElementById('m-credits').classList.contains('hidden');
+
+    const kimiId = buildTab({ name: 'Kimi Code', cwd: '/fixture', runtimeId: 'kimi' });
+    const kimiTab = tabs.get(kimiId);
+    kimiTab.session = 'td-kimi-1';
+    setActive(kimiId);
+    await waitTick();
+    const kimiUnavailable = !document.getElementById('m-session').classList.contains('hidden')
+      && document.querySelector('#m-session .m-val').textContent === '–'
+      && document.getElementById('m-session').title.includes('Kimi Code')
+      && document.getElementById('m-session').title.includes('bar.reason.no-token');
+
+    // 6. Overview with no focused session follows active Project's selected runtime
+    state.runtimeSnapshot.byProject['/fixture'] = 'antigravity';
+    window.__emitRuntimeChanged({ kind: 'selection', projectPath: '/fixture', runtimeId: 'antigravity' });
+    showOverview('/fixture');
+    await waitTick();
+    const overviewFollowsAgy = !document.getElementById('m-session').classList.contains('hidden')
+      && document.querySelector('#m-session .m-val').textContent === '42%';
+    state.runtimeSnapshot.byProject['/fixture'] = null;
+    window.__emitRuntimeChanged({ kind: 'selection', projectPath: '/fixture', runtimeId: null });
+    await waitTick();
+    const overviewHidesForShellProject = document.getElementById('m-session').classList.contains('hidden');
+
+    // 7. Native selection driven by capabilities.nativeSelection
+    const agyTerm = new window.Terminal();
+    loadTerminalAddons(agyTerm, tab.tabEl, document.createElement('div'), 'antigravity');
+    const nativeMouse = !agyTerm._core._selectionService.shouldForceSelection();
+    const ocTerm = new window.Terminal();
+    loadTerminalAddons(ocTerm, ocTab.tabEl, document.createElement('div'), 'opencode');
+    const forcedMouse = ocTerm._core._selectionService.shouldForceSelection();
+
+    // 8. Title sync & agentSession binding works for antigravity, opencode, AND kimi!
+    const freshRow = { runtimeId: 'antigravity', id: 'new-conversation', born: tab.bornAt + 1000, title: null };
+    const oldRow = { runtimeId: 'antigravity', id: 'old-conversation', born: ${createdAt} + 66_000,
       title: 'Title from an existing conversation' };
+    const ocRow = { runtimeId: 'opencode', id: 'oc-conv-1', born: ocTab.bornAt + 500, title: 'opencode refactor' };
+    const kimiRow = { runtimeId: 'kimi', id: 'kimi-conv-1', born: kimiTab.bornAt + 500, title: 'Kimi analysis' };
     state.historyRows = [
       freshRow,
       oldRow,
+      ocRow,
+      kimiRow,
       { ...oldRow, id: 'unrelated-later', born: ${createdAt} + 240_000 },
       { ...oldRow, id: 'ambiguous-a', born: ${createdAt} + 601_000 },
       { ...oldRow, id: 'ambiguous-b', born: ${createdAt} + 602_000 },
     ];
     await refreshTitles();
     const rememberedWhileUntitled = tab.agentSession === freshRow.id && tab.name === 'Antigravity CLI';
+    const opencodeTitled = ocTab.agentSession === 'oc-conv-1' && ocTab.name === 'opencode refactor';
+    const kimiTitled = kimiTab.agentSession === 'kimi-conv-1' && kimiTab.name === 'Kimi analysis';
     freshRow.title = 'Generated Antigravity title';
     await refreshTitles();
     const freshTitle = tab.tabEl.querySelector('.label').textContent;
-    const persisted = state.renames.some(([session, name, id]) =>
-      session === tab.session && name === freshRow.title && id === freshRow.id);
+    const persisted = state.renames.some(([session, name, sid]) =>
+      session === tab.session && name === freshRow.title && sid === freshRow.id);
     const restored = [...tabs.values()].find((t) => t.session === 'td-antigravity-recovered');
     const recovered = !restored.materialized && restored.name === oldRow.title
       && restored.agentSession === oldRow.id;
     const ambiguous = [...tabs.values()].find((t) => t.session === 'td-antigravity-ambiguous');
     const ambiguousUntitled = !ambiguous.agentSession && ambiguous.name === 'Antigravity CLI';
 
+    // 9. Internal update terminal sends internalTask instead of raw shell command
+    if (window.__triggerUpdateTerminal) window.__triggerUpdateTerminal({ task: 'update-install' });
+    await waitTick();
+    const updateIntent = state.terminalIntents.at(-1);
+
+    // 10. Allocation failure blocks unreserved start
     const starts = state.backendStarts;
     const oldTabCount = tabs.size;
     window.api.allocateSession = async () => null;
@@ -533,11 +952,118 @@ async function runAntigravityScenario() {
     const blockedUnreservedStart = failedStart === null && tabs.size === oldTabCount
       && state.backendStarts === starts;
 
-    agentList = [{ id: 'shell', label: 'Shell', command: null }];
-    const missing = agentFor({ cwd: '/fixture', agent: 'gemini' });
     return {
-      fresh, resume, latest, defaults, safeEffort, noQuota, nativeMouse, migrated, missing,
-      rememberedWhileUntitled, freshTitle, persisted, recovered, ambiguousUntitled, blockedUnreservedStart,
+      legacyRemoved,
+      launchIntent,
+      optButtons,
+      menuItems,
+      pendingAfterPick,
+      optionWrites: state.optionWrites,
+      ocReadOnly,
+      ocUpdatedLive,
+      ocQuotaHidden,
+      droidAutonomyText,
+      shellLaunchIntent,
+      shellNoOptions,
+      shellQuotaHidden,
+      agyQuotaLive,
+      kimiUnavailable,
+      overviewFollowsAgy,
+      overviewHidesForShellProject,
+      nativeMouse,
+      forcedMouse,
+      rememberedWhileUntitled,
+      opencodeTitled,
+      kimiTitled,
+      freshTitle,
+      persisted,
+      recovered,
+      ambiguousUntitled,
+      updateIntent,
+      blockedUnreservedStart,
+    };
+  })()`);
+}
+
+async function runSettingsDefaultRuntimeScenario() {
+  const settingsHtml = source('renderer/settings.html')
+    .replace('<head>', `<head><base href="${pathToFileURL(path.join(ROOT, 'renderer/')).href}">`)
+    .replace(/\s*<meta http-equiv="Content-Security-Policy"[\s\S]*?\/>/i, '')
+    .replace(/\s*<link[^>]*\/>/gi, '')
+    .replace(/\s*<script[^>]*><\/script>/gi, '');
+  const settingsFixture = path.join(PROFILE, 'settings.html');
+  fs.writeFileSync(settingsFixture, settingsHtml);
+
+  const win = new BrowserWindow({
+    show: false,
+    webPreferences: { contextIsolation: false, nodeIntegration: false, sandbox: false },
+  });
+  windows.push(win);
+  await win.loadFile(settingsFixture);
+  await win.webContents.executeJavaScript(
+    `(() => {
+    const state = window.__settingsTest = { defaultCalls: [], listeners: [] };
+    let currentDefault = null;
+    const snap = () => ({
+      installed: [
+        { id: 'claude', label: 'Claude Code' },
+        { id: 'codex', label: 'Codex' },
+      ],
+      catalog: [
+        { id: 'claude', label: 'Claude Code' },
+        { id: 'codex', label: 'Codex' },
+      ],
+      defaultRuntime: currentDefault,
+      fallbackRuntime: currentDefault || 'claude',
+    });
+    window.t = (key, vars) => vars ? key + ':' + JSON.stringify(vars) : key;
+    window.ui = { onChange() {} };
+    window.TabDeskRootChange = { bindPicker() {} };
+    window.runtimes = {
+      bootSnapshot: async () => snap(),
+      setDefaultRuntime: async (id) => {
+        state.defaultCalls.push(id);
+        currentDefault = id;
+        return { ok: true, defaultRuntime: id, fallbackRuntime: id || 'claude' };
+      },
+      getStats: async () => ({ total: { tokens: 0, msgs: 0, days: 0 }, week: { tokens: 0, msgs: 0 }, today: { msgs: 0 }, byRuntime: {} }),
+      onChanged: (cb) => { state.listeners.push(cb); return () => {}; },
+    };
+    window.api = {
+      boot: { settings: { theme: 'system', language: 'system', glow: true }, projectsRoot: { path: '/fixture' }, runtimes: snap() },
+      listThemes: async () => [{ id: 'system', name: 'System' }],
+      listLanguages: async () => [{ code: 'en', name: 'English' }],
+      keyState: async () => ({ available: false, has: false }),
+      getSyncConfig: async () => ({ host: '', port: 22, user: '', remotePath: '', authMethod: 'key', keyPath: '', hasSecret: false, secretAvailable: true }),
+      onSyncEvent: () => () => {},
+      close: () => {},
+    };
+  })();\n` +
+      source('renderer/settings.js') +
+      '\nvoid 0;',
+  );
+
+  return win.webContents.executeJavaScript(`(async () => {
+    await new Promise((r) => setTimeout(r, 30));
+    const sel = document.getElementById('st-default-runtime');
+    const options = [...sel.options].map((o) => ({ value: o.value, text: o.textContent }));
+    sel.value = 'codex';
+    sel.dispatchEvent(new Event('change'));
+    await new Promise((r) => setTimeout(r, 30));
+    // Live external update via RuntimeBridge.onChanged
+    for (const cb of window.__settingsTest.listeners) {
+      cb({ kind: 'defaultRuntime', runtimeId: 'claude', snapshot: {
+        installed: [{ id: 'claude', label: 'Claude Code' }, { id: 'codex', label: 'Codex' }],
+        catalog: [{ id: 'claude', label: 'Claude Code' }, { id: 'codex', label: 'Codex' }],
+        defaultRuntime: 'claude',
+        fallbackRuntime: 'claude',
+      } });
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    return {
+      options,
+      defaultCalls: window.__settingsTest.defaultCalls,
+      valueAfterLiveChange: sel.value,
     };
   })()`);
 }
@@ -791,14 +1317,14 @@ async function runIdleActivityScenario() {
 
 async function runScenario(stage) {
   const window = await createRenderer(stage);
-    await waitFor(window, "document.querySelector('.ov-workspace') !== null", 'overview workspace');
-    await window.webContents.executeJavaScript("document.querySelector('.ov-workspace').click();");
-    await waitFor(window, "document.querySelector('.ov-chip') !== null", 'overview start chip');
-    await window.webContents.executeJavaScript("document.querySelector('.ov-chip').click();");
-    await waitFor(window, 'window.__sessionTest.releases === 1', 'failed start release');
-    await new Promise((resolve) => setTimeout(resolve, 30));
+  await waitFor(window, "document.querySelector('.ov-workspace') !== null", 'overview workspace');
+  await window.webContents.executeJavaScript("document.querySelector('.ov-workspace').click();");
+  await waitFor(window, "document.querySelector('.ov-chip') !== null", 'overview start chip');
+  await window.webContents.executeJavaScript("document.querySelector('.ov-chip').click();");
+  await waitFor(window, 'window.__sessionTest.releases === 1', 'failed start release');
+  await new Promise((resolve) => setTimeout(resolve, 30));
 
-    return await window.webContents.executeJavaScript(`(() => {
+  return await window.webContents.executeJavaScript(`(() => {
       const state = window.__sessionTest;
       const rootUnload = new Event('beforeunload', { cancelable: true });
       window.dispatchEvent(rootUnload);
@@ -835,7 +1361,26 @@ async function runScenario(stage) {
 }
 
 async function runAddonScenario(agent = 'codex') {
-  const window = await createRenderer('addons');
+  const window = await createRenderer('addons', {
+    installedAgents: [
+      {
+        id: 'codex',
+        label: 'Codex',
+        installed: true,
+        capabilities: { nativeSelection: false },
+        options: [],
+        tui: { nativeSelection: false, dedupeRedraws: false, askingTitlePattern: null },
+      },
+      {
+        id: 'claude',
+        label: 'Claude Code',
+        installed: true,
+        capabilities: { nativeSelection: true },
+        options: [],
+        tui: { nativeSelection: true, dedupeRedraws: false, askingTitlePattern: null },
+      },
+    ],
+  });
   return window.webContents.executeJavaScript(`(async () => {
     const state = window.__sessionTest;
     const tabEl = document.createElement('div');
@@ -906,47 +1451,61 @@ async function runAddonScenario(agent = 'codex') {
 }
 
 function checkAddonScenario(addons, claudeAddons) {
-  ok('official addons are loaded with Unicode 11 and a ligature joiner',
-    ['TestWebLinksAddon', 'TestClipboardAddon', 'TestImageAddon',
-      'TestProgressAddon', 'TestUnicode11Addon']
-      .every((name) => addons.loadedAddons.includes(name))
-      && !addons.loadedAddons.includes('TestWebglAddon')
-      && addons.unicodeVersion === '11'
-      && addons.characterJoiners === 1,
-    JSON.stringify(addons));
-  ok('plain web links use the validated external-link bridge',
-    addons.openedUrls.length === 1
-      && addons.openedUrls[0] === 'https://example.com/docs',
-    JSON.stringify(addons));
-  ok('OSC 52 writes are sanitized and cannot read or clear the clipboard',
-    addons.clipboardWrites.length === 2
-      && addons.clipboardWrites[1] === 'safetext\nnext'
-      && addons.clipboardRead === '',
-    JSON.stringify(addons));
-  ok('terminal mouse selection copies and Ctrl+V pastes',
-    addons.copiesAfterMouseSelection === 1
-      && addons.clipboardWrites[0] === 'mouse selection'
-      && addons.selectionSubscriptions === 0
-      && addons.plainPastePassesThrough === false
-      && addons.shiftedPasteHandled === false
-      && addons.clipboardReads === 2
-      && JSON.stringify(addons.pastes) === JSON.stringify([
-        'paste from clipboard', 'paste from clipboard',
-      ]),
-    JSON.stringify(addons));
-  ok('ordinary terminals select in xterm while self-selecting TUIs keep their mouse',
+  ok(
+    'official addons are loaded with Unicode 11 and a ligature joiner',
+    [
+      'TestWebLinksAddon',
+      'TestClipboardAddon',
+      'TestImageAddon',
+      'TestProgressAddon',
+      'TestUnicode11Addon',
+    ].every((name) => addons.loadedAddons.includes(name)) &&
+      !addons.loadedAddons.includes('TestWebglAddon') &&
+      addons.unicodeVersion === '11' &&
+      addons.characterJoiners === 1,
+    JSON.stringify(addons),
+  );
+  ok(
+    'plain web links use the validated external-link bridge',
+    addons.openedUrls.length === 1 && addons.openedUrls[0] === 'https://example.com/docs',
+    JSON.stringify(addons),
+  );
+  ok(
+    'OSC 52 writes are sanitized and cannot read or clear the clipboard',
+    addons.clipboardWrites.length === 2 &&
+      addons.clipboardWrites[1] === 'safetext\nnext' &&
+      addons.clipboardRead === '',
+    JSON.stringify(addons),
+  );
+  ok(
+    'terminal mouse selection copies and Ctrl+V pastes',
+    addons.copiesAfterMouseSelection === 1 &&
+      addons.clipboardWrites[0] === 'mouse selection' &&
+      addons.selectionSubscriptions === 0 &&
+      addons.plainPastePassesThrough === false &&
+      addons.shiftedPasteHandled === false &&
+      addons.clipboardReads === 2 &&
+      JSON.stringify(addons.pastes) ===
+        JSON.stringify(['paste from clipboard', 'paste from clipboard']),
+    JSON.stringify(addons),
+  );
+  ok(
+    'ordinary terminals select in xterm while self-selecting TUIs keep their mouse',
     addons.forceSelection === true && claudeAddons.forceSelection === false,
-    JSON.stringify({ codex: addons.forceSelection, claude: claudeAddons.forceSelection }));
-  ok('images are capped, progress is visible, and WebGL stays disabled',
-    addons.imageOptions?.pixelLimit === 4194304
-      && addons.imageOptions.storageLimit === 16
-      && addons.imageOptions.sixelSizeLimit === 8388608
-      && addons.imageOptions.iipSizeLimit === 8388608
-      && addons.progress.value === '42%'
-      && addons.progress.active
-      && addons.progressCleared
-      && addons.webglDisposes === 0,
-    JSON.stringify(addons));
+    JSON.stringify({ codex: addons.forceSelection, claude: claudeAddons.forceSelection }),
+  );
+  ok(
+    'images are capped, progress is visible, and WebGL stays disabled',
+    addons.imageOptions?.pixelLimit === 4194304 &&
+      addons.imageOptions.storageLimit === 16 &&
+      addons.imageOptions.sixelSizeLimit === 8388608 &&
+      addons.imageOptions.iipSizeLimit === 8388608 &&
+      addons.progress.value === '42%' &&
+      addons.progress.active &&
+      addons.progressCleared &&
+      addons.webglDisposes === 0,
+    JSON.stringify(addons),
+  );
 }
 
 app.whenReady().then(async () => {
@@ -957,208 +1516,411 @@ app.whenReady().then(async () => {
       .replace(/\s*<link[^>]*\/>/gi, '')
       .replace(/\s*<script[^>]*><\/script>/gi, '');
     fs.writeFileSync(FIXTURE, html);
-    console.log('== antigravity runtime ==');
-    const antigravity = await runAntigravityScenario();
-    ok('Antigravity launches with its model and effort flags',
-      antigravity.fresh === "agy --dangerously-skip-permissions --model 'gemini-3.5-flash-medium' --effort high", JSON.stringify(antigravity));
-    ok('Antigravity resumes without overriding conversation settings',
-      antigravity.resume === 'agy --dangerously-skip-permissions --conversation conversation-123' && antigravity.latest === 'agy --dangerously-skip-permissions --continue');
-    ok('saved Gemini choices launch Antigravity with defaults',
-      antigravity.migrated && antigravity.defaults === 'agy --dangerously-skip-permissions');
-    ok('Antigravity rejects foreign effort levels and hides unavailable quotas',
-      antigravity.safeEffort && antigravity.noQuota);
-    ok('Antigravity keeps its native mouse handling', antigravity.nativeMouse);
-    ok('missing Antigravity falls back to an installed runtime', antigravity.missing === 'shell');
-    ok('Antigravity remembers the conversation before the native title arrives',
-      antigravity.rememberedWhileUntitled);
-    ok('Antigravity displays and persists the native title when it arrives',
-      antigravity.freshTitle === 'Generated Antigravity title' && antigravity.persisted);
-    ok('an existing Antigravity tab recovers its title before attaching to tmux',
-      antigravity.recovered);
-    ok('an existing Antigravity tab leaves an ambiguous title unset', antigravity.ambiguousUntitled);
-    ok('a new Antigravity tab cannot attach to the default session after reservation failure',
-      antigravity.blockedUnreservedStart);
+    console.log('== RuntimeBridge renderer capabilities ==');
+    const caps = await runRuntimeCapabilitiesScenario();
+    ok(
+      'renderer deletes legacy startCmdFor and hardcoded runtime tables',
+      caps.legacyRemoved,
+      JSON.stringify(caps.legacyRemoved),
+    );
+    ok(
+      'materialize sends structured launch intent without raw shell startCmd',
+      caps.launchIntent?.runtimeId === 'antigravity' &&
+        caps.launchIntent?.cwd === '/fixture' &&
+        caps.launchIntent?.options?.model === 'gemini-4-neon-high' &&
+        caps.launchIntent?.options?.effort === 'high' &&
+        caps.launchIntent?.startCmd === undefined,
+      JSON.stringify(caps.launchIntent),
+    );
+    ok(
+      'generic Launch Options bar renders ordered options, handles menu picks, and marks pending on live session',
+      caps.optButtons.map((b) => b.id).join(',') === 'model,effort' &&
+        caps.menuItems.join(',') === 'default,high,max' &&
+        caps.pendingAfterPick &&
+        caps.optionWrites.some(
+          (w) => w.runtimeId === 'antigravity' && w.optionId === 'effort' && w.value === 'max',
+        ),
+      JSON.stringify({
+        optButtons: caps.optButtons,
+        menuItems: caps.menuItems,
+        pendingAfterPick: caps.pendingAfterPick,
+        optionWrites: caps.optionWrites,
+      }),
+    );
+    ok(
+      'single-choice option is read-only and updates live on runtimes:changed config event',
+      caps.ocReadOnly && caps.ocUpdatedLive,
+      JSON.stringify({ ocReadOnly: caps.ocReadOnly, ocUpdatedLive: caps.ocUpdatedLive }),
+    );
+    ok(
+      'onDefault:inject option displays resolved default value',
+      caps.droidAutonomyText.includes('medium'),
+      JSON.stringify(caps.droidAutonomyText),
+    );
+    ok(
+      'plain login shell session (runtimeId: null) hides Launch Options and Usage Quota meters without querying Claude',
+      caps.shellLaunchIntent?.runtimeId === null && caps.shellNoOptions && caps.shellQuotaHidden,
+      JSON.stringify({
+        shellLaunchIntent: caps.shellLaunchIntent,
+        shellNoOptions: caps.shellNoOptions,
+        shellQuotaHidden: caps.shellQuotaHidden,
+      }),
+    );
+    ok(
+      'Usage Quota meters hide on non-quota runtimes, render live/credits on quota runtimes, and show {agent}-reasoned dashes when unavailable',
+      caps.ocQuotaHidden && caps.agyQuotaLive && caps.kimiUnavailable,
+      JSON.stringify({
+        ocQuotaHidden: caps.ocQuotaHidden,
+        agyQuotaLive: caps.agyQuotaLive,
+        kimiUnavailable: caps.kimiUnavailable,
+      }),
+    );
+    ok(
+      'Project Overview quota meters follow the active Project selected runtime',
+      caps.overviewFollowsAgy && caps.overviewHidesForShellProject,
+      JSON.stringify({
+        overviewFollowsAgy: caps.overviewFollowsAgy,
+        overviewHidesForShellProject: caps.overviewHidesForShellProject,
+      }),
+    );
+    ok(
+      'xterm forced-selection follows capabilities.nativeSelection',
+      caps.nativeMouse && caps.forcedMouse,
+      JSON.stringify({ nativeMouse: caps.nativeMouse, forcedMouse: caps.forcedMouse }),
+    );
+    ok(
+      'session title sync and agentSession binding work across Antigravity, opencode, and Kimi',
+      caps.rememberedWhileUntitled &&
+        caps.opencodeTitled &&
+        caps.kimiTitled &&
+        caps.freshTitle === 'Generated Antigravity title' &&
+        caps.persisted &&
+        caps.recovered &&
+        caps.ambiguousUntitled,
+      JSON.stringify({
+        rememberedWhileUntitled: caps.rememberedWhileUntitled,
+        opencodeTitled: caps.opencodeTitled,
+        kimiTitled: caps.kimiTitled,
+        freshTitle: caps.freshTitle,
+        persisted: caps.persisted,
+        recovered: caps.recovered,
+        ambiguousUntitled: caps.ambiguousUntitled,
+      }),
+    );
+    ok(
+      'update terminal uses structured internalTask intent instead of raw shell string',
+      caps.updateIntent?.internalTask === 'update-install' && caps.updateIntent?.runtimeId === null,
+      JSON.stringify(caps.updateIntent),
+    );
+    ok('allocation failure blocks unreserved start', caps.blockedUnreservedStart);
+
+    console.log('== Settings Default Agent Runtime ==');
+    const settingsRes = await runSettingsDefaultRuntimeScenario();
+    ok(
+      'Settings General displays and persists Default Agent Runtime via RuntimeBridge and reacts to onChanged',
+      settingsRes.options.map((o) => o.value).join(',') === ',claude,codex' &&
+        settingsRes.defaultCalls.join(',') === 'codex' &&
+        settingsRes.valueAfterLiveChange === 'claude',
+      JSON.stringify(settingsRes),
+    );
     console.log('== terminal addons ==');
     checkAddonScenario(await runAddonScenario(), await runAddonScenario('claude'));
 
     console.log('== renderer failed-session rollback ==');
     const early = await runScenario('after-terminal');
-    ok('failure after panel and Terminal removes the tab',
-      early.beforeClose.tabs === 0, JSON.stringify(early));
-    ok('failure after panel and Terminal removes the panel',
-      early.beforeClose.terminalPanels === 0, JSON.stringify(early));
-    ok('failure after panel and Terminal disposes Terminal', early.terminalDisposes === 1, JSON.stringify(early));
-    ok('failure before backend start does not kill a backend', early.backendKills === 0, JSON.stringify(early));
-    ok('failed start releases its reservation exactly once', early.releases === 1, JSON.stringify(early));
-    ok('failed start restores project and tray membership',
+    ok(
+      'failure after panel and Terminal removes the tab',
+      early.beforeClose.tabs === 0,
+      JSON.stringify(early),
+    );
+    ok(
+      'failure after panel and Terminal removes the panel',
+      early.beforeClose.terminalPanels === 0,
+      JSON.stringify(early),
+    );
+    ok(
+      'failure after panel and Terminal disposes Terminal',
+      early.terminalDisposes === 1,
+      JSON.stringify(early),
+    );
+    ok(
+      'failure before backend start does not kill a backend',
+      early.backendKills === 0,
+      JSON.stringify(early),
+    );
+    ok(
+      'failed start releases its reservation exactly once',
+      early.releases === 1,
+      JSON.stringify(early),
+    );
+    ok(
+      'failed start restores project and tray membership',
       early.beforeClose.projectCount === '' && early.beforeClose.trayTabs === 0,
-      JSON.stringify(early));
-    ok('failed start preserves the prior overview layout',
-      early.beforeClose.overviewShown, JSON.stringify(early));
-    ok('renderer answers the main-owned root leave request through the file guard',
-      early.rootLeaveSubscriptions === 1
-        && early.rootLeaveChecks === 1
-        && early.rootLeaveDecision === false,
-      JSON.stringify(early));
-    ok('renderer dirty guard protects every unload without a generic permit',
-      early.beforeClose.rootUnloadPrevented
-        && early.beforeClose.nextUnloadPrevented,
-      JSON.stringify(early));
+      JSON.stringify(early),
+    );
+    ok(
+      'failed start preserves the prior overview layout',
+      early.beforeClose.overviewShown,
+      JSON.stringify(early),
+    );
+    ok(
+      'renderer answers the main-owned root leave request through the file guard',
+      early.rootLeaveSubscriptions === 1 &&
+        early.rootLeaveChecks === 1 &&
+        early.rootLeaveDecision === false,
+      JSON.stringify(early),
+    );
+    ok(
+      'renderer dirty guard protects every unload without a generic permit',
+      early.beforeClose.rootUnloadPrevented && early.beforeClose.nextUnloadPrevented,
+      JSON.stringify(early),
+    );
 
     const late = await runScenario('after-listener');
-    ok('failure after backend setup removes tab and panel',
+    ok(
+      'failure after backend setup removes tab and panel',
       late.beforeClose.tabs === 0 && late.beforeClose.terminalPanels === 0,
-      JSON.stringify(late));
-    ok('failure after backend setup disposes terminal resources',
-      late.terminalDisposes === 1
-        && late.selectionDisposes === 0
-        && late.observerDisconnects === 1
-        && late.dataListenerCleanups === 1,
-      JSON.stringify(late));
-    ok('failure after backend setup kills only the started backend',
-      late.backendStarts === 1 && late.backendKills === 1, JSON.stringify(late));
-    ok('later close cannot release the rolled-back reservation again',
-      late.releases === 1, JSON.stringify(late));
-    ok('late failed start restores project, tray, and overview layout',
-      late.beforeClose.projectCount === ''
-        && late.beforeClose.trayTabs === 0
-        && late.beforeClose.overviewShown,
-      JSON.stringify(late));
+      JSON.stringify(late),
+    );
+    ok(
+      'failure after backend setup disposes terminal resources',
+      late.terminalDisposes === 1 &&
+        late.selectionDisposes === 0 &&
+        late.observerDisconnects === 1 &&
+        late.dataListenerCleanups === 1,
+      JSON.stringify(late),
+    );
+    ok(
+      'failure after backend setup kills only the started backend',
+      late.backendStarts === 1 && late.backendKills === 1,
+      JSON.stringify(late),
+    );
+    ok(
+      'later close cannot release the rolled-back reservation again',
+      late.releases === 1,
+      JSON.stringify(late),
+    );
+    ok(
+      'late failed start restores project, tray, and overview layout',
+      late.beforeClose.projectCount === '' &&
+        late.beforeClose.trayTabs === 0 &&
+        late.beforeClose.overviewShown,
+      JSON.stringify(late),
+    );
 
     const declined = await runGeneratedDeclineScenario();
-    ok('main-generated failed session remains attached to the retryable tab',
-      declined.sessionBeforeClose === declined.generated, JSON.stringify(declined));
-    ok('closing a declined generated session releases that exact reservation once',
-      declined.releases === 1
-        && declined.releasedSessions[0] === declined.generated
-        && declined.tabsAfterClose === 0,
-      JSON.stringify(declined));
+    ok(
+      'main-generated failed session remains attached to the retryable tab',
+      declined.sessionBeforeClose === declined.generated,
+      JSON.stringify(declined),
+    );
+    ok(
+      'closing a declined generated session releases that exact reservation once',
+      declined.releases === 1 &&
+        declined.releasedSessions[0] === declined.generated &&
+        declined.tabsAfterClose === 0,
+      JSON.stringify(declined),
+    );
 
     const workspace = await runWorkspaceOverviewScenario();
-    ok('restored nested repository sessions appear in the parent Overview without another rail project',
-      workspace.projects.length === 1
-        && workspace.projects[0] === '/srv/dev/trading'
-        && workspace.parentSessions.length === 3
-        && workspace.parentSessions.filter((tab) =>
-          tab.cwd === '/srv/dev/trading/tradingagents'
-            && tab.projectCwd === '/srv/dev/trading').length === 2
-        && workspace.parentSessions.some((tab) =>
-          tab.cwd === '/srv/dev/trading/reports/daily'
-            && tab.projectCwd === '/srv/dev/trading')
-        && workspace.nestedSessions === 0
-        && workspace.workspace?.branch === 'codex-subscription'
-        && workspace.workspace?.sessions === '2'
-        && workspace.sessionRows === 0
-        && workspace.startButtons === 0,
-      JSON.stringify(workspace));
-    ok('Overview shows an ordinary nested folder only because it has a restorable session',
-      workspace.folder?.kind === 'overview.kind.folder'
-        && workspace.folder?.sessions === '1',
-      JSON.stringify(workspace));
-    ok('Overview lists inactive worktrees before opening a workspace',
-      workspace.worktree?.branch === 'fix/risk'
-        && workspace.worktree?.sessions === '0',
-      JSON.stringify(workspace));
-    ok('clicking a workspace shows its active and earlier sessions plus every CLI',
-      workspace.selected?.name === 'tradingagents'
-        && workspace.selected?.activeSessions === 2
-        && workspace.selected?.earlierSessions === 1
-        && workspace.selected?.agents.join(',') === 'shell,codex'
-        && workspace.selected?.historyRequests.join(',') === '/srv/dev/trading/tradingagents',
-      JSON.stringify(workspace));
-    ok('workspace Back returns to the workspace-only list',
-      workspace.back?.workspaces === 4
-        && workspace.back?.sessionRows === 0,
-      JSON.stringify(workspace));
-    ok('a chosen CLI starts in the exact workspace',
-      workspace.allocation?.[0] === '/srv/dev/trading/tradingagents'
-        && workspace.allocation?.[1] === 'codex',
-      JSON.stringify(workspace));
+    ok(
+      'restored nested repository sessions appear in the parent Overview without another rail project',
+      workspace.projects.length === 1 &&
+        workspace.projects[0] === '/srv/dev/trading' &&
+        workspace.parentSessions.length === 3 &&
+        workspace.parentSessions.filter(
+          (tab) =>
+            tab.cwd === '/srv/dev/trading/tradingagents' && tab.projectCwd === '/srv/dev/trading',
+        ).length === 2 &&
+        workspace.parentSessions.some(
+          (tab) =>
+            tab.cwd === '/srv/dev/trading/reports/daily' && tab.projectCwd === '/srv/dev/trading',
+        ) &&
+        workspace.nestedSessions === 0 &&
+        workspace.workspace?.branch === 'codex-subscription' &&
+        workspace.workspace?.sessions === '2' &&
+        workspace.sessionRows === 0 &&
+        workspace.startButtons === 0,
+      JSON.stringify(workspace),
+    );
+    ok(
+      'Overview shows an ordinary nested folder only because it has a restorable session',
+      workspace.folder?.kind === 'overview.kind.folder' && workspace.folder?.sessions === '1',
+      JSON.stringify(workspace),
+    );
+    ok(
+      'Overview lists inactive worktrees before opening a workspace',
+      workspace.worktree?.branch === 'fix/risk' && workspace.worktree?.sessions === '0',
+      JSON.stringify(workspace),
+    );
+    ok(
+      'clicking a workspace shows its active and earlier sessions plus every CLI',
+      workspace.selected?.name === 'tradingagents' &&
+        workspace.selected?.activeSessions === 2 &&
+        workspace.selected?.earlierSessions === 1 &&
+        workspace.selected?.agents.join(',') === 'codex,shell' &&
+        workspace.selected?.historyRequests.join(',') === '/srv/dev/trading/tradingagents',
+      JSON.stringify(workspace),
+    );
+    ok(
+      'workspace Back returns to the workspace-only list',
+      workspace.back?.workspaces === 4 && workspace.back?.sessionRows === 0,
+      JSON.stringify(workspace),
+    );
+    ok(
+      'a chosen CLI starts in the exact workspace',
+      workspace.allocation?.[0] === '/srv/dev/trading/tradingagents' &&
+        workspace.allocation?.[1] === 'codex',
+      JSON.stringify(workspace),
+    );
 
     const projectRecency = await runProjectRecencyScenario();
-    ok('the project time follows the latest session while each session keeps its wait time',
-      projectRecency.latestWaiting === '5m'
-        && projectRecency.sessionWaits.join(',') === '2h00m,5m'
-        && projectRecency.projectTitle === 'rail.activity'
-        && projectRecency.sessionTitle === 'tab.waiting',
-      JSON.stringify(projectRecency));
-    ok('restored pane activity supplies project recency without marking sessions busy',
+    ok(
+      'the project time follows the latest session while each session keeps its wait time',
+      projectRecency.latestWaiting === '5m' &&
+        projectRecency.sessionWaits.join(',') === '2h00m,5m' &&
+        projectRecency.projectTitle === 'rail.activity' &&
+        projectRecency.sessionTitle === 'tab.waiting',
+      JSON.stringify(projectRecency),
+    );
+    ok(
+      'restored pane activity supplies project recency without marking sessions busy',
       projectRecency.restored === '5m' && projectRecency.baselineQuiet,
-      JSON.stringify(projectRecency));
-    ok('new pane output updates the project time from its activity stamp',
-      projectRecency.latestOutput === '2m', JSON.stringify(projectRecency));
-    ok('idle completion preserves the actual activity timestamp',
-      projectRecency.latestQuiet === '2m', JSON.stringify(projectRecency));
-    ok('screen-based question detection preserves the actual activity timestamp',
-      projectRecency.screenAsking, JSON.stringify(projectRecency));
-    ok('selecting a session updates project recency and the clock keeps counting',
+      JSON.stringify(projectRecency),
+    );
+    ok(
+      'new pane output updates the project time from its activity stamp',
+      projectRecency.latestOutput === '2m',
+      JSON.stringify(projectRecency),
+    );
+    ok(
+      'idle completion preserves the actual activity timestamp',
+      projectRecency.latestQuiet === '2m',
+      JSON.stringify(projectRecency),
+    );
+    ok(
+      'screen-based question detection preserves the actual activity timestamp',
+      projectRecency.screenAsking,
+      JSON.stringify(projectRecency),
+    );
+    ok(
+      'selecting a session updates project recency and the clock keeps counting',
       projectRecency.selected === '0m' && projectRecency.selectedLater === '2m',
-      JSON.stringify(projectRecency));
-    ok('focusing an already visible terminal updates project recency',
-      projectRecency.focused === '0m', JSON.stringify(projectRecency));
-    ok('using the already focused terminal updates recency without navigation',
-      projectRecency.refocused, JSON.stringify(projectRecency));
-    ok('prompt animation leaves the project activity time unchanged',
-      projectRecency.animationQuiet, JSON.stringify(projectRecency));
+      JSON.stringify(projectRecency),
+    );
+    ok(
+      'focusing an already visible terminal updates project recency',
+      projectRecency.focused === '0m',
+      JSON.stringify(projectRecency),
+    );
+    ok(
+      'using the already focused terminal updates recency without navigation',
+      projectRecency.refocused,
+      JSON.stringify(projectRecency),
+    );
+    ok(
+      'prompt animation leaves the project activity time unchanged',
+      projectRecency.animationQuiet,
+      JSON.stringify(projectRecency),
+    );
 
     const projectStatus = await runProjectStatusScenario();
-    ok('current work outranks an older finished session on the project row',
+    ok(
+      'current work outranks an older finished session on the project row',
       projectStatus.during.includes('busy') && projectStatus.during.includes('working'),
-      JSON.stringify(projectStatus));
-    ok('the project row stops working when the current work goes quiet',
+      JSON.stringify(projectStatus),
+    );
+    ok(
+      'the project row stops working when the current work goes quiet',
       projectStatus.after.includes('done') && !projectStatus.after.includes('working'),
-      JSON.stringify(projectStatus));
-    ok('the project row follows a watched session from working to quiet',
-      projectStatus.watchedDuring.includes('busy')
-        && projectStatus.watchedDuring.includes('working')
-        && projectStatus.watchedAfterOpen.includes('busy')
-        && projectStatus.watchedAfterOpen.includes('working')
-        && projectStatus.watchedAfter.includes('open')
-        && !projectStatus.watchedAfter.includes('working'),
-      JSON.stringify(projectStatus));
-    ok('a watched question animation does not look like work',
-      projectStatus.watchedQuestion.includes('open')
-        && !projectStatus.watchedQuestion.includes('working'),
-      JSON.stringify(projectStatus));
-    ok('answering a watched question restores live work immediately',
-      projectStatus.watchedAnswered.includes('busy')
-        && projectStatus.watchedAnswered.includes('working'),
-      JSON.stringify(projectStatus));
-    ok('a second watched question is not lost between polls',
-      projectStatus.watchedSecondQuestion.includes('open')
-        && !projectStatus.watchedSecondQuestion.includes('working'),
-      JSON.stringify(projectStatus));
-    ok('pinning a session clears its finished notice',
+      JSON.stringify(projectStatus),
+    );
+    ok(
+      'the project row follows a watched session from working to quiet',
+      projectStatus.watchedDuring.includes('busy') &&
+        projectStatus.watchedDuring.includes('working') &&
+        projectStatus.watchedAfterOpen.includes('busy') &&
+        projectStatus.watchedAfterOpen.includes('working') &&
+        projectStatus.watchedAfter.includes('open') &&
+        !projectStatus.watchedAfter.includes('working'),
+      JSON.stringify(projectStatus),
+    );
+    ok(
+      'a watched question animation does not look like work',
+      projectStatus.watchedQuestion.includes('open') &&
+        !projectStatus.watchedQuestion.includes('working'),
+      JSON.stringify(projectStatus),
+    );
+    ok(
+      'answering a watched question restores live work immediately',
+      projectStatus.watchedAnswered.includes('busy') &&
+        projectStatus.watchedAnswered.includes('working'),
+      JSON.stringify(projectStatus),
+    );
+    ok(
+      'a second watched question is not lost between polls',
+      projectStatus.watchedSecondQuestion.includes('open') &&
+        !projectStatus.watchedSecondQuestion.includes('working'),
+      JSON.stringify(projectStatus),
+    );
+    ok(
+      'pinning a session clears its finished notice',
       projectStatus.pinnedState.includes('open') && !projectStatus.pinnedDoneAt,
-      JSON.stringify(projectStatus));
-    ok('a hidden pin clears its notice when it becomes visible again',
+      JSON.stringify(projectStatus),
+    );
+    ok(
+      'a hidden pin clears its notice when it becomes visible again',
       !projectStatus.reenteredDoneAt,
-      JSON.stringify(projectStatus));
-    ok('closing a working session cancels its idle transition',
+      JSON.stringify(projectStatus),
+    );
+    ok(
+      'closing a working session cancels its idle transition',
       !projectStatus.closedDoneAt,
-      JSON.stringify(projectStatus));
+      JSON.stringify(projectStatus),
+    );
 
     const activity = await runIdleActivityScenario();
-    ok('idle tmux client redraws preserve the existing wait badge',
-      activity.baselineQuiet && activity.redrawQuiet, JSON.stringify(activity));
-    ok('new pane output makes an opened session busy, then done',
-      activity.newOutputBusy && activity.finished, JSON.stringify(activity));
-    ok('terminal title traffic and unchanged polls preserve completion time',
-      activity.finishPreserved, JSON.stringify(activity));
-    ok('watched tmux output reports work without an attention flag',
-      activity.watchedBusy && activity.watchedQuiet, JSON.stringify(activity));
-    ok('leaving a watched session does not replay old activity',
-      activity.switchQuiet, JSON.stringify(activity));
-    ok('restored sessions still use their own baseline and detect new output',
-      activity.restoredBaselineQuiet && activity.restoredBusy, JSON.stringify(activity));
-    ok('terminals without tmux still report direct output',
-      activity.plainOutputBusy && activity.unconfirmedOutputBusy, JSON.stringify(activity));
+    ok(
+      'idle tmux client redraws preserve the existing wait badge',
+      activity.baselineQuiet && activity.redrawQuiet,
+      JSON.stringify(activity),
+    );
+    ok(
+      'new pane output makes an opened session busy, then done',
+      activity.newOutputBusy && activity.finished,
+      JSON.stringify(activity),
+    );
+    ok(
+      'terminal title traffic and unchanged polls preserve completion time',
+      activity.finishPreserved,
+      JSON.stringify(activity),
+    );
+    ok(
+      'watched tmux output reports work without an attention flag',
+      activity.watchedBusy && activity.watchedQuiet,
+      JSON.stringify(activity),
+    );
+    ok(
+      'leaving a watched session does not replay old activity',
+      activity.switchQuiet,
+      JSON.stringify(activity),
+    );
+    ok(
+      'restored sessions still use their own baseline and detect new output',
+      activity.restoredBaselineQuiet && activity.restoredBusy,
+      JSON.stringify(activity),
+    );
+    ok(
+      'terminals without tmux still report direct output',
+      activity.plainOutputBusy && activity.unconfirmedOutputBusy,
+      JSON.stringify(activity),
+    );
 
     const fileLinksWin = await createRenderer('terminal-file-links');
     await waitFor(fileLinksWin, "projects.has('/fixture')", 'fixture project loaded');
     const fileLinks = await fileLinksWin.webContents.executeJavaScript(`(async () => {
       const state = window.__sessionTest;
-      const id = buildTab({ name: 'Shell', cwd: '/fixture', projectCwd: '/fixture', agent: 'shell' });
+      const id = buildTab({ name: 'Shell', cwd: '/fixture', projectCwd: '/fixture', runtimeId: null });
       const tab = tabs.get(id);
       materialize(tab);
       const term = tab.term;
@@ -1252,34 +2014,38 @@ app.whenReady().then(async () => {
         fileViewTargets: state.fileViewTargets,
       };
     })()`);
-    ok('terminal enables non-HTTP OSC 8 links, registers file link provider, and hover popover copies clean path',
-      fileLinks.allowNonHttp
-        && fileLinks.providerRegistered
-        && fileLinks.popoverVisible
-        && fileLinks.pathText === '/fixture/main.js'
-        && fileLinks.locText === ':42'
-        && fileLinks.rightClickOnPopoverDidNotPaste
-        && fileLinks.copiedPath === '/fixture/main.js',
-      JSON.stringify(fileLinks));
-    ok('clicking OSC 8 file://, Codex vscode://file/, and transcript-resolved underlined links routes to Project Files',
-      fileLinks.vscodePathText === '/fixture/main.js'
-        && fileLinks.vscodeLocText === ':18:3'
-        && fileLinks.vscodeCopiedPath === '/fixture/main.js'
-        && fileLinks.unsafeBlocked
-        && fileLinks.labelLinkText === 'Läs överlämningen'
-        && fileLinks.labelCopiedPath === '/fixture/main.js'
-        && fileLinks.openedFiles.length === 3
-        && fileLinks.openedFiles[0].line === 42
-        && fileLinks.openedFiles[1].line === 18
-        && fileLinks.openedFiles[1].column === 3
-        && fileLinks.openedFiles[2].line === 9
-        && fileLinks.fileViewTargets.length === 3
-        && fileLinks.fileViewTargets[0].path === 'main.js'
-        && fileLinks.fileViewTargets[0].line === 42
-        && fileLinks.fileViewTargets[1].line === 18
-        && fileLinks.fileViewTargets[1].column === 3
-        && fileLinks.fileViewTargets[2].line === 9,
-      JSON.stringify(fileLinks));
+    ok(
+      'terminal enables non-HTTP OSC 8 links, registers file link provider, and hover popover copies clean path',
+      fileLinks.allowNonHttp &&
+        fileLinks.providerRegistered &&
+        fileLinks.popoverVisible &&
+        fileLinks.pathText === '/fixture/main.js' &&
+        fileLinks.locText === ':42' &&
+        fileLinks.rightClickOnPopoverDidNotPaste &&
+        fileLinks.copiedPath === '/fixture/main.js',
+      JSON.stringify(fileLinks),
+    );
+    ok(
+      'clicking OSC 8 file://, Codex vscode://file/, and transcript-resolved underlined links routes to Project Files',
+      fileLinks.vscodePathText === '/fixture/main.js' &&
+        fileLinks.vscodeLocText === ':18:3' &&
+        fileLinks.vscodeCopiedPath === '/fixture/main.js' &&
+        fileLinks.unsafeBlocked &&
+        fileLinks.labelLinkText === 'Läs överlämningen' &&
+        fileLinks.labelCopiedPath === '/fixture/main.js' &&
+        fileLinks.openedFiles.length === 3 &&
+        fileLinks.openedFiles[0].line === 42 &&
+        fileLinks.openedFiles[1].line === 18 &&
+        fileLinks.openedFiles[1].column === 3 &&
+        fileLinks.openedFiles[2].line === 9 &&
+        fileLinks.fileViewTargets.length === 3 &&
+        fileLinks.fileViewTargets[0].path === 'main.js' &&
+        fileLinks.fileViewTargets[0].line === 42 &&
+        fileLinks.fileViewTargets[1].line === 18 &&
+        fileLinks.fileViewTargets[1].column === 3 &&
+        fileLinks.fileViewTargets[2].line === 9,
+      JSON.stringify(fileLinks),
+    );
   } catch (error) {
     failures += 1;
     console.error(error && error.stack ? error.stack : error);
@@ -1287,7 +2053,11 @@ app.whenReady().then(async () => {
     for (const window of windows) {
       if (!window.isDestroyed()) window.destroy();
     }
-    try { fs.rmSync(PROFILE, { recursive: true, force: true }); } catch (_) { /* gone */ }
+    try {
+      fs.rmSync(PROFILE, { recursive: true, force: true });
+    } catch (_) {
+      /* gone */
+    }
     app.exit(failures ? 1 : 0);
   }
 });

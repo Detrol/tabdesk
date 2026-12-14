@@ -58,19 +58,24 @@ childProcess.execFile = function recordedExecFile(file, args, ...rest) {
   if (file === 'tmux' && activityFixture) {
     const callback = rest.at(-1);
     if (args[0] === 'list-panes') {
-      const listing = ['antigravity', 'codex'].map((agent, index) => {
-        const fields = {
-          session_name: `td-${agent}-activity-test`,
-          window_activity: activityFixture.at,
-          pane_id: `%${80 + index}`,
-          pane_current_path: SOURCE,
-          pane_title: agent,
-        };
-        return args[3].replace(/#\{([^}]+)\}/g, (_, key) => fields[key] || '');
-      }).join('\n');
+      const listing = ['antigravity', 'codex']
+        .map((agent, index) => {
+          const fields = {
+            session_name: `td-${agent}-activity-test`,
+            window_activity: activityFixture.at,
+            pane_id: `%${80 + index}`,
+            pane_current_path: SOURCE,
+            pane_title: agent,
+          };
+          return args[3].replace(/#\{([^}]+)\}/g, (_, key) => fields[key] || '');
+        })
+        .join('\n');
       return setImmediate(() => callback(null, listing));
     }
-    if (args[0] === 'capture-pane' && args.at(-1) === '%80') {
+    if (
+      args[0] === 'capture-pane' &&
+      (args.at(-1) === '%80' || args.at(-1) === '=td-codex-ask-test:')
+    ) {
       const screen = activityFixture.screen;
       return setImmediate(() => callback(null, screen));
     }
@@ -86,7 +91,12 @@ childProcess.execFile = function recordedExecFile(file, args, ...rest) {
       nextTmuxList = null;
       const callback = rest.at(-1);
       setImmediate(() => callback(result.error || null, result.stdout || '', result.stderr || ''));
-      return { kill() { result.kills = (result.kills || 0) + 1; return true; } };
+      return {
+        kill() {
+          result.kills = (result.kills || 0) + 1;
+          return true;
+        },
+      };
     }
   }
   return Reflect.apply(realExecFile, childProcess, [file, args, ...rest]);
@@ -96,7 +106,9 @@ childProcess.execFile = function recordedExecFile(file, args, ...rest) {
 // emitter. Retain it as test evidence so pre-fix start failures become an
 // assertion failure instead of terminating the harness.
 const unhandledRejections = [];
-process.on('unhandledRejection', (error) => { unhandledRejections.push(error); });
+process.on('unhandledRejection', (error) => {
+  unhandledRejections.push(error);
+});
 
 function git(cwd, args) {
   childProcess.execFileSync('git', ['-C', cwd, ...args], { stdio: 'ignore' });
@@ -129,7 +141,10 @@ for (let index = 1; index <= 21; index++) {
 function deferred() {
   let resolve;
   let reject;
-  const promise = new Promise((done, fail) => { resolve = done; reject = fail; });
+  const promise = new Promise((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
   return { promise, resolve, reject };
 }
 
@@ -238,7 +253,9 @@ const fakeEmbed = {
   place() {},
   hide() {},
   focus() {},
-  insert() { return false; },
+  insert() {
+    return false;
+  },
   kill(id) {
     const record = embeds.get(id);
     if (!record) return;
@@ -269,28 +286,37 @@ require.cache[ptyPath].exports = {
       throw error;
     }
     const record = {
-      file, args, options, kills: 0, writes: [], exit: null,
-      write(data) { record.writes.push(data); },
+      file,
+      args,
+      options,
+      kills: 0,
+      writes: [],
+      exit: null,
+      write(data) {
+        record.writes.push(data);
+      },
       resize() {},
-      kill() { record.kills += 1; },
+      kill() {
+        record.kills += 1;
+      },
       onData() {},
-      onExit(callback) { record.exit = callback; },
+      onExit(callback) {
+        record.exit = callback;
+      },
     };
     ptyStarts.push(record);
     return record;
   },
 };
 
-// Most cases need wrapStartCmd's persistent-session branch. The plain-PTY
+// Most cases need wrapLaunch's persistent-session branch. The plain-PTY
 // regressions toggle this at runtime while retaining a real durable
 // reservation from tabs:allocate.
-const agentsPath = require.resolve(path.join(ROOT, 'agents'));
-const agentsModule = require(agentsPath);
+const kitPath = require.resolve(path.join(ROOT, 'runtimes', 'kit'));
+const kitModule = require(kitPath);
+const realKitOnPath = kitModule.onPath;
 let tmuxAvailable = true;
-require.cache[agentsPath].exports = {
-  ...agentsModule,
-  onPath(bin) { return bin === 'tmux' ? tmuxAvailable : agentsModule.onPath(bin); },
-};
+kitModule.onPath = (bin, pathEnv) => (bin === 'tmux' ? tmuxAvailable : realKitOnPath(bin, pathEnv));
 
 // Observe real registry transitions without replacing the registry or its
 // durable writer. Each entry records a successful present -> absent change.
@@ -299,9 +325,10 @@ const settingsModule = require(settingsPath);
 const setSetting = settingsModule.set;
 const durableRemovals = [];
 settingsModule.set = (key, value) => {
-  const before = key === 'openTabs' && Array.isArray(settingsModule.get(key))
-    ? settingsModule.get(key).map((row) => row.session)
-    : [];
+  const before =
+    key === 'openTabs' && Array.isArray(settingsModule.get(key))
+      ? settingsModule.get(key).map((row) => row.session)
+      : [];
   const result = setSetting(key, value);
   if (key === 'openTabs' && result === true) {
     const after = new Set(Array.isArray(value) ? value.map((row) => row.session) : []);
@@ -352,7 +379,8 @@ async function reserveSession(sender, label) {
   delayOwnership = false;
   try {
     const allocation = await sender.executeJavaScript(
-      `window.api.allocateSession(${JSON.stringify(PROJECT_PATHS[0])}, "codex", ${JSON.stringify(label)}, false)`);
+      `window.api.allocateSession(${JSON.stringify(PROJECT_PATHS[0])}, "codex", ${JSON.stringify(label)}, false)`,
+    );
     if (!allocation?.session || !hasRecord(allocation.session)) {
       throw new Error(`failed to reserve ${label}`);
     }
@@ -382,8 +410,10 @@ function holdDeclines() {
 }
 
 async function waitForHeldDecline(id) {
-  return waitFor(() => heldRendererDeclines.find((entry) => entry.payload?.id === id),
-    `${id} held decline`);
+  return waitFor(
+    () => heldRendererDeclines.find((entry) => entry.payload?.id === id),
+    `${id} held decline`,
+  );
 }
 
 function deliverHeldDecline(entry) {
@@ -394,21 +424,24 @@ function deliverHeldDecline(entry) {
 }
 
 const eventFor = (sender) => ({ sender });
-const payloadFor = (backend, id, session) => ({
+const payloadFor = (backend, id, session, extra = {}) => ({
   id,
   ...(backend === 'term' ? { cols: 80, rows: 24 } : {}),
   cwd: PROJECT_PATHS[0],
-  startCmd: 'exec true',
-  agent: 'codex',
+  projectPath: PROJECT_PATHS[0],
+  runtimeId: 'codex',
   session,
   name: session,
+  ...extra,
 });
 
 async function begin(sender, backend, id, session) {
   const before = ownershipGates.length;
   ipcMain.emit(`${backend}:create`, eventFor(sender), payloadFor(backend, id, session));
-  return waitFor(() => ownershipGates.length > before && ownershipGates[before],
-    `${backend}:create owner verification`);
+  return waitFor(
+    () => ownershipGates.length > before && ownershipGates[before],
+    `${backend}:create owner verification`,
+  );
 }
 
 async function release(gate) {
@@ -456,7 +489,9 @@ function killTestTmuxSessions() {
         env: process.env,
         stdio: 'ignore',
       });
-    } catch (_) { /* already closed */ }
+    } catch (_) {
+      /* already closed */
+    }
   }
 }
 
@@ -479,9 +514,11 @@ async function canceledStart(sender, backend, cancel, label) {
   cancel(id);
   await release(gate);
   const delta = backendDelta(backend, before);
-  check(`${backend}:create cannot survive ${label}`,
+  check(
+    `${backend}:create cannot survive ${label}`,
     delta.attempts === 0 && delta.starts === 0 && !records().some((row) => row.session === session),
-    JSON.stringify({ delta, records: records().map((row) => row.session) }));
+    JSON.stringify({ delta, records: records().map((row) => row.session) }),
+  );
   kill(sender, backend, id);
   releaseSessions(sender, session);
 }
@@ -504,9 +541,11 @@ async function reusedId(sender, backend, cancel, label) {
   kill(sender, backend, id);
   const delta = backendDelta(backend, before);
   const left = records().filter((row) => row.session === oldSession || row.session === newSession);
-  check(`${backend}:create stale ${label} generation cannot overwrite reused id`,
+  check(
+    `${backend}:create stale ${label} generation cannot overwrite reused id`,
     delta.attempts === 1 && delta.starts === 1 && left.length === 0,
-    JSON.stringify({ delta, records: left.map((row) => row.session) }));
+    JSON.stringify({ delta, records: left.map((row) => row.session) }),
+  );
   releaseSessions(sender, oldSession, newSession);
 }
 
@@ -533,17 +572,20 @@ async function closeReservedPending(sender, backend, boundary) {
   await settle();
 
   const delta = backendDelta(backend, backendBefore);
-  check(`${backend}:close releases a reserved ${boundary} start exactly once`,
-    !hasRecord(session)
-      && removalCount(session) - removalBefore === 1
-      && tmuxKillCount(session) - tmuxBefore === 1
-      && delta.attempts === 0 && delta.starts === 0,
+  check(
+    `${backend}:close releases a reserved ${boundary} start exactly once`,
+    !hasRecord(session) &&
+      removalCount(session) - removalBefore === 1 &&
+      tmuxKillCount(session) - tmuxBefore === 1 &&
+      delta.attempts === 0 &&
+      delta.starts === 0,
     JSON.stringify({
       record: hasRecord(session),
       removals: removalCount(session) - removalBefore,
       tmuxKills: tmuxKillCount(session) - tmuxBefore,
       delta,
-    }));
+    }),
+  );
 
   // RED cleanup only; the fixed path has already made this a no-op.
   releaseSessions(sender, session);
@@ -560,17 +602,20 @@ async function preserveReservedPending(sender, backend, cancel, label) {
   await release(gate);
   const delta = backendDelta(backend, backendBefore);
 
-  check(`${backend}:${label} preserves its reserved session for restore`,
-    hasRecord(session)
-      && removalCount(session) === removalBefore
-      && tmuxKillCount(session) === tmuxBefore
-      && delta.attempts === 0 && delta.starts === 0,
+  check(
+    `${backend}:${label} preserves its reserved session for restore`,
+    hasRecord(session) &&
+      removalCount(session) === removalBefore &&
+      tmuxKillCount(session) === tmuxBefore &&
+      delta.attempts === 0 &&
+      delta.starts === 0,
     JSON.stringify({
       record: hasRecord(session),
       removals: removalCount(session) - removalBefore,
       tmuxKills: tmuxKillCount(session) - tmuxBefore,
       delta,
-    }));
+    }),
+  );
   releaseSessions(sender, session);
   await settle();
 }
@@ -594,13 +639,16 @@ async function replaceReservedPending(sender, backend) {
   await settle();
 
   const delta = backendDelta(backend, backendBefore);
-  check(`${backend}:same-id replacement releases only the old reservation`,
-    !hasRecord(oldSession) && !hasRecord(newSession)
-      && removalCount(oldSession) - oldRemovalBefore === 1
-      && removalCount(newSession) - newRemovalBefore === 1
-      && tmuxKillCount(oldSession) - oldTmuxBefore === 1
-      && tmuxKillCount(newSession) - newTmuxBefore === 1
-      && delta.attempts === 1 && delta.starts === 1,
+  check(
+    `${backend}:same-id replacement releases only the old reservation`,
+    !hasRecord(oldSession) &&
+      !hasRecord(newSession) &&
+      removalCount(oldSession) - oldRemovalBefore === 1 &&
+      removalCount(newSession) - newRemovalBefore === 1 &&
+      tmuxKillCount(oldSession) - oldTmuxBefore === 1 &&
+      tmuxKillCount(newSession) - newTmuxBefore === 1 &&
+      delta.attempts === 1 &&
+      delta.starts === 1,
     JSON.stringify({
       records: records().filter((row) => row.session === oldSession || row.session === newSession),
       oldRemovals: removalCount(oldSession) - oldRemovalBefore,
@@ -608,7 +656,8 @@ async function replaceReservedPending(sender, backend) {
       oldTmuxKills: tmuxKillCount(oldSession) - oldTmuxBefore,
       newTmuxKills: tmuxKillCount(newSession) - newTmuxBefore,
       delta,
-    }));
+    }),
+  );
   releaseSessions(sender, oldSession, newSession);
 }
 
@@ -628,8 +677,10 @@ async function chainEmbedReplacementDuringStart(sender) {
   const oldOwner = await begin(sender, 'embed', id, oldSession);
   oldOwner.release();
   await oldOwner.returned;
-  await waitFor(() => embedAttempts.length === backendBefore.attempts + 1,
-    'first chained embed resource start');
+  await waitFor(
+    () => embedAttempts.length === backendBefore.attempts + 1,
+    'first chained embed resource start',
+  );
   await settle();
 
   ipcMain.emit('embed:create', eventFor(sender), payloadFor('embed', id, middleSession));
@@ -645,14 +696,15 @@ async function chainEmbedReplacementDuringStart(sender) {
     await prematureOwner.returned;
     await settle();
   }
-  const serialized = !prematureOwner
-    && embedAttempts.length === backendBefore.attempts + 1;
+  const serialized = !prematureOwner && embedAttempts.length === backendBefore.attempts + 1;
 
   startGate.resolve();
   let newOwner = prematureOwner;
   if (!newOwner) {
-    newOwner = await waitFor(() => ownershipGates[ownerBefore + 1],
-      'final chained embed ownership');
+    newOwner = await waitFor(
+      () => ownershipGates[ownerBefore + 1],
+      'final chained embed ownership',
+    );
     await release(newOwner);
   } else {
     await settle();
@@ -663,13 +715,16 @@ async function chainEmbedReplacementDuringStart(sender) {
 
   const delta = backendDelta('embed', backendBefore);
   const started = embedStarts.slice(backendBefore.starts);
-  check('embed:chained same-id replacements serialize the predecessor resource start',
-    serialized
-      && sessions.every((session) => !hasRecord(session))
-      && sessions.every((session) => removalCount(session) - removalBefore.get(session) === 1)
-      && sessions.every((session) => tmuxKillCount(session) - tmuxBefore.get(session) === 1)
-      && delta.attempts === 2 && delta.starts === 2
-      && started.length === 2 && started.every((record) => record.kills === 1),
+  check(
+    'embed:chained same-id replacements serialize the predecessor resource start',
+    serialized &&
+      sessions.every((session) => !hasRecord(session)) &&
+      sessions.every((session) => removalCount(session) - removalBefore.get(session) === 1) &&
+      sessions.every((session) => tmuxKillCount(session) - tmuxBefore.get(session) === 1) &&
+      delta.attempts === 2 &&
+      delta.starts === 2 &&
+      started.length === 2 &&
+      started.every((record) => record.kills === 1),
     JSON.stringify({
       serialized,
       records: records().filter((row) => sessions.includes(row.session)),
@@ -677,7 +732,8 @@ async function chainEmbedReplacementDuringStart(sender) {
       tmuxKills: sessions.map((session) => tmuxKillCount(session) - tmuxBefore.get(session)),
       delta,
       embedKills: started.map((record) => record.kills),
-    }));
+    }),
+  );
   releaseSessions(sender, ...sessions);
 }
 
@@ -691,8 +747,13 @@ function failedResourceClean(backend, id, before) {
   const delta = backendDelta(backend, before);
   if (backend === 'term') return delta.attempts === 1 && delta.starts === 0;
   const failed = embedStarts.slice(before.starts);
-  return delta.attempts === 1 && delta.starts === 1
-    && !embeds.has(id) && failed.length === 1 && failed[0].kills === 1;
+  return (
+    delta.attempts === 1 &&
+    delta.starts === 1 &&
+    !embeds.has(id) &&
+    failed.length === 1 &&
+    failed[0].kills === 1
+  );
 }
 
 async function failedReservedStart(sender, backend, closeBeforeDecline) {
@@ -720,22 +781,24 @@ async function failedReservedStart(sender, backend, closeBeforeDecline) {
   await settle();
 
   const payloads = await declinedPayloads(sender);
-  check(`${backend}:${closeBeforeDecline ? 'backend close before' : 'renderer release after'} decline consumes failed ownership once`,
-    (!competingSession || competingSession !== session)
-      && (closeBeforeDecline
-        || payloads.some((payload) => payload.id === id && payload.session === session))
-      && !hasRecord(session)
-      && removalCount(session) - removalBefore === 1
-      && tmuxKillCount(session) - tmuxBefore === 1
-      && unhandledRejections.length === unhandledBefore
-      && failedResourceClean(backend, id, backendBefore),
+  check(
+    `${backend}:${closeBeforeDecline ? 'backend close before' : 'renderer release after'} decline consumes failed ownership once`,
+    (!competingSession || competingSession !== session) &&
+      (closeBeforeDecline ||
+        payloads.some((payload) => payload.id === id && payload.session === session)) &&
+      !hasRecord(session) &&
+      removalCount(session) - removalBefore === 1 &&
+      tmuxKillCount(session) - tmuxBefore === 1 &&
+      unhandledRejections.length === unhandledBefore &&
+      failedResourceClean(backend, id, backendBefore),
     JSON.stringify({
       record: hasRecord(session),
       allocation: competingSession,
       removals: removalCount(session) - removalBefore,
       tmuxKills: tmuxKillCount(session) - tmuxBefore,
       delta: backendDelta(backend, backendBefore),
-    }));
+    }),
+  );
 
   kill(sender, backend, id);
   if (competingSession) releaseSessions(sender, competingSession);
@@ -748,7 +811,9 @@ async function failedStartsWithLiveTmux(sender) {
     const id = `${backend}-failed-live-tmux`;
     const session = await reserveSession(sender, `${backend} failed live tmux`);
     cases.push({
-      backend, id, session,
+      backend,
+      id,
+      session,
       removalBefore: removalCount(session),
       tmuxBefore: tmuxKillCount(session),
       backendBefore: backendSnapshot(backend),
@@ -766,25 +831,32 @@ async function failedStartsWithLiveTmux(sender) {
   const declines = [];
   for (const item of cases) declines.push(await waitForHeldDecline(item.id));
   for (const item of cases) kill(sender, item.backend, item.id);
-  await Promise.all(cases.map((item) => waitFor(
-    () => !hasLiveTmux(item.session), `${item.backend} existing tmux teardown`).catch(() => false)));
+  await Promise.all(
+    cases.map((item) =>
+      waitFor(() => !hasLiveTmux(item.session), `${item.backend} existing tmux teardown`).catch(
+        () => false,
+      ),
+    ),
+  );
   for (const decline of declines) deliverHeldDecline(decline);
   await settle();
 
   for (const item of cases) {
-    check(`${item.backend}:failed close tears down an existing tmux session once`,
-      !hasRecord(item.session)
-        && removalCount(item.session) - item.removalBefore === 1
-        && tmuxKillCount(item.session) - item.tmuxBefore === 1
-        && !hasLiveTmux(item.session)
-        && failedResourceClean(item.backend, item.id, item.backendBefore),
+    check(
+      `${item.backend}:failed close tears down an existing tmux session once`,
+      !hasRecord(item.session) &&
+        removalCount(item.session) - item.removalBefore === 1 &&
+        tmuxKillCount(item.session) - item.tmuxBefore === 1 &&
+        !hasLiveTmux(item.session) &&
+        failedResourceClean(item.backend, item.id, item.backendBefore),
       JSON.stringify({
         record: hasRecord(item.session),
         removals: removalCount(item.session) - item.removalBefore,
         tmuxKills: tmuxKillCount(item.session) - item.tmuxBefore,
         live: hasLiveTmux(item.session),
         delta: backendDelta(item.backend, item.backendBefore),
-      }));
+      }),
+    );
   }
 }
 
@@ -800,26 +872,31 @@ async function retryFailedStart(sender, backend) {
   const failedGate = await begin(sender, backend, id, session);
   await release(failedGate);
   await waitForStartOutcome(sender, id, unhandledBefore);
-  const retainedBeforeRetry = hasRecord(session)
-    && removalCount(session) === removalBefore
-    && tmuxKillCount(session) === tmuxBefore;
+  const retainedBeforeRetry =
+    hasRecord(session) &&
+    removalCount(session) === removalBefore &&
+    tmuxKillCount(session) === tmuxBefore;
 
   const retryGate = await begin(sender, backend, id, session);
   await release(retryGate);
   await settle();
-  const retainedThroughRetry = hasRecord(session)
-    && removalCount(session) === removalBefore
-    && tmuxKillCount(session) === tmuxBefore;
+  const retainedThroughRetry =
+    hasRecord(session) &&
+    removalCount(session) === removalBefore &&
+    tmuxKillCount(session) === tmuxBefore;
   kill(sender, backend, id);
   await settle();
 
   const delta = backendDelta(backend, backendBefore);
-  check(`${backend}:retry takes failed ownership without releasing its session`,
-    retainedBeforeRetry && retainedThroughRetry
-      && !hasRecord(session)
-      && removalCount(session) - removalBefore === 1
-      && tmuxKillCount(session) - tmuxBefore === 1
-      && delta.attempts === 2 && delta.starts === (backend === 'term' ? 1 : 2),
+  check(
+    `${backend}:retry takes failed ownership without releasing its session`,
+    retainedBeforeRetry &&
+      retainedThroughRetry &&
+      !hasRecord(session) &&
+      removalCount(session) - removalBefore === 1 &&
+      tmuxKillCount(session) - tmuxBefore === 1 &&
+      delta.attempts === 2 &&
+      delta.starts === (backend === 'term' ? 1 : 2),
     JSON.stringify({
       retainedBeforeRetry,
       retainedThroughRetry,
@@ -827,7 +904,8 @@ async function retryFailedStart(sender, backend) {
       removals: removalCount(session) - removalBefore,
       tmuxKills: tmuxKillCount(session) - tmuxBefore,
       delta,
-    }));
+    }),
+  );
   releaseSessions(sender, session);
 }
 
@@ -848,10 +926,11 @@ async function generatedSessionDecline(sender, backend) {
   if (valid) releaseSessions(sender, session);
   await settle();
 
-  check(`${backend}:decline returns its main-generated durable session`,
-    valid && retained && !hasRecord(session)
-      && failedResourceClean(backend, id, backendBefore),
-    JSON.stringify({ payload: held.payload, retained, record: valid && hasRecord(session) }));
+  check(
+    `${backend}:decline returns its main-generated durable session`,
+    valid && retained && !hasRecord(session) && failedResourceClean(backend, id, backendBefore),
+    JSON.stringify({ payload: held.payload, retained, record: valid && hasRecord(session) }),
+  );
   kill(sender, backend, id);
 }
 
@@ -868,17 +947,19 @@ async function closePlainPending(sender) {
   await settle();
   tmuxAvailable = true;
 
-  check('term:pending plain PTY close releases only its durable reservation',
-    !hasRecord(session)
-      && removalCount(session) - removalBefore === 1
-      && tmuxKillCount(session) === tmuxBefore
-      && backendDelta('term', backendBefore).attempts === 0,
+  check(
+    'term:pending plain PTY close releases only its durable reservation',
+    !hasRecord(session) &&
+      removalCount(session) - removalBefore === 1 &&
+      tmuxKillCount(session) === tmuxBefore &&
+      backendDelta('term', backendBefore).attempts === 0,
     JSON.stringify({
       record: hasRecord(session),
       removals: removalCount(session) - removalBefore,
       tmuxKills: tmuxKillCount(session) - tmuxBefore,
       delta: backendDelta('term', backendBefore),
-    }));
+    }),
+  );
   releaseSessions(sender, session);
 }
 
@@ -894,19 +975,22 @@ async function closePlainStarted(sender, naturalExit) {
   await release(gate);
   const started = ptyStarts.at(-1);
   const scrollback = await sender.executeJavaScript(
-    `window.api.scrollback({ id: ${JSON.stringify(id)} })`);
+    `window.api.scrollback({ id: ${JSON.stringify(id)} })`,
+  );
   if (naturalExit) started.exit();
   else kill(sender, 'term', id);
   await settle();
   tmuxAvailable = true;
 
-  check(`term:successful plain PTY ${label} releases reservation without tmux ownership`,
-    !hasRecord(session)
-      && removalCount(session) - removalBefore === 1
-      && tmuxKillCount(session) === tmuxBefore
-      && scrollback?.ok === false && scrollback?.reason === 'no-session'
-      && backendDelta('term', backendBefore).starts === 1
-      && (naturalExit || started.kills === 1),
+  check(
+    `term:successful plain PTY ${label} releases reservation without tmux ownership`,
+    !hasRecord(session) &&
+      removalCount(session) - removalBefore === 1 &&
+      tmuxKillCount(session) === tmuxBefore &&
+      scrollback?.ok === false &&
+      scrollback?.reason === 'no-session' &&
+      backendDelta('term', backendBefore).starts === 1 &&
+      (naturalExit || started.kills === 1),
     JSON.stringify({
       record: hasRecord(session),
       removals: removalCount(session) - removalBefore,
@@ -914,30 +998,38 @@ async function closePlainStarted(sender, naturalExit) {
       scrollback,
       kills: started.kills,
       delta: backendDelta('term', backendBefore),
-    }));
+    }),
+  );
   releaseSessions(sender, session);
 }
 
 async function checkAntigravityActivity(sender) {
   activityFixture = { at: 100, screen: 'Antigravity input prompt\n' };
-  const read = () => waitFor(async () => {
-    const map = await sender.executeJavaScript('window.api.activityNow()');
-    return map['td-codex-activity-test']?.at === activityFixture.at ? map : null;
-  }, 'activity fixture poll');
+  const read = () =>
+    waitFor(async () => {
+      const map = await sender.executeJavaScript('window.api.activityNow()');
+      return map['td-codex-activity-test']?.at === activityFixture.at ? map : null;
+    }, 'activity fixture poll');
   try {
     const first = await read();
     activityFixture.at = 102;
     const redraw = await read();
-    check('idle Antigravity redraws keep the activity timestamp steady',
-      first['td-antigravity-activity-test']?.at === 100
-        && redraw['td-antigravity-activity-test']?.at === 100,
-      JSON.stringify({ before: first['td-antigravity-activity-test']?.at,
-        after: redraw['td-antigravity-activity-test']?.at }));
+    check(
+      'idle Antigravity redraws keep the activity timestamp steady',
+      first['td-antigravity-activity-test']?.at === 100 &&
+        redraw['td-antigravity-activity-test']?.at === 100,
+      JSON.stringify({
+        before: first['td-antigravity-activity-test']?.at,
+        after: redraw['td-antigravity-activity-test']?.at,
+      }),
+    );
     activityFixture.at = 104;
     activityFixture.screen = 'Antigravity is generating an answer\n';
     const work = await read();
-    check('new Antigravity output advances activity',
-      work['td-antigravity-activity-test']?.at === 104);
+    check(
+      'new Antigravity output advances activity',
+      work['td-antigravity-activity-test']?.at === 104,
+    );
   } finally {
     activityFixture = null;
   }
@@ -946,11 +1038,18 @@ async function checkAntigravityActivity(sender) {
 async function run() {
   await app.whenReady();
   const win = await waitFor(() => BrowserWindow.getAllWindows()[0], 'main test window');
-  await waitFor(() => ipcMain.listenerCount('term:create') && ipcMain.listenerCount('embed:create'),
-    'terminal IPC handlers');
+  await waitFor(
+    () => ipcMain.listenerCount('term:create') && ipcMain.listenerCount('embed:create'),
+    'terminal IPC handlers',
+  );
   await waitFor(async () => {
-    try { return await win.webContents.executeJavaScript('typeof window.api?.listProjects === "function"'); }
-    catch (_) { return false; }
+    try {
+      return await win.webContents.executeJavaScript(
+        'typeof window.api?.listProjects === "function"',
+      );
+    } catch (_) {
+      return false;
+    }
   }, 'renderer preload API');
   await win.webContents.executeJavaScript(`
     window.__tabdeskPendingStartDeclines = [];
@@ -972,49 +1071,72 @@ async function run() {
   await win.webContents.executeJavaScript('window.api.listProjects()');
   const descriptionsBefore = describeWorktreeCalls;
   const listings = await win.webContents.executeJavaScript(
-    'Promise.all([window.api.listProjects(), window.api.listProjects()])');
+    'Promise.all([window.api.listProjects(), window.api.listProjects()])',
+  );
   for (const [index, rows] of listings.entries()) {
     const projects = rows.filter((row) => !row.root);
-    const complete = rows.length === 22 && projects.length === 21
-      && projects.every((row) => row.branch === 'main'
-        && row.worktrees.length === 1
-        && row.worktrees[0].path === `${row.path}/.worktrees/topic`
-        && row.worktrees[0].branch === 'topic'
-        && row.repositories?.length === 1
-        && row.repositories[0].path === `${row.path}/nested-repository`
-        && row.repositories[0].branch === 'research');
-    check(`concurrent projects:list #${index + 1} returns every verified worktree and nested repository`,
-      complete, JSON.stringify(projects.map((row) => ({
-        worktrees: row.worktrees,
-        repositories: row.repositories,
-      }))));
+    const complete =
+      rows.length === 22 &&
+      projects.length === 21 &&
+      projects.every(
+        (row) =>
+          row.branch === 'main' &&
+          row.worktrees.length === 1 &&
+          row.worktrees[0].path === `${row.path}/.worktrees/topic` &&
+          row.worktrees[0].branch === 'topic' &&
+          row.repositories?.length === 1 &&
+          row.repositories[0].path === `${row.path}/nested-repository` &&
+          row.repositories[0].branch === 'research',
+      );
+    check(
+      `concurrent projects:list #${index + 1} returns every verified worktree and nested repository`,
+      complete,
+      JSON.stringify(
+        projects.map((row) => ({
+          worktrees: row.worktrees,
+          repositories: row.repositories,
+        })),
+      ),
+    );
   }
-  check('concurrent projects:list coalesces one Git/worktree scan per configured row',
+  check(
+    'concurrent projects:list coalesces one Git/worktree scan per configured row',
     describeWorktreeCalls - descriptionsBefore === 22,
-    String(describeWorktreeCalls - descriptionsBefore));
+    String(describeWorktreeCalls - descriptionsBefore),
+  );
 
   overflowProjectDirectory = true;
   const overflowProjects = await win.webContents.executeJavaScript('window.api.listProjects()');
   overflowProjectDirectory = false;
   const revokedAfterOverflow = await win.webContents.executeJavaScript(
-    `window.api.openProjectFiles(${JSON.stringify(PROJECT_PATHS[0])})`);
-  check('projects:list rejects a 4097-entry root without retaining prior admissions',
-    Array.isArray(overflowProjects) && overflowProjects.length === 0
-      && revokedAfterOverflow?.ok === false
-      && revokedAfterOverflow?.error === 'project-unavailable',
-    JSON.stringify({ overflowProjects: overflowProjects.length, revokedAfterOverflow }));
+    `window.api.openProjectFiles(${JSON.stringify(PROJECT_PATHS[0])})`,
+  );
+  check(
+    'projects:list rejects a 4097-entry root without retaining prior admissions',
+    Array.isArray(overflowProjects) &&
+      overflowProjects.length === 0 &&
+      revokedAfterOverflow?.ok === false &&
+      revokedAfterOverflow?.error === 'project-unavailable',
+    JSON.stringify({ overflowProjects: overflowProjects.length, revokedAfterOverflow }),
+  );
   const restoredProjects = await win.webContents.executeJavaScript('window.api.listProjects()');
-  check('projects:list can recover after a bounded root overflow',
-    restoredProjects.length === 22, String(restoredProjects.length));
+  check(
+    'projects:list can recover after a bounded root overflow',
+    restoredProjects.length === 22,
+    String(restoredProjects.length),
+  );
   const nestedProject = path.join(PROJECT_PATHS[0], 'nested-repository');
   const nestedAllocation = await win.webContents.executeJavaScript(
-    `window.api.allocateSession(${JSON.stringify(nestedProject)}, "codex", "Nested", false)`);
+    `window.api.allocateSession(${JSON.stringify(nestedProject)}, "codex", "Nested", false)`,
+  );
   const nestedRecord = nestedAllocation?.session
     ? records().find((row) => row.session === nestedAllocation.session)
     : null;
-  check('a verified nested repository can reserve a session under its exact ownership',
+  check(
+    'a verified nested repository can reserve a session under its exact ownership',
     nestedRecord?.cwd === nestedProject && nestedRecord?.projectPath === nestedProject,
-    JSON.stringify({ nestedAllocation, nestedRecord }));
+    JSON.stringify({ nestedAllocation, nestedRecord }),
+  );
   if (nestedAllocation?.session) releaseSessions(sender, nestedAllocation.session);
 
   console.log('== bounded project-file IPC ==');
@@ -1024,8 +1146,10 @@ async function run() {
       window.api.openProjectFiles(${JSON.stringify(PROJECTS)}));
     true;
   `);
-  await waitFor(() => fileOperationGates.filter((gate) => !gate.settled).length === 4,
-    'four active file operations');
+  await waitFor(
+    () => fileOperationGates.filter((gate) => !gate.settled).length === 4,
+    'four active file operations',
+  );
   const busy = await sender.executeJavaScript(`
     window.__tabdeskFifthFileOperation = window.api.openProjectFiles(${JSON.stringify(PROJECTS)});
     Promise.race([
@@ -1033,18 +1157,26 @@ async function run() {
       new Promise((resolve) => setTimeout(() => resolve({ deadline: true }), 100)),
     ]);
   `);
-  check('project-file IPC accepts exactly four operations and rejects the fifth',
-    busy?.ok === false && busy?.error === 'busy', JSON.stringify(busy));
+  check(
+    'project-file IPC accepts exactly four operations and rejects the fifth',
+    busy?.ok === false && busy?.error === 'busy',
+    JSON.stringify(busy),
+  );
   if (busy?.deadline) {
-    await waitFor(() => fileOperationGates.filter((gate) => !gate.settled).length === 5,
-      'unbounded fifth file operation');
+    await waitFor(
+      () => fileOperationGates.filter((gate) => !gate.settled).length === 5,
+      'unbounded fifth file operation',
+    );
   }
   for (const gate of fileOperationGates.filter((candidate) => !candidate.settled)) gate.release();
   const completedFileOperations = await sender.executeJavaScript(
-    'Promise.all(window.__tabdeskFileOperations)');
-  check('project-file IPC releases capacity after success',
+    'Promise.all(window.__tabdeskFileOperations)',
+  );
+  check(
+    'project-file IPC releases capacity after success',
     completedFileOperations.every((result) => result?.ok === true),
-    JSON.stringify(completedFileOperations));
+    JSON.stringify(completedFileOperations),
+  );
   await sender.executeJavaScript('window.__tabdeskFifthFileOperation');
 
   delayFileOperations = false;
@@ -1054,10 +1186,13 @@ async function run() {
       .then(() => 'unexpected-success', (error) => String(error?.message || error));
   `);
   const afterFailure = await sender.executeJavaScript(
-    `window.api.openProjectFiles(${JSON.stringify(PROJECTS)})`);
-  check('project-file IPC releases capacity after failure',
+    `window.api.openProjectFiles(${JSON.stringify(PROJECTS)})`,
+  );
+  check(
+    'project-file IPC releases capacity after failure',
     failedFileOperation.includes('injected file operation failure') && afterFailure?.ok === true,
-    JSON.stringify({ failedFileOperation, afterFailure }));
+    JSON.stringify({ failedFileOperation, afterFailure }),
+  );
 
   const watchRoot = afterFailure.roots[0];
   delayFileOperations = true;
@@ -1069,23 +1204,34 @@ async function run() {
       }));
     true;
   `);
-  await waitFor(() => fileOperationGates
-    .filter((gate) => gate.method === 'watch' && !gate.settled).length === 4,
-  'four active watcher operations');
+  await waitFor(
+    () =>
+      fileOperationGates.filter((gate) => gate.method === 'watch' && !gate.settled).length === 4,
+    'four active watcher operations',
+  );
   const busyWatch = await sender.executeJavaScript(`
     window.api.watchProjectFiles({
       projectId: ${JSON.stringify(afterFailure.projectId)},
       rootId: ${JSON.stringify(watchRoot.id)},
     });
   `);
-  check('watch IPC shares the four-operation sender limit',
-    busyWatch?.ok === false && busyWatch?.error === 'busy', JSON.stringify(busyWatch));
-  for (const gate of fileOperationGates
-    .filter((candidate) => candidate.method === 'watch' && !candidate.settled)) gate.release();
+  check(
+    'watch IPC shares the four-operation sender limit',
+    busyWatch?.ok === false && busyWatch?.error === 'busy',
+    JSON.stringify(busyWatch),
+  );
+  for (const gate of fileOperationGates.filter(
+    (candidate) => candidate.method === 'watch' && !candidate.settled,
+  ))
+    gate.release();
   const completedWatches = await sender.executeJavaScript(
-    'Promise.all(window.__tabdeskWatchOperations)');
-  check('bounded watcher operations settle and can be released',
-    completedWatches.length === 4, JSON.stringify(completedWatches));
+    'Promise.all(window.__tabdeskWatchOperations)',
+  );
+  check(
+    'bounded watcher operations settle and can be released',
+    completedWatches.length === 4,
+    JSON.stringify(completedWatches),
+  );
   await sender.executeJavaScript('window.api.unwatchProjectFiles()');
   delayFileOperations = false;
 
@@ -1093,24 +1239,28 @@ async function run() {
   const priorRecords = records().map((record) => ({ ...record }));
   const movedSession = 'td-codex-moved-project';
   const missingProject = path.join(SCRATCH, 'moved-away');
-  settingsModule.set('openTabs', [{
-    session: movedSession,
-    cwd: missingProject,
-    projectPath: missingProject,
-    agent: 'codex',
-    name: 'Moved project',
-  }]);
+  settingsModule.set('openTabs', [
+    {
+      session: movedSession,
+      cwd: missingProject,
+      projectPath: missingProject,
+      agent: 'codex',
+      name: 'Moved project',
+    },
+  ]);
   nextTmuxList = { stdout: `${movedSession}\t1720000000\t${PROJECT_PATHS[0]}\n` };
   const movedRestore = await sender.executeJavaScript('window.api.restoreTabs()');
-  check('restore follows a live tmux pane after its stored directory moved',
-    movedRestore.length === 1
-      && movedRestore[0].session === movedSession
-      && movedRestore[0].cwd === PROJECT_PATHS[0]
-      && movedRestore[0].projectPath === PROJECT_PATHS[0]
-      && movedRestore[0].createdAt === 1720000000000
-      && records()[0]?.cwd === PROJECT_PATHS[0]
-      && records()[0]?.projectPath === PROJECT_PATHS[0],
-    JSON.stringify({ restored: movedRestore, records: records() }));
+  check(
+    'restore follows a live tmux pane after its stored directory moved',
+    movedRestore.length === 1 &&
+      movedRestore[0].session === movedSession &&
+      movedRestore[0].cwd === PROJECT_PATHS[0] &&
+      movedRestore[0].projectPath === PROJECT_PATHS[0] &&
+      movedRestore[0].createdAt === 1720000000000 &&
+      records()[0]?.cwd === PROJECT_PATHS[0] &&
+      records()[0]?.projectPath === PROJECT_PATHS[0],
+    JSON.stringify({ restored: movedRestore, records: records() }),
+  );
   settingsModule.set('openTabs', priorRecords);
 
   const oversized = Array.from({ length: 65 }, (_, index) => ({
@@ -1123,53 +1273,71 @@ async function run() {
   const oversizedCallsBefore = tmuxListCalls;
   const oversizedRestore = await sender.executeJavaScript('window.api.restoreTabs()');
   const oversizedAllocation = await sender.executeJavaScript(
-    `window.api.allocateSession(${JSON.stringify(PROJECT_PATHS[0])}, "codex", "Overflow", false)`);
-  check('oversized session registry is quarantined before tmux or allocation work',
-    Array.isArray(oversizedRestore) && oversizedRestore.length === 0
-      && oversizedAllocation === null && tmuxListCalls === oversizedCallsBefore
-      && records().length === oversized.length,
+    `window.api.allocateSession(${JSON.stringify(PROJECT_PATHS[0])}, "codex", "Overflow", false)`,
+  );
+  check(
+    'oversized session registry is quarantined before tmux or allocation work',
+    Array.isArray(oversizedRestore) &&
+      oversizedRestore.length === 0 &&
+      oversizedAllocation === null &&
+      tmuxListCalls === oversizedCallsBefore &&
+      records().length === oversized.length,
     JSON.stringify({
       restored: oversizedRestore,
       allocation: oversizedAllocation,
       tmuxCalls: tmuxListCalls - oversizedCallsBefore,
       records: records().length,
-    }));
+    }),
+  );
   settingsModule.set('openTabs', priorRecords);
 
   const quarantineSession = await reserveSession(sender, 'tmux overflow quarantine');
-  const overflowRows = Array.from({ length: 257 }, (_, index) =>
-    `td-overflow-${index}\t1720000000\t${PROJECT_PATHS[0]}\n`).join('');
+  const overflowRows = Array.from(
+    { length: 257 },
+    (_, index) => `td-overflow-${index}\t1720000000\t${PROJECT_PATHS[0]}\n`,
+  ).join('');
   nextTmuxList = { stdout: overflowRows };
   const overflowRestore = await sender.executeJavaScript('window.api.restoreTabs()');
-  check('oversized tmux listing keeps persisted claims quarantined',
-    Array.isArray(overflowRestore) && overflowRestore.length === 0
-      && hasRecord(quarantineSession),
-    JSON.stringify({ restored: overflowRestore, record: hasRecord(quarantineSession) }));
+  check(
+    'oversized tmux listing keeps persisted claims quarantined',
+    Array.isArray(overflowRestore) && overflowRestore.length === 0 && hasRecord(quarantineSession),
+    JSON.stringify({ restored: overflowRestore, record: hasRecord(quarantineSession) }),
+  );
 
   const recordsBeforeOverflowAllocation = records().map((record) => record.session);
   nextTmuxList = { stdout: overflowRows };
   const overflowAllocation = await sender.executeJavaScript(
-    `window.api.allocateSession(${JSON.stringify(PROJECT_PATHS[0])}, "codex", "Tmux overflow", false)`);
-  check('unknown tmux listing blocks allocation without changing the registry',
-    overflowAllocation === null
-      && JSON.stringify(records().map((record) => record.session))
-        === JSON.stringify(recordsBeforeOverflowAllocation),
-    JSON.stringify({ allocation: overflowAllocation, records: records().map((row) => row.session) }));
+    `window.api.allocateSession(${JSON.stringify(PROJECT_PATHS[0])}, "codex", "Tmux overflow", false)`,
+  );
+  check(
+    'unknown tmux listing blocks allocation without changing the registry',
+    overflowAllocation === null &&
+      JSON.stringify(records().map((record) => record.session)) ===
+        JSON.stringify(recordsBeforeOverflowAllocation),
+    JSON.stringify({
+      allocation: overflowAllocation,
+      records: records().map((row) => row.session),
+    }),
+  );
   releaseSessions(sender, quarantineSession, overflowAllocation?.session);
   await settle();
 
   tmuxAvailable = false;
   const noTmuxCallsBefore = tmuxListCalls;
   const plainAllocation = await sender.executeJavaScript(
-    `window.api.allocateSession(${JSON.stringify(PROJECT_PATHS[0])}, "codex", "No tmux", false)`);
-  check('verified no-tmux mode can reserve a plain PTY without probing tmux',
-    plainAllocation?.session && hasRecord(plainAllocation.session)
-      && tmuxListCalls === noTmuxCallsBefore,
+    `window.api.allocateSession(${JSON.stringify(PROJECT_PATHS[0])}, "codex", "No tmux", false)`,
+  );
+  check(
+    'verified no-tmux mode can reserve a plain PTY without probing tmux',
+    plainAllocation?.session &&
+      hasRecord(plainAllocation.session) &&
+      tmuxListCalls === noTmuxCallsBefore,
     JSON.stringify({
       allocation: plainAllocation,
       records: records().map((row) => row.session),
       tmuxCalls: tmuxListCalls - noTmuxCallsBefore,
-    }));
+    }),
+  );
   releaseSessions(sender, plainAllocation?.session);
   tmuxAvailable = true;
   await settle();
@@ -1178,11 +1346,15 @@ async function run() {
   startLiveTmux(liveBaseSession);
   try {
     const liveAllocation = await sender.executeJavaScript(
-      `window.api.allocateSession(${JSON.stringify(PROJECT_PATHS[0])}, "codex", "Second", false)`);
-    check('allocation succeeds against a live tmux server and skips existing session names',
-      liveAllocation?.session === `${liveBaseSession}-2` && liveAllocation?.suffix === 2
-        && hasRecord(liveAllocation.session),
-      JSON.stringify({ allocation: liveAllocation, records: records().map((row) => row.session) }));
+      `window.api.allocateSession(${JSON.stringify(PROJECT_PATHS[0])}, "codex", "Second", false)`,
+    );
+    check(
+      'allocation succeeds against a live tmux server and skips existing session names',
+      liveAllocation?.session === `${liveBaseSession}-2` &&
+        liveAllocation?.suffix === 2 &&
+        hasRecord(liveAllocation.session),
+      JSON.stringify({ allocation: liveAllocation, records: records().map((row) => row.session) }),
+    );
     releaseSessions(sender, liveAllocation?.session);
     await settle();
   } finally {
@@ -1191,7 +1363,9 @@ async function run() {
         env: process.env,
         stdio: 'ignore',
       });
-    } catch (_) { /* already closed */ }
+    } catch (_) {
+      /* already closed */
+    }
     liveTmuxSessions.delete(liveBaseSession);
   }
 
@@ -1213,10 +1387,11 @@ async function run() {
   await closePlainStarted(sender, true);
   await chainEmbedReplacementDuringStart(sender);
 
-  const navigate = () => sender.emit('did-start-navigation', {
-    isMainFrame: true,
-    isSameDocument: false,
-  });
+  const navigate = () =>
+    sender.emit('did-start-navigation', {
+      isMainFrame: true,
+      isSameDocument: false,
+    });
   for (const backend of ['term', 'embed']) {
     await preserveReservedPending(sender, backend, navigate, 'main-frame-navigation');
     await canceledStart(sender, backend, navigate, 'main-frame-navigation');
@@ -1238,13 +1413,16 @@ async function run() {
   await release(embedGate);
   const termDelta = backendDelta('term', termBefore);
   const embedDelta = backendDelta('embed', embedBefore);
-  check('renderer destruction cancels pending resources but preserves reservations',
-    termDelta.attempts === 0 && embedDelta.attempts === 0
-      && hasRecord(termSession) && hasRecord(embedSession)
-      && removalCount(termSession) === termRemovalBefore
-      && removalCount(embedSession) === embedRemovalBefore
-      && tmuxKillCount(termSession) === termTmuxBefore
-      && tmuxKillCount(embedSession) === embedTmuxBefore,
+  check(
+    'renderer destruction cancels pending resources but preserves reservations',
+    termDelta.attempts === 0 &&
+      embedDelta.attempts === 0 &&
+      hasRecord(termSession) &&
+      hasRecord(embedSession) &&
+      removalCount(termSession) === termRemovalBefore &&
+      removalCount(embedSession) === embedRemovalBefore &&
+      tmuxKillCount(termSession) === termTmuxBefore &&
+      tmuxKillCount(embedSession) === embedTmuxBefore,
     JSON.stringify({
       termDelta,
       embedDelta,
@@ -1253,27 +1431,179 @@ async function run() {
       embedRemovals: removalCount(embedSession) - embedRemovalBefore,
       termTmuxKills: tmuxKillCount(termSession) - termTmuxBefore,
       embedTmuxKills: tmuxKillCount(embedSession) - embedTmuxBefore,
-    }));
+    }),
+  );
   kill(sender, 'term', 'term-destroyed');
   kill(sender, 'embed', 'embed-destroyed');
   releaseSessions(sender, termSession, embedSession);
 
   await failedStartsWithLiveTmux(sender);
 
-  const tmuxCommand = ptyStarts
-    .flatMap((record) => record.writes)
-    .find((write) => /tmux (?:-T hyperlinks )?new-session/.test(write)) || '';
-  check('TabDesk tmux sessions forward their pane title to the terminal',
-    tmuxCommand.includes('set-option -t =')
-      && tmuxCommand.includes('set-titles on')
-      && tmuxCommand.includes("set-titles-string '#{pane_title}'")
-      && tmuxCommand.includes('tmux set-option status off; tmux set-option set-titles on')
-      && /fi; exec tmux (?:-T hyperlinks )?new-session -A -s/.test(tmuxCommand),
-    JSON.stringify({ tmuxCommand }));
+  const tmuxCommand =
+    ptyStarts
+      .flatMap((record) => record.writes)
+      .find((write) => /tmux (?:-T hyperlinks )?new-session/.test(write)) || '';
+  check(
+    'TabDesk tmux sessions forward their pane title to the terminal',
+    tmuxCommand.includes('set-option -t =') &&
+      tmuxCommand.includes('set-titles on') &&
+      tmuxCommand.includes("set-titles-string '#{pane_title}'") &&
+      tmuxCommand.includes('tmux set-option status off; tmux set-option set-titles on') &&
+      /fi; exec tmux (?:-T hyperlinks )?new-session -A -s/.test(tmuxCommand),
+    JSON.stringify({ tmuxCommand }),
+  );
 
-  check('navigation cleanup kills embeds at most once per started resource',
+  console.log('== RuntimeBridge IPC and tmux -e launch ==');
+  const bridgeCheck = await sender.executeJavaScript(`(async () => {
+    const events = [];
+    const off = window.runtimes && typeof window.runtimes.onChanged === 'function'
+      ? window.runtimes.onChanged((ev) => events.push(ev))
+      : null;
+    const snap = window.runtimes && typeof window.runtimes.bootSnapshot === 'function'
+      ? await window.runtimes.bootSnapshot()
+      : null;
+    const setRes = window.runtimes && typeof window.runtimes.setDefaultRuntime === 'function'
+      ? await window.runtimes.setDefaultRuntime('codex')
+      : null;
+    const afterSnap = window.runtimes && typeof window.runtimes.bootSnapshot === 'function'
+      ? await window.runtimes.bootSnapshot()
+      : null;
+    if (off) off();
+    return {
+      hasBridge: Boolean(window.runtimes && typeof window.runtimes.getState === 'function'),
+      bootHasRuntimes: Boolean(window.api.boot && window.api.boot.runtimes),
+      catalogCount: snap?.catalog?.length || 0,
+      setOk: Boolean(setRes?.ok),
+      defaultRuntime: afterSnap?.defaultRuntime || null,
+      changedKinds: events.map((ev) => ev && ev.kind),
+    };
+  })()`);
+  check(
+    'preload exposes RuntimeBridge and broadcasts defaultRuntime changes',
+    bridgeCheck.hasBridge &&
+      bridgeCheck.bootHasRuntimes &&
+      bridgeCheck.catalogCount >= 9 &&
+      bridgeCheck.setOk &&
+      bridgeCheck.defaultRuntime === 'codex' &&
+      bridgeCheck.changedKinds.includes('defaultRuntime'),
+    JSON.stringify(bridgeCheck),
+  );
+
+  // Plain login shell session allocation uses runtimeId: null -> td-shell-*
+  delayOwnership = false;
+  const shellAllocation = await sender.executeJavaScript(
+    `window.api.allocateSession(${JSON.stringify(PROJECT_PATHS[0])}, null, "Shell", false)`,
+  );
+  check(
+    'tabs:allocate accepts runtimeId: null and reserves a td-shell-* session',
+    typeof shellAllocation?.session === 'string' && shellAllocation.session.startsWith('td-shell-'),
+    JSON.stringify(shellAllocation),
+  );
+  if (shellAllocation?.session) releaseSessions(sender, shellAllocation.session);
+
+  // Kimi structured launch injects PATH and KIMI_MODEL_THINKING_EFFORT via tmux new-session -e
+  // and ignores any arbitrary startCmd string sent from renderer.
+  const kimiSession = 'td-kimi-env-launch-test';
+  const ptyBeforeKimi = ptyStarts.length;
+  ipcMain.emit(
+    'term:create',
+    eventFor(sender),
+    payloadFor('term', 'term-kimi-env', kimiSession, {
+      runtimeId: 'kimi',
+      options: { effort: 'high' },
+      startCmd: 'echo INJECTED_SHELL_STRING',
+    }),
+  );
+  await waitFor(
+    () => ptyStarts.length > ptyBeforeKimi && ptyStarts.at(-1).writes.length > 0,
+    'kimi tmux launch write',
+    2000,
+  );
+  const kimiWrite = ptyStarts.at(-1).writes[0] || '';
+  check(
+    'term:create resolves launch via AgentRuntimes, injects -e PATH & options, ignores raw startCmd',
+    kimiWrite.includes("-e 'PATH=") &&
+      kimiWrite.includes("-e 'KIMI_MODEL_THINKING_EFFORT=high'") &&
+      kimiWrite.includes('kimi --auto') &&
+      !kimiWrite.includes('INJECTED_SHELL_STRING'),
+    JSON.stringify({ kimiWrite }),
+  );
+  kill(sender, 'term', 'term-kimi-env');
+  releaseSessions(sender, kimiSession);
+
+  // Embed launch also receives -e env flags and launch env map
+  const embedKimiSession = 'td-kimi-embed-env-test';
+  const embedBeforeKimi = embedStarts.length;
+  ipcMain.emit(
+    'embed:create',
+    eventFor(sender),
+    payloadFor('embed', 'embed-kimi-env', embedKimiSession, {
+      runtimeId: 'kimi',
+      options: { effort: 'max' },
+      startCmd: 'echo INJECTED_EMBED_STRING',
+    }),
+  );
+  await waitFor(() => embedStarts.length > embedBeforeKimi, 'kimi embed launch', 2000);
+  const embedKimiOpts = embedStarts.at(-1).options || {};
+  check(
+    'embed:create resolves launch via AgentRuntimes and passes -e env flags and launch env',
+    typeof embedKimiOpts.startCmd === 'string' &&
+      embedKimiOpts.startCmd.includes("-e 'PATH=") &&
+      embedKimiOpts.startCmd.includes("-e 'KIMI_MODEL_THINKING_EFFORT=max'") &&
+      !embedKimiOpts.startCmd.includes('INJECTED_EMBED_STRING') &&
+      embedKimiOpts.env?.KIMI_MODEL_THINKING_EFFORT === 'max',
+    JSON.stringify({ embedKimiOpts }),
+  );
+  kill(sender, 'embed', 'embed-kimi-env');
+  releaseSessions(sender, embedKimiSession);
+
+  // Plain shell structured launch (runtimeId: null) passes -e PATH and interactive shell without agent CLI
+  const plainShellSession = 'td-shell-env-launch-test';
+  const ptyBeforeShell = ptyStarts.length;
+  ipcMain.emit(
+    'term:create',
+    eventFor(sender),
+    payloadFor('term', 'term-shell-env', plainShellSession, {
+      runtimeId: null,
+    }),
+  );
+  await waitFor(
+    () => ptyStarts.length > ptyBeforeShell && ptyStarts.at(-1).writes.length > 0,
+    'plain shell tmux launch write',
+    2000,
+  );
+  const shellWrite = ptyStarts.at(-1).writes[0] || '';
+  check(
+    'plain shell launch (runtimeId: null) passes -e PATH and spawns login shell',
+    shellWrite.includes("-e 'PATH=") &&
+      shellWrite.includes(`-s ${plainShellSession}`) &&
+      shellWrite.includes(' -i'),
+    JSON.stringify({ shellWrite }),
+  );
+  kill(sender, 'term', 'term-shell-env');
+  releaseSessions(sender, plainShellSession);
+
+  // Check session:asking delegates to AgentRuntimes.classifyScreen
+  activityFixture = { at: 150, screen: '● Would you like me to deploy?\n' };
+  const askingYes = await sender.executeJavaScript(
+    'window.api.sessionAsking("td-codex-ask-test", "codex")',
+  );
+  activityFixture.screen = 'All tests passed.\n';
+  const askingNo = await sender.executeJavaScript(
+    'window.api.sessionAsking("td-codex-ask-test", "codex")',
+  );
+  activityFixture = null;
+  check(
+    'session:asking delegates screen classification to AgentRuntimes.classifyScreen',
+    askingYes === true && askingNo === false,
+    JSON.stringify({ askingYes, askingNo }),
+  );
+
+  check(
+    'navigation cleanup kills embeds at most once per started resource',
     embedStarts.every((record) => record.kills <= 1),
-    JSON.stringify({ embedKillAllCalls, kills: embedStarts.map((record) => record.kills) }));
+    JSON.stringify({ embedKillAllCalls, kills: embedStarts.map((record) => record.kills) }),
+  );
 
   console.log(`main pending/list regressions: ${passed}/${passed + failed} passing`);
   killTestTmuxSessions();
@@ -1285,7 +1615,11 @@ async function run() {
 run().catch((error) => {
   console.error(error && error.stack ? error.stack : error);
   killTestTmuxSessions();
-  try { projectFiles?.close(); } catch (_) {}
-  try { for (const window of BrowserWindow.getAllWindows()) window.destroy(); } catch (_) {}
+  try {
+    projectFiles?.close();
+  } catch (_) {}
+  try {
+    for (const window of BrowserWindow.getAllWindows()) window.destroy();
+  } catch (_) {}
   app.exit(1);
 });

@@ -1,5 +1,14 @@
-const { app, BrowserWindow, ipcMain, nativeTheme, shell, dialog,
-        desktopCapturer, screen, clipboard } = require('electron');
+const {
+  app,
+  BrowserWindow,
+  ipcMain,
+  nativeTheme,
+  shell,
+  dialog,
+  desktopCapturer,
+  screen,
+  clipboard,
+} = require('electron');
 const { spawn, execFile, execFileSync } = require('child_process');
 const crypto = require('crypto');
 const path = require('path');
@@ -15,17 +24,12 @@ const termEmbed = require('./term-embed');
 const theme = require('./theme');
 const i18n = require('./i18n');
 const settings = require('./settings');
-const model = require('./model');
-const effort = require('./effort');
-const autonomy = require('./autonomy');
-const agents = require('./agents');
 const projectsRoot = require('./projects-root');
 const updater = require('./updater');
 const { createAgentRuntimes } = require('./runtimes');
 const diskUsage = require('./disk-usage');
 const recentProjects = require('./recent-projects');
 const activity = require('./activity');
-const asking = require('./asking');
 const { createExtensions } = require('./extensions');
 const tray = require('./tray');
 const syncConfig = require('./sync/config');
@@ -56,7 +60,6 @@ const {
 } = require('./main-lifecycle');
 
 const projectFiles = createProjectFiles();
-const extensions = createExtensions({ validProject: async (dir) => (await projectFiles.resolveOwner(dir)).ok });
 
 function isValidInstructionProject(projectPath) {
   const root = projectsRoot.resolve();
@@ -74,6 +77,12 @@ const runtimes = createAgentRuntimes({
   settings,
   isValidProject: isValidInstructionProject,
 });
+process.env.PATH = runtimes.bootstrapPath();
+const runtimeBridge = runtimes.rendererBridge();
+const extensions = createExtensions({
+  runtimes,
+  validProject: async (dir) => (await projectFiles.resolveOwner(dir)).ok,
+});
 const terminalLinks = createTerminalLinks({ projectFiles, shell, runtimes });
 syncBundle.setPortable(runtimes.portable);
 app.on('will-quit', () => runtimes.dispose());
@@ -84,13 +93,8 @@ function notifyPortableImported(win, result) {
     result.optionsWritten ||
     result.prefsChanged.includes('defaultRuntime');
   if (!runtimeChanged || win.isDestroyed()) return;
-  const snap = runtimes.rendererBridge().bootSnapshot();
-  const models = { ...model.allFor() };
-  for (const [key, val] of Object.entries(snap.launchOptions || {})) {
-    if (key.startsWith('model|')) models[key.slice('model|'.length)] = val;
-  }
+  const snap = runtimeBridge.bootSnapshot();
   win.webContents.send('portable:imported', {
-    models,
     byProject: snap.byProject,
     launchOptions: snap.launchOptions,
     defaultRuntime: snap.defaultRuntime,
@@ -99,26 +103,40 @@ function notifyPortableImported(win, result) {
 
 function registerExtensions(win) {
   ipcMain.handle('instructions:list', (event, projectPath) =>
-    runtimes.instructions.list(projectPath));
+    runtimes.instructions.list(projectPath),
+  );
   ipcMain.handle('instructions:read', (event, { agent, scope, projectPath } = {}) =>
-    runtimes.instructions.read(agent, scope, projectPath));
+    runtimes.instructions.read(agent, scope, projectPath),
+  );
   ipcMain.handle('instructions:write', (event, { agent, scope, projectPath, content } = {}) =>
-    runtimes.instructions.write(agent, scope, projectPath, content));
+    runtimes.instructions.write(agent, scope, projectPath, content),
+  );
   for (const [channel, method] of Object.entries({
-    list: 'list', read: 'read', write: 'write', create: 'create',
-    preview: 'preview', install: 'install', remove: 'remove', 'set-enabled': 'setEnabled',
+    list: 'list',
+    read: 'read',
+    write: 'write',
+    create: 'create',
+    preview: 'preview',
+    install: 'install',
+    remove: 'remove',
+    'set-enabled': 'setEnabled',
   })) {
     ipcMain.handle(`extensions:${channel}`, (event, args) => {
-      if (event.sender !== win.webContents) return { ok: false, error: 'Unavailable outside the main window' };
+      if (event.sender !== win.webContents)
+        return { ok: false, error: 'Unavailable outside the main window' };
       return extensions[method](args);
     });
   }
   ipcMain.handle('extensions:choose-source', async (event) => {
-    if (event.sender !== win.webContents) return { ok: false, error: 'Unavailable outside the main window' };
+    if (event.sender !== win.webContents)
+      return { ok: false, error: 'Unavailable outside the main window' };
     const result = await dialog.showOpenDialog(win, { properties: ['openDirectory'] });
     if (result.canceled || !result.filePaths.length) return { ok: false, code: 'cancelled' };
-    try { return extensions.rememberSource(result.filePaths[0]); }
-    catch (err) { return { ok: false, error: err.message }; }
+    try {
+      return extensions.rememberSource(result.filePaths[0]);
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
   });
 }
 const sessionRegistry = createSessionRegistry({
@@ -182,40 +200,126 @@ function slugFor(cwd) {
 // change the shared tmux server's global settings. The inner command must stay
 // double-quote-safe: it is built from agent constants plus a SAFE_ID-gated
 // model flag, and anything else is left unwrapped rather than quoted around.
-let cachedTmuxHyperlinks = null;
-function tmuxSupportsHyperlinks() {
-  if (cachedTmuxHyperlinks !== null) return cachedTmuxHyperlinks;
+const SAFE_ENV_KEY = /^[A-Z_][A-Z0-9_]*$/;
+const SAFE_RUNTIME_PREFIX = /^[A-Za-z0-9_-]+$/;
+
+function shellQuote(value) {
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
+let cachedTmuxModern = null;
+function tmuxSupportsModernFlags() {
+  if (cachedTmuxModern !== null) return cachedTmuxModern;
   try {
     const out = execFileSync('tmux', ['-V'], { encoding: 'utf8', timeout: 1500 });
     const match = /tmux\s+(?:next-)?(\d+)\.(\d+)/i.exec(out || '');
     const major = match ? Number(match[1]) : 0;
     const minor = match ? Number(match[2]) : 0;
-    cachedTmuxHyperlinks = major > 3 || (major === 3 && minor >= 2);
+    cachedTmuxModern = major > 3 || (major === 3 && minor >= 2);
   } catch (_) {
-    cachedTmuxHyperlinks = false;
+    cachedTmuxModern = false;
   }
-  return cachedTmuxHyperlinks;
+  return cachedTmuxModern;
 }
 
-function wrapStartCmd(startCmd, cwd, agent, session) {
-  const plain = { cmd: startCmd, session: null };
-  if (!agent || !cwd || DEMO_START_CMD) return plain;
-  if (startCmd && /["\\$`]/.test(startCmd)) return plain;
-  if (!agents.onPath('tmux')) return plain;
-  const name = (typeof session === 'string' && /^td-[A-Za-z0-9_-]+$/.test(session))
-    ? session
-    : `td-${agent}-${slugFor(cwd)}`;
+function normalizeRuntimeInput(raw) {
+  if (raw === null || raw === 'shell') return null;
+  if (typeof raw !== 'string' || !raw) return undefined;
+  return raw === 'gemini' ? 'antigravity' : raw;
+}
+
+function resolveTerminalLaunch(intent = {}) {
+  const pathEnv = process.env.PATH || '';
+  if (intent.internalTask === 'update-install') {
+    return {
+      ok: true,
+      isInternal: true,
+      runtimeId: null,
+      command: updater.installCommand(),
+      env: { PATH: pathEnv },
+      session: null,
+      sessionPrefix: null,
+    };
+  }
+  if (intent.internalTask) {
+    return { ok: false, error: 'unknown internal task' };
+  }
+  if (!intent.cwd) {
+    return {
+      ok: true,
+      isAdHoc: true,
+      runtimeId: null,
+      command: null,
+      env: { PATH: pathEnv },
+      session: null,
+      sessionPrefix: null,
+    };
+  }
+  if (DEMO_START_CMD) {
+    return {
+      ok: true,
+      isDemo: true,
+      runtimeId: null,
+      command: DEMO_START_CMD,
+      env: { PATH: pathEnv },
+      session: null,
+      sessionPrefix: null,
+    };
+  }
+  const rawRuntime = intent.runtimeId !== undefined ? intent.runtimeId : intent.agent;
+  const normalizedRuntime = normalizeRuntimeInput(rawRuntime);
+  const launchIntent = {
+    cwd: intent.cwd,
+    projectPath: intent.projectPath || intent.cwd,
+    session: intent.session || null,
+    resume: intent.resume || null,
+    options: intent.options || null,
+  };
+  if (normalizedRuntime !== undefined) launchIntent.runtimeId = normalizedRuntime;
+  return runtimes.resolveLaunch(launchIntent);
+}
+
+function wrapLaunch(launch, cwd) {
+  if (!launch || !launch.ok) return { cmd: null, env: {}, session: null };
+  const launchEnv = { ...(launch.env || {}) };
+  const plain = { cmd: launch.command || null, env: launchEnv, session: null };
+  if (launch.isInternal || launch.isAdHoc || launch.isDemo || !cwd) return plain;
+  if (!runtimes.onPath('tmux')) return plain;
+  const prefix = launch.sessionPrefix || 'shell';
+  const name =
+    typeof launch.session === 'string' && /^td-[A-Za-z0-9_-]+$/.test(launch.session)
+      ? launch.session
+      : `td-${prefix}-${slugFor(cwd)}`;
   if (!/^td-[A-Za-z0-9_-]+$/.test(name)) return plain;
-  const shell = process.env.SHELL || '/bin/bash';
-  const inner = startCmd || `exec ${shell} -i`;
+  const shellBin = process.env.SHELL || '/bin/bash';
   const target = `=${name}`;
   const options = ['status off', 'set-titles on', "set-titles-string '#{pane_title}'"];
   const configure = options.map((option) => `tmux set-option -t ${target} ${option}`).join('; ');
   const configureCurrent = options.map((option) => `tmux set-option ${option}`).join('; ');
-  const clientFlags = tmuxSupportsHyperlinks() ? '-T hyperlinks ' : '';
+  const modern = tmuxSupportsModernFlags();
+  const clientFlags = modern ? '-T hyperlinks ' : '';
+  const safeEnvPairs = [];
+  for (const [k, v] of Object.entries(launchEnv)) {
+    if (!SAFE_ENV_KEY.test(k)) continue;
+    const str = String(v);
+    if (/[\r\n\0]/.test(str)) continue;
+    safeEnvPairs.push(`${k}=${str}`);
+  }
+  const envFlags =
+    modern && safeEnvPairs.length
+      ? ' ' + safeEnvPairs.map((pair) => `-e ${shellQuote(pair)}`).join(' ')
+      : '';
+  const baseInner = launch.command || `exec ${shellQuote(shellBin)} -i`;
+  const inner =
+    !modern && safeEnvPairs.length
+      ? `env ${safeEnvPairs.map(shellQuote).join(' ')} ${baseInner}`
+      : baseInner;
+  const paneCommand = shellQuote(`${configureCurrent}; ${inner}`);
   return {
-    cmd: `if tmux has-session -t ${target} 2>/dev/null; then ${configure}; fi; `
-      + `exec tmux ${clientFlags}new-session -A -s ${name} "${configureCurrent}; ${inner}"`,
+    cmd:
+      `if tmux has-session -t ${target} 2>/dev/null; then ${configure}; fi; ` +
+      `exec tmux ${clientFlags}new-session -A -s ${name}${envFlags} ${paneCommand}`,
+    env: launchEnv,
     session: name,
   };
 }
@@ -241,6 +345,21 @@ function openTabs() {
 
 const SCROLLBACK_MAX = 4 * 1024 * 1024;
 
+function runtimeIdForSessionName(sessionName) {
+  if (typeof sessionName !== 'string' || !sessionName) return null;
+  const rec = openTabs().find((r) => r && r.session === sessionName);
+  if (rec) {
+    if (rec.runtimeId !== undefined) return rec.runtimeId;
+    if (rec.agent === null || rec.agent === 'shell') return null;
+    if (typeof rec.agent === 'string' && rec.agent) {
+      return rec.agent === 'gemini' ? 'antigravity' : rec.agent;
+    }
+  }
+  const match = /^td-([a-z0-9]+)-/.exec(sessionName);
+  if (!match || match[1] === 'shell') return null;
+  return match[1] === 'gemini' ? 'antigravity' : match[1];
+}
+
 function runtimeIdForScrollback({ id, runtimeId, agent }) {
   const explicit = runtimeId !== undefined ? runtimeId : agent;
   if (explicit !== undefined) {
@@ -248,30 +367,56 @@ function runtimeIdForScrollback({ id, runtimeId, agent }) {
     return explicit === 'gemini' ? 'antigravity' : explicit;
   }
   const session = tmuxSessions.get(id);
-  if (!session) return null;
-  const rec = openTabs().find((r) => r && r.session === session);
-  if (rec && rec.agent) {
-    if (rec.agent === 'shell') return null;
-    return rec.agent === 'gemini' ? 'antigravity' : rec.agent;
+  return runtimeIdForSessionName(session);
+}
+
+async function lookupRestoredTitles(restored) {
+  const byRuntime = new Map();
+  for (const record of restored) {
+    if (!record || !record.agentSession) continue;
+    const rt =
+      record.runtimeId !== undefined ? record.runtimeId : runtimeIdForSessionName(record.session);
+    if (!rt) continue;
+    if (!byRuntime.has(rt)) byRuntime.set(rt, []);
+    byRuntime.get(rt).push(record.agentSession);
   }
-  const match = /^td-([a-z0-9]+)-/.exec(session);
-  if (!match || match[1] === 'shell') return null;
-  return match[1] === 'gemini' ? 'antigravity' : match[1];
+  const combined = new Map();
+  await Promise.all(
+    [...byRuntime.entries()].map(async ([runtimeId, sessionIds]) => {
+      const map = await runtimes.lookupSessionTitles({ runtimeId, sessionIds });
+      for (const [sid, title] of map) combined.set(`${runtimeId}|${sid}`, title);
+    }),
+  );
+  return combined;
 }
 
-async function listPreviousSessions(cwd) {
-  if (typeof cwd !== 'string' || !cwd || !fs.existsSync(cwd)) return [];
-  const rows = await runtimes.listSessions({ cwd });
-  return rows.map((row) => ({ ...row, agent: row.runtimeId }));
+function projectBadgeModel(projectPath, snap) {
+  if (!projectPath || !snap) return 'default';
+  const byProj = snap.byProject || {};
+  const hasExplicit = Object.prototype.hasOwnProperty.call(byProj, projectPath);
+  const runtimeId = hasExplicit ? byProj[projectPath] : snap.fallbackRuntime;
+  if (!runtimeId) return 'default';
+  return (
+    (snap.launchOptions && snap.launchOptions[`model|${runtimeId}|${projectPath}`]) || 'default'
+  );
 }
 
-function lookupRestoredCodexTitles(restored) {
-  return runtimes.lookupSessionTitles({
-    runtimeId: 'codex',
-    sessionIds: restored
-      .filter((record) => record.agent === 'codex')
-      .map((record) => record.agentSession),
+function registerRuntimeBridgeIpc() {
+  ipcMain.handle('runtimes:boot-snapshot', () => runtimeBridge.bootSnapshot());
+  ipcMain.handle('runtimes:state', (_event, args) => runtimeBridge.getState(args));
+  ipcMain.handle('runtimes:select', (_event, args) => runtimeBridge.selectRuntime(args));
+  ipcMain.handle('runtimes:set-default', (_event, runtimeId) =>
+    runtimeBridge.setDefaultRuntime(runtimeId),
+  );
+  ipcMain.handle('runtimes:set-option', (_event, args) => runtimeBridge.setLaunchOption(args));
+  ipcMain.handle('runtimes:sessions', (_event, args) => runtimeBridge.listSessions(args));
+  ipcMain.handle('runtimes:quota', (_event, runtimeId) => runtimeBridge.getQuota(runtimeId));
+  ipcMain.handle('runtimes:stats', () => runtimeBridge.getStats());
+
+  const offChanged = runtimeBridge.onChanged((event) => {
+    broadcast('runtimes:changed', { ...(event || {}), snapshot: runtimeBridge.bootSnapshot() });
   });
+  app.on('will-quit', offChanged);
 }
 
 async function readSessionScrollback(args = {}) {
@@ -318,7 +463,9 @@ function killTmuxSessionByName(session) {
   if (!session) return;
   forgetTab(session);
   // `=` pins an exact-name match; already-gone sessions are fine.
-  try { execFile('tmux', ['kill-session', '-t', '=' + session], () => {}); } catch (_) {}
+  try {
+    execFile('tmux', ['kill-session', '-t', '=' + session], () => {});
+  } catch (_) {}
 }
 
 // Session names currently spoken for: the registry plus whatever tmux itself
@@ -329,7 +476,7 @@ async function liveSessions(operation) {
   if (!stored.known) return null;
   const taken = new Set(stored.records.map((record) => record.session));
   for (const session of tmuxSessions.values()) taken.add(session);
-  if (!agents.onPath('tmux')) return taken;
+  if (!runtimes.onPath('tmux')) return taken;
   const listing = await listTmuxSessions(operation);
   if (!listing.known) return null;
   for (const { session } of listing.rows) taken.add(session);
@@ -340,12 +487,13 @@ async function liveSessions(operation) {
 let prevCpu = os.cpus();
 function cpuPercent() {
   const now = os.cpus();
-  let idleD = 0, totalD = 0;
+  let idleD = 0,
+    totalD = 0;
   for (let i = 0; i < now.length; i++) {
-    const a = prevCpu[i].times, b = now[i].times;
+    const a = prevCpu[i].times,
+      b = now[i].times;
     idleD += b.idle - a.idle;
-    totalD += (b.user + b.nice + b.sys + b.idle + b.irq) -
-              (a.user + a.nice + a.sys + a.idle + a.irq);
+    totalD += b.user + b.nice + b.sys + b.idle + b.irq - (a.user + a.nice + a.sys + a.idle + a.irq);
   }
   prevCpu = now;
   return totalD > 0 ? Math.round(100 * (1 - idleD / totalD)) : 0;
@@ -362,9 +510,7 @@ const startSessionOwnerships = { term: new WeakMap(), embed: new WeakMap() };
 let pendingStartGeneration = 0;
 
 function validTabSession(session) {
-  return typeof session === 'string' && /^td-[A-Za-z0-9_-]+$/.test(session)
-    ? session
-    : null;
+  return typeof session === 'string' && /^td-[A-Za-z0-9_-]+$/.test(session) ? session : null;
 }
 
 function senderOwnerships(backend, sender, create = false) {
@@ -461,7 +607,11 @@ function beginPendingStart(backend, sender, id, session, tmuxSession) {
   if (previous) {
     if (backend === 'embed') {
       token.predecessorStart = previous.resourceStart || previous.predecessorStart;
-      try { termEmbed.kill(id); } catch (_) { /* absent or already gone */ }
+      try {
+        termEmbed.kill(id);
+      } catch (_) {
+        /* absent or already gone */
+      }
     }
   }
   return token;
@@ -519,7 +669,9 @@ function sendTerminalDeclined(sender, id, session) {
   try {
     if (sender.isDestroyed()) return;
     sender.send('term:declined', session ? { id, session } : { id });
-  } catch (_) { /* renderer is already gone */ }
+  } catch (_) {
+    /* renderer is already gone */
+  }
 }
 
 function closeTerminalOwnership(backend, sender, id) {
@@ -577,8 +729,11 @@ function createWindow() {
   const isOurPreload = (v) => {
     const s = String(v || '');
     if (!s) return false;
-    try { return path.resolve(s.startsWith('file://') ? new URL(s).pathname : s) === PREVIEW_PRELOAD; }
-    catch (_) { return false; }
+    try {
+      return path.resolve(s.startsWith('file://') ? new URL(s).pathname : s) === PREVIEW_PRELOAD;
+    } catch (_) {
+      return false;
+    }
   };
   win.webContents.on('will-attach-webview', (event, webPreferences) => {
     webPreferences.nodeIntegration = false;
@@ -646,7 +801,11 @@ function createWindow() {
     tmuxSessions.clear();
     lastActivity = '';
     for (const term of terminals.values()) {
-      try { term.kill(); } catch (_) { /* already gone */ }
+      try {
+        term.kill();
+      } catch (_) {
+        /* already gone */
+      }
     }
     terminals.clear();
   });
@@ -783,7 +942,10 @@ let portableWin = null;
 const pendingBundles = new Map();
 
 function openPortableWindow(parent) {
-  if (portableWin && !portableWin.isDestroyed()) { portableWin.focus(); return portableWin; }
+  if (portableWin && !portableWin.isDestroyed()) {
+    portableWin.focus();
+    return portableWin;
+  }
 
   const win = new BrowserWindow({
     parent,
@@ -830,7 +992,10 @@ function openPortableWindow(parent) {
 let settingsWin = null;
 
 function openSettingsWindow(parent) {
-  if (settingsWin && !settingsWin.isDestroyed()) { settingsWin.focus(); return settingsWin; }
+  if (settingsWin && !settingsWin.isDestroyed()) {
+    settingsWin.focus();
+    return settingsWin;
+  }
 
   const win = new BrowserWindow({
     parent,
@@ -854,7 +1019,9 @@ function openSettingsWindow(parent) {
   win.setMenuBarVisibility(false);
   win.loadFile(path.join(__dirname, 'renderer', 'settings.html'));
   win.once('ready-to-show', () => win.show());
-  win.on('closed', () => { if (settingsWin === win) settingsWin = null; });
+  win.on('closed', () => {
+    if (settingsWin === win) settingsWin = null;
+  });
 
   settingsWin = win;
   return win;
@@ -866,15 +1033,18 @@ function openSettingsWindow(parent) {
 // the renderer, which raises a chip in the system bar. The git work lives in
 // updater.js; this is the window and the plumbing around it.
 let updateWin = null;
-let updateState = null;     // last check result, or null before the first one
-let updateBusy = false;     // an install is in flight
+let updateState = null; // last check result, or null before the first one
+let updateBusy = false; // an install is in flight
 
 function openUpdateWindow(parent) {
-  if (updateWin && !updateWin.isDestroyed()) { updateWin.focus(); return updateWin; }
+  if (updateWin && !updateWin.isDestroyed()) {
+    updateWin.focus();
+    return updateWin;
+  }
 
   const win = new BrowserWindow({
     parent,
-    modal: false,   // unlike the picker: an update can download while you work
+    modal: false, // unlike the picker: an update can download while you work
     width: 560,
     // Snug for the resting state; the progress bar, status line and dpkg output
     // all appear inside this, pushing the pinned footer down as they arrive.
@@ -896,7 +1066,9 @@ function openUpdateWindow(parent) {
   win.setMenuBarVisibility(false);
   win.loadFile(path.join(__dirname, 'renderer', 'update.html'));
   win.once('ready-to-show', () => win.show());
-  win.on('closed', () => { if (updateWin === win) updateWin = null; });
+  win.on('closed', () => {
+    if (updateWin === win) updateWin = null;
+  });
 
   updateWin = win;
   return win;
@@ -955,7 +1127,11 @@ function applyLanguage(win) {
 // orphans — matched by comm + ppid 1 + the tag, never by name alone.
 function reapOrphanMonitors() {
   let pids = [];
-  try { pids = fs.readdirSync('/proc').filter((d) => /^\d+$/.test(d)); } catch (_) { return; }
+  try {
+    pids = fs.readdirSync('/proc').filter((d) => /^\d+$/.test(d));
+  } catch (_) {
+    return;
+  }
   for (const pid of pids) {
     try {
       if (fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim() !== 'gsettings') continue;
@@ -963,7 +1139,9 @@ function reapOrphanMonitors() {
       if (Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]) !== 1) continue;
       if (!fs.readFileSync(`/proc/${pid}/environ`, 'utf8').includes('TABDESK_MONITOR=1')) continue;
       process.kill(Number(pid), 'SIGTERM');
-    } catch (_) { /* raced away or unreadable — leave it */ }
+    } catch (_) {
+      /* raced away or unreadable — leave it */
+    }
   }
 }
 
@@ -985,7 +1163,9 @@ function watchDesktopTheme(win) {
       p.stdout.on('data', (buf) => {
         if (/gtk-theme|color-scheme|accent-color/.test(String(buf))) refresh();
       });
-      p.on('error', () => { /* gsettings missing; nativeTheme still works */ });
+      p.on('error', () => {
+        /* gsettings missing; nativeTheme still works */
+      });
       return p;
     } catch (_) {
       return null;
@@ -1019,9 +1199,9 @@ function watchDesktopTheme(win) {
 // getBoundingClientRect() hands the renderer.
 async function captureEmbedRegion(win, rect) {
   win.moveTop();
-  await new Promise((resolve) => setTimeout(resolve, 150));   // let it repaint
+  await new Promise((resolve) => setTimeout(resolve, 150)); // let it repaint
 
-  const content = win.getContentBounds();          // screen coords, DIP
+  const content = win.getContentBounds(); // screen coords, DIP
   const display = screen.getDisplayMatching(content);
   const scale = display.scaleFactor || 1;
   const sources = await desktopCapturer.getSources({
@@ -1031,14 +1211,22 @@ async function captureEmbedRegion(win, rect) {
       height: Math.round(display.size.height * scale),
     },
   });
-  const shot = (sources.find((s) => String(s.display_id) === String(display.id))
-                || sources[0] || {}).thumbnail;
+  const shot = (
+    sources.find((s) => String(s.display_id) === String(display.id)) ||
+    sources[0] ||
+    {}
+  ).thumbnail;
   if (!shot || shot.isEmpty()) return null;
-  return cropRegion(shot, {
-    ...rect,
-    x: content.x + rect.x - display.bounds.x,
-    y: content.y + rect.y - display.bounds.y,
-  }, display.size.width, display.size.height);
+  return cropRegion(
+    shot,
+    {
+      ...rect,
+      x: content.x + rect.x - display.bounds.x,
+      y: content.y + rect.y - display.bounds.y,
+    },
+    display.size.width,
+    display.size.height,
+  );
 }
 
 // Cut `rect` — DIP, relative to a `w`x`h` DIP area — out of a capture of that
@@ -1074,6 +1262,425 @@ if (!app.requestSingleInstanceLock()) {
 // monitors and skipping every other will-quit cleanup.
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => app.quit());
 
+function registerPortableAndSyncIpc(win) {
+  // ---- Portable state: export / import ----
+  // Parented to whoever asked, not always the main window: it opens from
+  // Settings now, and a modal owned by a window behind Settings would sit
+  // behind it too, blocking a window the user cannot see is blocked.
+  ipcMain.handle('portable:open', (event) => {
+    openPortableWindow(BrowserWindow.fromWebContents(event.sender) || win);
+    return true;
+  });
+  ipcMain.on('portable:close', (event) => {
+    const owner = BrowserWindow.fromWebContents(event.sender);
+    if (owner && !owner.isDestroyed()) owner.close();
+  });
+
+  ipcMain.handle('portable:scan', () => {
+    try {
+      return { ok: true, scan: runtimes.portable.scan() };
+    } catch (err) {
+      return { ok: false, error: String(err.message || err) };
+    }
+  });
+
+  ipcMain.handle('portable:export', async (event, slugs) => {
+    const owner = BrowserWindow.fromWebContents(event.sender);
+    const res = await dialog.showSaveDialog(owner, {
+      defaultPath: path.join(
+        app.getPath('documents') || os.homedir(),
+        runtimes.portable.suggestedName(),
+      ),
+      filters: [{ name: 'TabDesk bundle', extensions: ['tabdesk'] }],
+    });
+    if (res.canceled || !res.filePath) return { ok: false, canceled: true };
+    try {
+      const bundle = runtimes.portable.buildBundle({ slugs: Array.isArray(slugs) ? slugs : null });
+      const written = runtimes.portable.writeBundle(res.filePath, bundle);
+      const stats = runtimes.portable.countBundleStats(bundle);
+      return {
+        ok: true,
+        path: written.path,
+        bytes: written.bytes,
+        projects: stats.projects,
+        memoryFiles: stats.memoryFiles,
+        instructionFiles: stats.instructionFiles,
+      };
+    } catch (err) {
+      return { ok: false, error: String(err.message || err) };
+    }
+  });
+
+  // Parse a bundle and hand back its diff. The bundle itself stays here.
+  ipcMain.handle('portable:open-bundle', async (event) => {
+    const owner = BrowserWindow.fromWebContents(event.sender);
+    const res = await dialog.showOpenDialog(owner, {
+      properties: ['openFile'],
+      filters: [
+        { name: 'TabDesk bundle', extensions: ['tabdesk'] },
+        { name: 'All files', extensions: ['*'] },
+      ],
+    });
+    if (res.canceled || !res.filePaths.length) return { ok: false, canceled: true };
+    try {
+      const bundle = runtimes.portable.readBundle(res.filePaths[0]);
+      pendingBundles.set(event.sender.id, bundle);
+      return { ok: true, file: res.filePaths[0], plan: runtimes.portable.plan(bundle) };
+    } catch (err) {
+      pendingBundles.delete(event.sender.id);
+      return { ok: false, error: String(err.message || err) };
+    }
+  });
+
+  // ---- The same bundle, over the network ----
+  //
+  // These deliberately land in the same place a file-picked bundle does:
+  // pendingBundles + portable.plan(). The review step and everything after it
+  // is shared, so a bundle off a server can never take a shortcut past the
+  // screen that shows what it would overwrite.
+  const syncFail = (err) => ({
+    ok: false,
+    code: err.code || 'other',
+    detail: String(err.message || err),
+    missing: err.missing,
+  });
+
+  ipcMain.handle('sync:push-bundle', async (event, slugs) => {
+    try {
+      return await syncBundle.push(slugs);
+    } catch (err) {
+      return syncFail(err);
+    }
+  });
+
+  ipcMain.handle('sync:peers', async () => {
+    try {
+      return await syncBundle.peers();
+    } catch (err) {
+      return syncFail(err);
+    }
+  });
+
+  ipcMain.handle('sync:pull-bundle', async (event, deviceId) => {
+    try {
+      const bundle = await syncBundle.pull(deviceId);
+      pendingBundles.set(event.sender.id, bundle);
+      return { ok: true, plan: runtimes.portable.plan(bundle), source: 'remote' };
+    } catch (err) {
+      pendingBundles.delete(event.sender.id);
+      return syncFail(err);
+    }
+  });
+
+  // ---- Project files ----
+  //
+  // Push is the laptop's side; plan/pull is what the machine you come home to
+  // does. Nothing deletes: a remote manifest missing a file is reported, never
+  // acted on, because "bring me what is new" and "mirror this exactly" are
+  // different requests and only one of them was made.
+  ipcMain.handle('sync:files-list', async () => {
+    try {
+      return await syncFiles.list();
+    } catch (err) {
+      return syncFail(err);
+    }
+  });
+
+  ipcMain.handle('sync:files-push', async (event, { slug, root }) => {
+    try {
+      return await syncFiles.push(slug, root, syncConfig.fileOptions());
+    } catch (err) {
+      return syncFail(err);
+    }
+  });
+
+  ipcMain.handle('sync:files-plan', async (event, { slug, root }) => {
+    try {
+      return await syncFiles.plan(slug, root, syncConfig.fileOptions());
+    } catch (err) {
+      return syncFail(err);
+    }
+  });
+
+  ipcMain.handle('sync:files-pull', async (event, { slug, root }) => {
+    try {
+      const res = await syncFiles.pull(slug, root, syncConfig.fileOptions());
+      // Anything written means this directory now holds code from elsewhere.
+      // Mark it before returning, so a Run that follows is gated even if the
+      // renderer never gets the reply.
+      if (res.written > 0) res.trust = syncTrust.markReceived(root);
+      return res;
+    } catch (err) {
+      return syncFail(err);
+    }
+  });
+
+  // ---- Watching ----
+  syncWatch.setNotifier((payload) => {
+    if (!win.isDestroyed()) win.webContents.send('sync:event', payload);
+  });
+  app.on('will-quit', () => syncWatch.stopAll());
+
+  ipcMain.handle('sync:watch-start', (event, { slug, root }) => {
+    syncWatch.start(slug, root, syncConfig.fileOptions());
+    return { ok: true, watching: syncWatch.watching() };
+  });
+  ipcMain.handle('sync:watch-stop', (event, slug) => {
+    syncWatch.stop(slug);
+    return { ok: true, watching: syncWatch.watching() };
+  });
+  ipcMain.handle('sync:watching', () => ({ ok: true, watching: syncWatch.watching() }));
+
+  // ---- Receiving, on its own ----
+  //
+  // A pulled project lands in the projects folder under its slug, which is
+  // where the rail looks — so a project that appears on the server shows up
+  // as a tab without anyone naming a path for it.
+  const pullRoot = (slug) => path.join(rootDir(), slug);
+
+  function startPulling() {
+    if (!rootDir()) return { ok: false, watching: [] }; // nowhere to land yet
+    const slugs = syncConfig.all().pullProjects || [];
+    return syncPull.start(slugs, pullRoot, (payload) => {
+      if (!win.isDestroyed()) win.webContents.send('sync:event', payload);
+    });
+  }
+
+  ipcMain.handle('sync:pull-start', () => startPulling());
+  ipcMain.handle('sync:pull-stop', () => syncPull.stop());
+  ipcMain.handle('sync:pull-state', () => syncPull.state());
+  ipcMain.handle('sync:pull-now', async () => {
+    await syncPull.sweep();
+    return syncPull.state();
+  });
+  app.on('will-quit', () => syncPull.stop());
+
+  // Pick up where the last session left off: the setting persists, the loop
+  // and the live channel do not.
+  if ((syncConfig.all().pullProjects || []).length) startPulling();
+
+  // ---- The group key ----
+  //
+  // create() returns the recovery string, which is the only moment it exists
+  // in a form a person can keep. It is passed straight to the renderer to show
+  // and is not stored anywhere else.
+  ipcMain.handle('sync:key-state', () => ({
+    has: syncKeys.has(),
+    available: syncKeys.available(),
+    fingerprint: syncKeys.has()
+      ? (() => {
+          try {
+            return syncKeys.fingerprint();
+          } catch (_) {
+            return null;
+          }
+        })()
+      : null,
+  }));
+  ipcMain.handle('sync:key-create', () => {
+    try {
+      return syncKeys.create();
+    } catch (err) {
+      return { ok: false, code: err.code || 'other' };
+    }
+  });
+  ipcMain.handle('sync:key-recovery', () => {
+    try {
+      return { ok: true, recovery: syncKeys.recovery() };
+    } catch (err) {
+      return { ok: false, code: err.code || 'other' };
+    }
+  });
+  ipcMain.handle('sync:key-adopt', (event, recoveryString) => {
+    try {
+      return syncKeys.adopt(syncKeys.fromRecovery(recoveryString));
+    } catch (err) {
+      return { ok: false, code: err.code || 'other' };
+    }
+  });
+
+  // ---- Pairing ----
+  //
+  // The invite is a bearer secret with a short life. It is generated on
+  // request and never stored: there is nothing to leak later because nothing
+  // is kept.
+  ipcMain.handle('sync:invite-create', (event, options) => {
+    try {
+      return syncInvite.create(options || {});
+    } catch (err) {
+      return { ok: false, code: err.code || 'other', missing: err.missing };
+    }
+  });
+  ipcMain.handle('sync:invite-preview', (event, str) => {
+    try {
+      return syncInvite.preview(str);
+    } catch (err) {
+      return { ok: false, code: err.code || 'other', expiredAt: err.expiredAt };
+    }
+  });
+  ipcMain.handle('sync:invite-accept', (event, str) => {
+    try {
+      return syncInvite.accept(str, app.getPath('userData'));
+    } catch (err) {
+      return { ok: false, code: err.code || 'other' };
+    }
+  });
+
+  // ---- Remote format ----
+  ipcMain.handle('sync:remote-state', async () => {
+    try {
+      return await syncFiles.remoteState();
+    } catch (err) {
+      return syncFail(err);
+    }
+  });
+  ipcMain.handle('sync:migrate', async () => {
+    // The caller does not name paths: main knows where projects live, and the
+    // set to re-upload is exactly the set this machine is configured to push.
+    const roots = (syncConfig.all().pushProjects || []).map((root) => ({
+      root,
+      slug: path.basename(root),
+    }));
+    try {
+      return await syncFiles.migrate(roots);
+    } catch (err) {
+      return syncFail(err);
+    }
+  });
+  ipcMain.handle('sync:drop-legacy', async () => {
+    try {
+      return await syncFiles.dropLegacy();
+    } catch (err) {
+      return syncFail(err);
+    }
+  });
+
+  // ---- Trust ----
+  ipcMain.handle('sync:trust-state', (event, projectPath) => syncTrust.stateOf(projectPath));
+  ipcMain.handle('sync:trust-grant', (event, projectPath) => syncTrust.grant(projectPath));
+  ipcMain.handle('sync:trust-revoke', (event, projectPath) => syncTrust.revoke(projectPath));
+
+  // Whether the sync tab should offer itself at all.
+  ipcMain.handle('sync:ready', () => {
+    const missing = syncConfig.missingFields();
+    const cfg = syncConfig.all();
+    return {
+      ok: missing.length === 0 && Boolean(cfg.hostKey),
+      missing,
+      pinned: Boolean(cfg.hostKey),
+    };
+  });
+
+  // Re-diff the bundle that's already open — the plan goes stale the moment an
+  // import writes anything.
+  ipcMain.handle('portable:replan', (event) => {
+    const bundle = pendingBundles.get(event.sender.id);
+    if (!bundle) return { ok: false, error: 'no bundle open' };
+    try {
+      return { ok: true, plan: runtimes.portable.plan(bundle) };
+    } catch (err) {
+      return { ok: false, error: String(err.message || err) };
+    }
+  });
+
+  ipcMain.handle('portable:apply', (event, options) => {
+    const bundle = pendingBundles.get(event.sender.id);
+    if (!bundle) return { ok: false, error: 'no bundle open' };
+    let result;
+    try {
+      result = runtimes.portable.apply(bundle, options || {});
+    } catch (err) {
+      return { ok: false, error: String(err.message || err) };
+    }
+    if (!result.ok) return result;
+
+    // An import can change theme, language, default runtime, and launch choices
+    // out from under the main window — re-push rather than leave stale state.
+    if (result.prefsChanged.includes('theme')) applyTheme(win);
+    if (result.prefsChanged.includes('language')) applyLanguage(win);
+    notifyPortableImported(win, result);
+    return result;
+  });
+
+  // ---- Settings ----
+  ipcMain.handle('settings:open', () => {
+    openSettingsWindow(win);
+    return true;
+  });
+  ipcMain.on('settings:close', (event) => {
+    const owner = BrowserWindow.fromWebContents(event.sender);
+    if (owner && !owner.isDestroyed()) owner.close();
+  });
+
+  // ---- Sync: the remote, and proving we can reach it ----
+  //
+  // Nothing here moves a file yet. It configures where the sync will point and
+  // establishes that the server on the other end is the one we think it is.
+  ipcMain.handle('sync:config', () => syncConfig.forRenderer());
+  ipcMain.handle('sync:save', (event, patch) => {
+    try {
+      return { ok: true, config: syncConfig.save(patch || {}) };
+    } catch (err) {
+      // The only failure that reaches here is a missing desktop keyring, which
+      // is worth naming: safeStorage would otherwise "work" while encrypting
+      // with a key anyone can derive.
+      return { ok: false, code: String(err.message || err) };
+    }
+  });
+
+  // Read the host key without sending a credential. The renderer shows the
+  // fingerprint; only an explicit sync:pin makes it trusted.
+  ipcMain.handle('sync:probe', async (event, patch) => {
+    const cfg = { ...syncConfig.forConnect(), ...(patch || {}) };
+    if (!cfg.host) return { ok: false, code: 'host' };
+    try {
+      const key = await syncTransport.probe(cfg);
+      const known = syncConfig.all().hostKey;
+      return {
+        ok: true,
+        hostKey: key,
+        // Distinguishing these three in main keeps the renderer from having to
+        // reason about trust at all: it renders what it is told.
+        state: !known ? 'new' : known.sha256 === key.sha256 ? 'known' : 'changed',
+        known: known || null,
+      };
+    } catch (err) {
+      return { ok: false, code: err.code || 'other', detail: String(err.message || err) };
+    }
+  });
+
+  ipcMain.handle('sync:pin', (event, hostKey) => syncConfig.pinHostKey(hostKey));
+
+  ipcMain.handle('sync:test', async () => {
+    const missing = syncConfig.missingFields();
+    if (missing.length) return { ok: false, code: 'incomplete', missing };
+    try {
+      return await syncTransport.test(syncConfig.forConnect());
+    } catch (err) {
+      return {
+        ok: false,
+        code: err.code || 'other',
+        detail: String(err.message || err),
+        expected: err.expected,
+        got: err.got,
+      };
+    }
+  });
+
+  // The key file is chosen through main's dialog rather than typed: the
+  // renderer never gets to name a path the main process will later read.
+  ipcMain.handle('sync:pick-key', async (event) => {
+    const owner = BrowserWindow.fromWebContents(event.sender);
+    const res = await dialog.showOpenDialog(owner, {
+      title: 'Private key',
+      defaultPath: path.join(os.homedir(), '.ssh'),
+      properties: ['openFile', 'showHiddenFiles'],
+    });
+    if (res.canceled || !res.filePaths.length) return null;
+    return res.filePaths[0];
+  });
+}
+
 app.whenReady().then(async () => {
   // Resolve before the first window so it opens in the right colours.
   activeTheme = await theme.resolve(settings.get('theme'), settings.get('glow') !== false);
@@ -1095,12 +1702,12 @@ app.whenReady().then(async () => {
       // legacy adoption both land here. `configured` false is what sends the
       // renderer to the first-run screen instead of an empty rail.
       projectsRoot: { path: rootDir(), configured: projectsRoot.configured() },
-      model: { global: model.globalDefault('claude') },
-      autonomy: { global: autonomy.globalDefault('droid') },
-      agents: { list: agents.list(), byProject: agents.allFor(), fallback: agents.DEFAULT_ID },
+      runtimes: runtimeBridge.bootSnapshot(),
       demoStartCmd: DEMO_START_CMD,
     };
   });
+
+  registerRuntimeBridgeIpc();
 
   // ---- The projects folder itself ----
   //
@@ -1144,43 +1751,6 @@ app.whenReady().then(async () => {
       rootChoicePending = false;
     }
   });
-
-  // ---- Claude model, per project ----
-  // The picker asks per agent: what it can offer, and what "Default" means to
-  // that CLI right now.
-  ipcMain.handle('model:list', async (event, agent) => ({
-    list: await model.list(agent),
-    global: model.globalDefault(agent),
-  }));
-  ipcMain.handle('model:global', (event, agent) => model.globalDefault(agent));
-  ipcMain.handle('model:get', (event, { path: projectPath, agent }) => model.getFor(projectPath, agent));
-  ipcMain.handle('model:set', (event, { path: projectPath, agent, id }) => model.setFor(projectPath, agent, id));
-
-  // How hard that agent thinks — the same three questions, for the CLIs that
-  // have a reasoning-effort setting at all.
-  ipcMain.handle('effort:list', (event, agent) => ({
-    list: effort.list(agent),
-    global: effort.globalDefault(agent),
-  }));
-  ipcMain.handle('effort:get', (event, { path: projectPath, agent }) => effort.getFor(projectPath, agent));
-  ipcMain.handle('effort:set', (event, { path: projectPath, agent, id }) => effort.setFor(projectPath, agent, id));
-  // How freely a Droid tab acts on its own — Droid-only, same three questions.
-  ipcMain.handle('autonomy:list', (event, agent) => ({ list: autonomy.list(agent), global: autonomy.globalDefault(agent) }));
-  ipcMain.handle('autonomy:get', (event, { path: projectPath, agent }) => autonomy.getFor(projectPath, agent));
-  ipcMain.handle('autonomy:set', (event, { path: projectPath, agent, id }) => autonomy.setFor(projectPath, agent, id));
-
-  // ---- Which CLI a project starts (Claude Code, another agent, plain shell) ----
-  // The list is re-read rather than cached in the renderer: an agent installed
-  // while TabDesk runs should turn up the next time the menu opens.
-  ipcMain.handle('agents:list', () => agents.list());
-  ipcMain.handle('agents:get', (event, projectPath) => agents.getFor(projectPath));
-  ipcMain.handle('agents:set', (event, { path: projectPath, id }) => agents.setFor(projectPath, id));
-
-  // What "Default" resolves to can change under us (an editor, `claude config`).
-  const unwatchModel = model.watchGlobal((id) => {
-    if (!win.isDestroyed()) win.webContents.send('model:global-changed', id);
-  });
-  app.on('will-quit', unwatchModel);
 
   // Copying a pairing string to the clipboard. Goes through main rather than
   // navigator.clipboard: these windows are file:// pages, where the async
@@ -1248,13 +1818,29 @@ app.whenReady().then(async () => {
   // kept out of file sync for exactly this reason (sync/manifest.js), but the
   // rest of the tree is still material the agent will read and act on, so the
   // same question is asked here as before Run and Preview.
-  ipcMain.on('embed:create', async (event, { id, cwd, startCmd, agent, session, name }) => {
+  ipcMain.on('embed:create', async (event, intent = {}) => {
+    const { id, cwd, session, name } = intent;
     const incomingSession = validTabSession(session);
-    const wrapped = wrapStartCmd(startCmd, cwd, agent, session);
+    const launch = resolveTerminalLaunch(intent);
+    if (!launch || !launch.ok) {
+      sendTerminalDeclined(event.sender, id, incomingSession);
+      return;
+    }
+    const wrapped = wrapLaunch(launch, cwd);
+    const storedRuntime = launch.runtimeId === null ? 'shell' : launch.runtimeId;
     const pending = beginPendingStart(
-      'embed', event.sender, id, incomingSession || wrapped.session, wrapped.session);
+      'embed',
+      event.sender,
+      id,
+      incomingSession || wrapped.session,
+      wrapped.session,
+    );
     if (pending.predecessorStart) {
-      try { await pending.predecessorStart; } catch (_) { /* replacement owns cleanup */ }
+      try {
+        await pending.predecessorStart;
+      } catch (_) {
+        /* replacement owns cleanup */
+      }
       if (!pendingStartCurrent(pending)) return;
     }
     if (cwd) {
@@ -1267,9 +1853,16 @@ app.whenReady().then(async () => {
       }
     }
     if (pending.ownership?.session) {
-      const owned = await sessionOwnership.rememberCurrent({
-        session: pending.ownership.session, cwd, agent, name,
-      }, () => pendingStartCurrent(pending));
+      const owned = await sessionOwnership.rememberCurrent(
+        {
+          session: pending.ownership.session,
+          cwd,
+          agent: storedRuntime,
+          runtimeId: launch.runtimeId,
+          name,
+        },
+        () => pendingStartCurrent(pending),
+      );
       if (!pendingStartCurrent(pending)) return;
       if (!owned) {
         finishPendingStart(pending);
@@ -1279,14 +1872,21 @@ app.whenReady().then(async () => {
       markPendingSessionDurable(pending);
     }
     try {
-      pending.resourceStart = Promise.resolve(termEmbed.create(id, {
-        cwd,
-        startCmd: wrapped.cmd,
-      }));
+      pending.resourceStart = Promise.resolve(
+        termEmbed.create(id, {
+          cwd,
+          startCmd: wrapped.cmd,
+          env: wrapped.env,
+        }),
+      );
       await pending.resourceStart;
     } catch (_) {
       if (!finishPendingStart(pending)) return;
-      try { termEmbed.kill(id); } catch (_) { /* partial resource is best effort */ }
+      try {
+        termEmbed.kill(id);
+      } catch (_) {
+        /* partial resource is best effort */
+      }
       sendTerminalDeclined(event.sender, id, failPendingStart(pending));
       return;
     }
@@ -1300,8 +1900,7 @@ app.whenReady().then(async () => {
   // Dropped file paths, already quoted by the renderer. invoke rather than send:
   // the drop is silent when the terminal can't take it (focus went elsewhere,
   // window still starting), and the renderer says so rather than looking broken.
-  ipcMain.handle('embed:insert', (event, { id, text }) =>
-    termEmbed.insert(id, String(text || '')));
+  ipcMain.handle('embed:insert', (event, { id, text }) => termEmbed.insert(id, String(text || '')));
   ipcMain.on('embed:kill', (event, { id }) => {
     cancelPendingStart('embed', event.sender, id);
     termEmbed.kill(id);
@@ -1318,25 +1917,48 @@ app.whenReady().then(async () => {
   // `basePromised` is the renderer saying an unstarted tab will compute that
   // plain name for itself when it starts — only it knows its tabs, only we
   // know the name they resolve to.
-  async function allocateSession({ cwd, agent, name, basePromised }) {
-    if (typeof cwd !== 'string' || !cwd || typeof agent !== 'string' || !agent) return null;
+  async function allocateSession({ cwd, runtimeId, agent, name, basePromised }) {
+    if (typeof cwd !== 'string' || !cwd) return null;
+    const rawRuntime = runtimeId !== undefined ? runtimeId : agent;
+    if (rawRuntime === undefined) return null;
+    const normalized = normalizeRuntimeInput(rawRuntime);
+    if (normalized === undefined) return null;
+    const prefix = normalized === null ? 'shell' : normalized;
+    if (!SAFE_RUNTIME_PREFIX.test(prefix)) return null;
     const operation = { deadline: Date.now() + RESTORE_TIMEOUT_MS };
     const taken = await liveSessions(operation);
     if (!taken || Date.now() >= operation.deadline) return null;
-    const base = `td-${agent}-${slugFor(cwd)}`;
+    const base = `td-${prefix}-${slugFor(cwd)}`;
     const label = name || path.basename(cwd);
     if (!basePromised && !taken.has(base)) {
       const owned = await sessionOwnership.rememberCurrent(
-        { session: base, cwd, agent, name: label }, undefined, operation);
+        {
+          session: base,
+          cwd,
+          agent: prefix,
+          runtimeId: normalized,
+          name: label,
+        },
+        undefined,
+        operation,
+      );
       if (!owned) return null;
       return { session: base, suffix: 0 };
     }
     let suffix = 2;
     while (taken.has(`${base}-${suffix}`)) suffix++;
     const session = `${base}-${suffix}`;
-    const owned = await sessionOwnership.rememberCurrent({
-      session, cwd, agent, name: `${label} ·${suffix}`,
-    }, undefined, operation);
+    const owned = await sessionOwnership.rememberCurrent(
+      {
+        session,
+        cwd,
+        agent: prefix,
+        runtimeId: normalized,
+        name: `${label} ·${suffix}`,
+      },
+      undefined,
+      operation,
+    );
     if (!owned) return null;
     return { session, suffix };
   }
@@ -1349,7 +1971,10 @@ app.whenReady().then(async () => {
   let allocations = Promise.resolve();
   ipcMain.handle('tabs:allocate', (event, args) => {
     const next = allocations.then(() => allocateSession(args || {}));
-    allocations = next.then(() => {}, () => {});
+    allocations = next.then(
+      () => {},
+      () => {},
+    );
     return next;
   });
 
@@ -1384,7 +2009,11 @@ app.whenReady().then(async () => {
     } catch (_) {
       return null;
     } finally {
-      try { directory?.closeSync(); } catch (_) { /* already closed */ }
+      try {
+        directory?.closeSync();
+      } catch (_) {
+        /* already closed */
+      }
     }
   };
   const projectSpellings = () => {
@@ -1396,9 +2025,15 @@ app.whenReady().then(async () => {
     try {
       for (const name of names) {
         const full = path.join(base, name);
-        try { out.push({ path: full, real: fs.realpathSync(full) }); } catch (_) { /* dead link */ }
+        try {
+          out.push({ path: full, real: fs.realpathSync(full) });
+        } catch (_) {
+          /* dead link */
+        }
       }
-    } catch (_) { /* no projects dir — nothing to map against */ }
+    } catch (_) {
+      /* no projects dir — nothing to map against */
+    }
     return out;
   };
 
@@ -1421,24 +2056,32 @@ app.whenReady().then(async () => {
     // computes for itself; anything numbered belongs to an extra tab and must
     // not take the project's place in the rail (it would lose its number and
     // leave the base name unused).
-    const primary = (rec) => agents.list().some(
-      (a) => rec.session === `td-${a.id}-${slugFor(rec.cwd)}`);
+    const knownPrefixes = [...runtimeBridge.bootSnapshot().catalog.map((d) => d.id), 'shell'];
+    const primary = (rec) =>
+      knownPrefixes.some((prefix) => rec.session === `td-${prefix}-${slugFor(rec.cwd)}`);
     const done = async (keep, orphans) => {
       try {
-        const surviving = [
-          ...keep,
-          ...orphans.sort((a, b) => a.session.localeCompare(b.session)),
-        ];
+        const surviving = [...keep, ...orphans.sort((a, b) => a.session.localeCompare(b.session))];
         const restored = await sessionOwnership.restore(surviving, {
           persistedSessions: claimed,
           operation,
         });
-        const titles = await lookupRestoredCodexTitles(restored);
+        const titles = await lookupRestoredTitles(restored);
         return restored.map((record) => {
-          const title = titles.get(record.agentSession);
+          const rt =
+            record.runtimeId !== undefined
+              ? record.runtimeId
+              : runtimeIdForSessionName(record.session);
+          const title =
+            rt && record.agentSession ? titles.get(`${rt}|${record.agentSession}`) : null;
           const named = title && title !== record.name ? { ...record, name: title } : record;
           if (named !== record) rememberTab(named);
-          return { ...named, primary: primary(named), createdAt: createdBySession.get(named.session) };
+          return {
+            ...named,
+            runtimeId: rt,
+            primary: primary(named),
+            createdAt: createdBySession.get(named.session),
+          };
         });
       } catch (_) {
         projectFiles.replaceAdmissions('restored', []);
@@ -1486,22 +2129,35 @@ app.whenReady().then(async () => {
     }
   });
 
-  // What the project's overview lists under "earlier": the conversations the
-  // installed agents can still resume, read out of their own stores. Nothing
-  // is asked of an agent that isn't installed, so an uninstalled codex costs
-  // no walk of its rollout directory.
-  ipcMain.handle('sessions:previous', (event, cwd) => listPreviousSessions(cwd));
-
   ipcMain.handle('term:scrollback', (event, args) => readSessionScrollback(args));
 
-  // Quiet, but finished or waiting for an answer? Only the screen knows — see
-  // asking.js. Asked once, when a session falls silent, and the verdict is all
-  // that comes back: the pane text stays here.
-  ipcMain.handle('session:asking', (event, { session } = {}) => new Promise((resolve) => {
-    if (typeof session !== 'string' || !/^td-[A-Za-z0-9_-]+$/.test(session)) return resolve(false);
-    execFile('tmux', ['capture-pane', '-p', '-t', '=' + session + ':'], { maxBuffer: 1024 * 1024 },
-      (err, stdout) => resolve(!err && asking.isAsking(stdout)));
-  }));
+  // Quiet, but finished or waiting for an answer? Delegate to AgentRuntimes.classifyScreen
+  // using the session's resolved Agent Runtime. The pane text stays in main.
+  ipcMain.handle(
+    'session:asking',
+    (_event, { session, runtimeId } = {}) =>
+      new Promise((resolve) => {
+        if (typeof session !== 'string' || !/^td-[A-Za-z0-9_-]+$/.test(session))
+          return resolve(false);
+        const resolvedRuntime =
+          runtimeId !== undefined
+            ? normalizeRuntimeInput(runtimeId)
+            : runtimeIdForSessionName(session);
+        execFile(
+          'tmux',
+          ['capture-pane', '-p', '-t', '=' + session + ':'],
+          { maxBuffer: 1024 * 1024 },
+          (err, stdout) => {
+            if (err) return resolve(false);
+            const verdict = runtimes.classifyScreen({
+              runtimeId: resolvedRuntime ?? null,
+              screen: String(stdout || ''),
+            });
+            resolve(Boolean(verdict && verdict.asking));
+          },
+        );
+      }),
+  );
 
   ipcMain.on('tabs:release', (event, { session }) => {
     const validSession = validTabSession(session);
@@ -1558,7 +2214,9 @@ app.whenReady().then(async () => {
       const ref = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
       if (ref) return ref[1];
       if (/^[0-9a-f]{7,40}$/i.test(head)) return head.slice(0, 7);
-    } catch (_) { /* not a checkout at this exact directory */ }
+    } catch (_) {
+      /* not a checkout at this exact directory */
+    }
     return null;
   };
   const branchOf = (cwd) => {
@@ -1627,7 +2285,7 @@ app.whenReady().then(async () => {
     return repositories.sort((left, right) => left.name.localeCompare(right.name));
   }
 
-  async function describeProjectRows(rows) {
+  async function describeProjectRows(rows, snap) {
     let next = 0;
     async function worker() {
       for (;;) {
@@ -1639,7 +2297,7 @@ app.whenReady().then(async () => {
         row.worktrees = worktrees.map((worktree) => ({
           ...worktree,
           branch: branchOf(worktree.path),
-          model: model.getFor(worktree.path, agents.getFor(worktree.path)),
+          model: projectBadgeModel(worktree.path, snap),
         }));
         row.repositories = row.root ? [] : nestedRepositories(row.path);
       }
@@ -1650,10 +2308,15 @@ app.whenReady().then(async () => {
   async function listProjects(identity) {
     try {
       const closed = new Set(closedProjects());
+      const snap = runtimeBridge.bootSnapshot();
       const root = {
-        name: path.basename(identity.base), path: identity.base, root: true,
-        model: model.getFor(identity.base, agents.getFor(identity.base)),
-        closed: false, worktrees: [], repositories: [],
+        name: path.basename(identity.base),
+        path: identity.base,
+        root: true,
+        model: projectBadgeModel(identity.base, snap),
+        closed: false,
+        worktrees: [],
+        repositories: [],
       };
       // stat rather than the Dirent: a symlinked project is still a project
       // (isDirectory() is false for the link itself), and dot-dirs (.git,
@@ -1664,23 +2327,31 @@ app.whenReady().then(async () => {
         .map((name) => {
           const full = path.join(identity.base, name);
           let st;
-          try { st = fs.statSync(full); } catch (_) { return null; } // dead link
+          try {
+            st = fs.statSync(full);
+          } catch (_) {
+            return null;
+          } // dead link
           if (!st.isDirectory()) return null;
           return {
-            name, path: full, mtime: st.mtimeMs,
-            model: model.getFor(full, agents.getFor(full)), closed: closed.has(full),
-            worktrees: [], repositories: [],
+            name,
+            path: full,
+            mtime: st.mtimeMs,
+            model: projectBadgeModel(full, snap),
+            closed: closed.has(full),
+            worktrees: [],
+            repositories: [],
           };
         })
         .filter(Boolean);
       const rows = recentProjects.order([root, ...dirs], settings.get('recentProjects'));
       if (projectsRootIdentity()?.key !== identity.key) return [];
-      await describeProjectRows(rows);
+      await describeProjectRows(rows, snap);
       if (projectsRootIdentity()?.key !== identity.key) return [];
-      projectFiles.replaceAdmissions('configured', rows.flatMap((row) => [
-        row.path,
-        ...row.repositories.map((repository) => repository.path),
-      ]));
+      projectFiles.replaceAdmissions(
+        'configured',
+        rows.flatMap((row) => [row.path, ...row.repositories.map((repository) => repository.path)]),
+      );
       return rows;
     } catch (_) {
       if (projectsRootIdentity()?.key === identity.key) {
@@ -1742,11 +2413,12 @@ app.whenReady().then(async () => {
     const dir = res.filePaths[0];
     const admitted = await projectFiles.admitSelection(dir, 'picker');
     if (!admitted.ok) return null;
+    const snap = runtimeBridge.bootSnapshot();
     return {
       name: path.basename(dir),
       path: admitted.selectedPath,
       projectPath: admitted.projectPath,
-      model: model.getFor(admitted.selectedPath, agents.getFor(admitted.selectedPath)),
+      model: projectBadgeModel(admitted.selectedPath, snap),
     };
   });
 
@@ -1767,369 +2439,42 @@ app.whenReady().then(async () => {
     state.active += 1;
     return Promise.resolve()
       .then(operation)
-      .finally(() => { state.active = Math.max(0, state.active - 1); });
+      .finally(() => {
+        state.active = Math.max(0, state.active - 1);
+      });
   }
 
   ipcMain.handle('project-files:open', (event, projectPath) =>
-    runProjectFileRequest(event, () => projectFiles.openProject(projectPath)));
+    runProjectFileRequest(event, () => projectFiles.openProject(projectPath)),
+  );
   ipcMain.handle('project-files:list', (event, args) =>
-    runProjectFileRequest(event, () => projectFiles.list(args)));
+    runProjectFileRequest(event, () => projectFiles.list(args)),
+  );
   ipcMain.handle('project-files:read', (event, args) =>
-    runProjectFileRequest(event, () => projectFiles.read(args)));
+    runProjectFileRequest(event, () => projectFiles.read(args)),
+  );
   ipcMain.handle('project-files:write', (event, args) =>
-    runProjectFileRequest(event, () => projectFiles.write(args)));
+    runProjectFileRequest(event, () => projectFiles.write(args)),
+  );
   ipcMain.handle('project-files:watch', (event, args) =>
-    runProjectFileRequest(event, () => projectFiles.watch(event.sender.id, args, (change) => {
-      if (!event.sender.isDestroyed()) event.sender.send('project-files:changed', change);
-    })));
+    runProjectFileRequest(event, () =>
+      projectFiles.watch(event.sender.id, args, (change) => {
+        if (!event.sender.isDestroyed()) event.sender.send('project-files:changed', change);
+      }),
+    ),
+  );
   ipcMain.handle('project-files:unwatch', (event) => {
     projectFiles.unwatch(event.sender.id);
     return { ok: true };
   });
 
-  // ---- Portable state: export / import ----
-  // Parented to whoever asked, not always the main window: it opens from
-  // Settings now, and a modal owned by a window behind Settings would sit
-  // behind it too, blocking a window the user cannot see is blocked.
-  ipcMain.handle('portable:open', (event) => {
-    openPortableWindow(BrowserWindow.fromWebContents(event.sender) || win);
-    return true;
-  });
-  ipcMain.on('portable:close', (event) => {
-    const owner = BrowserWindow.fromWebContents(event.sender);
-    if (owner && !owner.isDestroyed()) owner.close();
-  });
-
-  ipcMain.handle('portable:scan', () => {
-    try { return { ok: true, scan: runtimes.portable.scan() }; }
-    catch (err) { return { ok: false, error: String(err.message || err) }; }
-  });
-
-  ipcMain.handle('portable:export', async (event, slugs) => {
-    const owner = BrowserWindow.fromWebContents(event.sender);
-    const res = await dialog.showSaveDialog(owner, {
-      defaultPath: path.join(app.getPath('documents') || os.homedir(), runtimes.portable.suggestedName()),
-      filters: [{ name: 'TabDesk bundle', extensions: ['tabdesk'] }],
-    });
-    if (res.canceled || !res.filePath) return { ok: false, canceled: true };
-    try {
-      const bundle = runtimes.portable.buildBundle({ slugs: Array.isArray(slugs) ? slugs : null });
-      const written = runtimes.portable.writeBundle(res.filePath, bundle);
-      const stats = runtimes.portable.countBundleStats(bundle);
-      return {
-        ok: true,
-        path: written.path,
-        bytes: written.bytes,
-        projects: stats.projects,
-        memoryFiles: stats.memoryFiles,
-        instructionFiles: stats.instructionFiles,
-      };
-    } catch (err) {
-      return { ok: false, error: String(err.message || err) };
-    }
-  });
-
-  // Parse a bundle and hand back its diff. The bundle itself stays here.
-  ipcMain.handle('portable:open-bundle', async (event) => {
-    const owner = BrowserWindow.fromWebContents(event.sender);
-    const res = await dialog.showOpenDialog(owner, {
-      properties: ['openFile'],
-      filters: [
-        { name: 'TabDesk bundle', extensions: ['tabdesk'] },
-        { name: 'All files', extensions: ['*'] },
-      ],
-    });
-    if (res.canceled || !res.filePaths.length) return { ok: false, canceled: true };
-    try {
-      const bundle = runtimes.portable.readBundle(res.filePaths[0]);
-      pendingBundles.set(event.sender.id, bundle);
-      return { ok: true, file: res.filePaths[0], plan: runtimes.portable.plan(bundle) };
-    } catch (err) {
-      pendingBundles.delete(event.sender.id);
-      return { ok: false, error: String(err.message || err) };
-    }
-  });
-
-  // ---- The same bundle, over the network ----
-  //
-  // These deliberately land in the same place a file-picked bundle does:
-  // pendingBundles + portable.plan(). The review step and everything after it
-  // is shared, so a bundle off a server can never take a shortcut past the
-  // screen that shows what it would overwrite.
-  const syncFail = (err) => ({
-    ok: false,
-    code: err.code || 'other',
-    detail: String(err.message || err),
-    missing: err.missing,
-  });
-
-  ipcMain.handle('sync:push-bundle', async (event, slugs) => {
-    try { return await syncBundle.push(slugs); }
-    catch (err) { return syncFail(err); }
-  });
-
-  ipcMain.handle('sync:peers', async () => {
-    try { return await syncBundle.peers(); }
-    catch (err) { return syncFail(err); }
-  });
-
-  ipcMain.handle('sync:pull-bundle', async (event, deviceId) => {
-    try {
-      const bundle = await syncBundle.pull(deviceId);
-      pendingBundles.set(event.sender.id, bundle);
-      return { ok: true, plan: runtimes.portable.plan(bundle), source: 'remote' };
-    } catch (err) {
-      pendingBundles.delete(event.sender.id);
-      return syncFail(err);
-    }
-  });
-
-  // ---- Project files ----
-  //
-  // Push is the laptop's side; plan/pull is what the machine you come home to
-  // does. Nothing deletes: a remote manifest missing a file is reported, never
-  // acted on, because "bring me what is new" and "mirror this exactly" are
-  // different requests and only one of them was made.
-  ipcMain.handle('sync:files-list', async () => {
-    try { return await syncFiles.list(); }
-    catch (err) { return syncFail(err); }
-  });
-
-  ipcMain.handle('sync:files-push', async (event, { slug, root }) => {
-    try { return await syncFiles.push(slug, root, syncConfig.fileOptions()); }
-    catch (err) { return syncFail(err); }
-  });
-
-  ipcMain.handle('sync:files-plan', async (event, { slug, root }) => {
-    try { return await syncFiles.plan(slug, root, syncConfig.fileOptions()); }
-    catch (err) { return syncFail(err); }
-  });
-
-  ipcMain.handle('sync:files-pull', async (event, { slug, root }) => {
-    try {
-      const res = await syncFiles.pull(slug, root, syncConfig.fileOptions());
-      // Anything written means this directory now holds code from elsewhere.
-      // Mark it before returning, so a Run that follows is gated even if the
-      // renderer never gets the reply.
-      if (res.written > 0) res.trust = syncTrust.markReceived(root);
-      return res;
-    } catch (err) { return syncFail(err); }
-  });
-
-  // ---- Watching ----
-  syncWatch.setNotifier((payload) => {
-    if (!win.isDestroyed()) win.webContents.send('sync:event', payload);
-  });
-  app.on('will-quit', () => syncWatch.stopAll());
-
-  ipcMain.handle('sync:watch-start', (event, { slug, root }) => {
-    syncWatch.start(slug, root, syncConfig.fileOptions());
-    return { ok: true, watching: syncWatch.watching() };
-  });
-  ipcMain.handle('sync:watch-stop', (event, slug) => {
-    syncWatch.stop(slug);
-    return { ok: true, watching: syncWatch.watching() };
-  });
-  ipcMain.handle('sync:watching', () => ({ ok: true, watching: syncWatch.watching() }));
-
-  // ---- Receiving, on its own ----
-  //
-  // A pulled project lands in the projects folder under its slug, which is
-  // where the rail looks — so a project that appears on the server shows up
-  // as a tab without anyone naming a path for it.
-  const pullRoot = (slug) => path.join(rootDir(), slug);
-
-  function startPulling() {
-    if (!rootDir()) return { ok: false, watching: [] };  // nowhere to land yet
-    const slugs = syncConfig.all().pullProjects || [];
-    return syncPull.start(slugs, pullRoot, (payload) => {
-      if (!win.isDestroyed()) win.webContents.send('sync:event', payload);
-    });
-  }
-
-  ipcMain.handle('sync:pull-start', () => startPulling());
-  ipcMain.handle('sync:pull-stop', () => syncPull.stop());
-  ipcMain.handle('sync:pull-state', () => syncPull.state());
-  ipcMain.handle('sync:pull-now', async () => { await syncPull.sweep(); return syncPull.state(); });
-  app.on('will-quit', () => syncPull.stop());
-
-  // Pick up where the last session left off: the setting persists, the loop
-  // and the live channel do not.
-  if ((syncConfig.all().pullProjects || []).length) startPulling();
-
-  // ---- The group key ----
-  //
-  // create() returns the recovery string, which is the only moment it exists
-  // in a form a person can keep. It is passed straight to the renderer to show
-  // and is not stored anywhere else.
-  ipcMain.handle('sync:key-state', () => ({
-    has: syncKeys.has(),
-    available: syncKeys.available(),
-    fingerprint: syncKeys.has() ? (() => { try { return syncKeys.fingerprint(); } catch (_) { return null; } })() : null,
-  }));
-  ipcMain.handle('sync:key-create', () => {
-    try { return syncKeys.create(); }
-    catch (err) { return { ok: false, code: err.code || 'other' }; }
-  });
-  ipcMain.handle('sync:key-recovery', () => {
-    try { return { ok: true, recovery: syncKeys.recovery() }; }
-    catch (err) { return { ok: false, code: err.code || 'other' }; }
-  });
-  ipcMain.handle('sync:key-adopt', (event, recoveryString) => {
-    try { return syncKeys.adopt(syncKeys.fromRecovery(recoveryString)); }
-    catch (err) { return { ok: false, code: err.code || 'other' }; }
-  });
-
-  // ---- Pairing ----
-  //
-  // The invite is a bearer secret with a short life. It is generated on
-  // request and never stored: there is nothing to leak later because nothing
-  // is kept.
-  ipcMain.handle('sync:invite-create', (event, options) => {
-    try { return syncInvite.create(options || {}); }
-    catch (err) { return { ok: false, code: err.code || 'other', missing: err.missing }; }
-  });
-  ipcMain.handle('sync:invite-preview', (event, str) => {
-    try { return syncInvite.preview(str); }
-    catch (err) { return { ok: false, code: err.code || 'other', expiredAt: err.expiredAt }; }
-  });
-  ipcMain.handle('sync:invite-accept', (event, str) => {
-    try { return syncInvite.accept(str, app.getPath('userData')); }
-    catch (err) { return { ok: false, code: err.code || 'other' }; }
-  });
-
-  // ---- Remote format ----
-  ipcMain.handle('sync:remote-state', async () => {
-    try { return await syncFiles.remoteState(); }
-    catch (err) { return syncFail(err); }
-  });
-  ipcMain.handle('sync:migrate', async () => {
-    // The caller does not name paths: main knows where projects live, and the
-    // set to re-upload is exactly the set this machine is configured to push.
-    const roots = (syncConfig.all().pushProjects || [])
-      .map((root) => ({ root, slug: path.basename(root) }));
-    try { return await syncFiles.migrate(roots); }
-    catch (err) { return syncFail(err); }
-  });
-  ipcMain.handle('sync:drop-legacy', async () => {
-    try { return await syncFiles.dropLegacy(); }
-    catch (err) { return syncFail(err); }
-  });
-
-  // ---- Trust ----
-  ipcMain.handle('sync:trust-state', (event, projectPath) => syncTrust.stateOf(projectPath));
-  ipcMain.handle('sync:trust-grant', (event, projectPath) => syncTrust.grant(projectPath));
-  ipcMain.handle('sync:trust-revoke', (event, projectPath) => syncTrust.revoke(projectPath));
-
-  // Whether the sync tab should offer itself at all.
-  ipcMain.handle('sync:ready', () => {
-    const missing = syncConfig.missingFields();
-    const cfg = syncConfig.all();
-    return { ok: missing.length === 0 && Boolean(cfg.hostKey), missing, pinned: Boolean(cfg.hostKey) };
-  });
-
-  // Re-diff the bundle that's already open — the plan goes stale the moment an
-  // import writes anything.
-  ipcMain.handle('portable:replan', (event) => {
-    const bundle = pendingBundles.get(event.sender.id);
-    if (!bundle) return { ok: false, error: 'no bundle open' };
-    try { return { ok: true, plan: runtimes.portable.plan(bundle) }; }
-    catch (err) { return { ok: false, error: String(err.message || err) }; }
-  });
-
-  ipcMain.handle('portable:apply', (event, options) => {
-    const bundle = pendingBundles.get(event.sender.id);
-    if (!bundle) return { ok: false, error: 'no bundle open' };
-    let result;
-    try { result = runtimes.portable.apply(bundle, options || {}); }
-    catch (err) { return { ok: false, error: String(err.message || err) }; }
-    if (!result.ok) return result;
-
-    // An import can change theme, language, default runtime, and launch choices
-    // out from under the main window — re-push rather than leave stale state.
-    if (result.prefsChanged.includes('theme')) applyTheme(win);
-    if (result.prefsChanged.includes('language')) applyLanguage(win);
-    notifyPortableImported(win, result);
-    return result;
-  });
-
-  // ---- Settings ----
-  ipcMain.handle('settings:open', () => { openSettingsWindow(win); return true; });
-  ipcMain.on('settings:close', (event) => {
-    const owner = BrowserWindow.fromWebContents(event.sender);
-    if (owner && !owner.isDestroyed()) owner.close();
-  });
-
-  // ---- Sync: the remote, and proving we can reach it ----
-  //
-  // Nothing here moves a file yet. It configures where the sync will point and
-  // establishes that the server on the other end is the one we think it is.
-  ipcMain.handle('sync:config', () => syncConfig.forRenderer());
-  ipcMain.handle('sync:save', (event, patch) => {
-    try {
-      return { ok: true, config: syncConfig.save(patch || {}) };
-    } catch (err) {
-      // The only failure that reaches here is a missing desktop keyring, which
-      // is worth naming: safeStorage would otherwise "work" while encrypting
-      // with a key anyone can derive.
-      return { ok: false, code: String(err.message || err) };
-    }
-  });
-
-  // Read the host key without sending a credential. The renderer shows the
-  // fingerprint; only an explicit sync:pin makes it trusted.
-  ipcMain.handle('sync:probe', async (event, patch) => {
-    const cfg = { ...syncConfig.forConnect(), ...(patch || {}) };
-    if (!cfg.host) return { ok: false, code: 'host' };
-    try {
-      const key = await syncTransport.probe(cfg);
-      const known = syncConfig.all().hostKey;
-      return {
-        ok: true,
-        hostKey: key,
-        // Distinguishing these three in main keeps the renderer from having to
-        // reason about trust at all: it renders what it is told.
-        state: !known ? 'new' : (known.sha256 === key.sha256 ? 'known' : 'changed'),
-        known: known || null,
-      };
-    } catch (err) {
-      return { ok: false, code: err.code || 'other', detail: String(err.message || err) };
-    }
-  });
-
-  ipcMain.handle('sync:pin', (event, hostKey) => syncConfig.pinHostKey(hostKey));
-
-  ipcMain.handle('sync:test', async () => {
-    const missing = syncConfig.missingFields();
-    if (missing.length) return { ok: false, code: 'incomplete', missing };
-    try {
-      return await syncTransport.test(syncConfig.forConnect());
-    } catch (err) {
-      return {
-        ok: false,
-        code: err.code || 'other',
-        detail: String(err.message || err),
-        expected: err.expected,
-        got: err.got,
-      };
-    }
-  });
-
-  // The key file is chosen through main's dialog rather than typed: the
-  // renderer never gets to name a path the main process will later read.
-  ipcMain.handle('sync:pick-key', async (event) => {
-    const owner = BrowserWindow.fromWebContents(event.sender);
-    const res = await dialog.showOpenDialog(owner, {
-      title: 'Private key',
-      defaultPath: path.join(os.homedir(), '.ssh'),
-      properties: ['openFile', 'showHiddenFiles'],
-    });
-    if (res.canceled || !res.filePaths.length) return null;
-    return res.filePaths[0];
-  });
+  registerPortableAndSyncIpc(win);
 
   // ---- Updates ----
-  ipcMain.handle('update:open', () => { openUpdateWindow(win); return true; });
+  ipcMain.handle('update:open', () => {
+    openUpdateWindow(win);
+    return true;
+  });
   ipcMain.on('update:close', (event) => {
     const owner = BrowserWindow.fromWebContents(event.sender);
     if (owner && !owner.isDestroyed()) owner.close();
@@ -2143,7 +2488,9 @@ app.whenReady().then(async () => {
     if (updateBusy) return { ok: false, error: 'an update is already running' };
     updateBusy = true;
     const sender = event.sender;
-    const send = (payload) => { if (!sender.isDestroyed()) sender.send('update:progress', payload); };
+    const send = (payload) => {
+      if (!sender.isDestroyed()) sender.send('update:progress', payload);
+    };
     try {
       // git fetches and fast-forwards as one step, so there is no download
       // phase of our own to report progress for.
@@ -2162,30 +2509,41 @@ app.whenReady().then(async () => {
     }
   });
 
-  // Fallback when the fast-forward is blocked by local work: hand the command
-  // to a real TabDesk terminal where the conflict can be looked at.
+  // Fallback when the fast-forward is blocked by local work: request a real
+  // TabDesk terminal for the main-owned update-install task.
   ipcMain.handle('update:terminal', () => {
     if (!win.isDestroyed()) {
-      win.webContents.send('update:open-terminal', { command: updater.installCommand() });
+      win.webContents.send('update:open-terminal', { task: 'update-install' });
       win.focus();
     }
     return { ok: true };
   });
 
-  ipcMain.handle('update:restart', () => windowLeaveGuard.requestClose(() => {
-    app.relaunch();
-    app.quit();
-  }).then((result) => result.ok));
+  ipcMain.handle('update:restart', () =>
+    windowLeaveGuard
+      .requestClose(() => {
+        app.relaunch();
+        app.quit();
+      })
+      .then((result) => result.ok),
+  );
 
   // First check once the window has settled, then on a slow timer.
   const firstCheck = setTimeout(() => checkForUpdate(win), 8000);
   const recheck = setInterval(() => checkForUpdate(win), updater.CHECK_INTERVAL_MS);
-  app.on('will-quit', () => { clearTimeout(firstCheck); clearInterval(recheck); });
+  app.on('will-quit', () => {
+    clearTimeout(firstCheck);
+    clearInterval(recheck);
+  });
 
   // Sessions the renderer has not opened have no pty to speak for them, so
-  // tmux is asked on their behalf — see activity.js. The renderer decides what
-  // a moved stamp means; this only carries the numbers.
-  const readTmuxActivity = activity.createReader(execFile);
+  // tmux is asked on their behalf — see activity.js. Redraw suppression and
+  // asking classification delegate to AgentRuntimes.classifyScreen.
+  const readTmuxActivity = activity.createReader(execFile, {
+    classifyScreen: (input) => runtimes.classifyScreen(input),
+    runtimeForSession: runtimeIdForSessionName,
+    pruneScreenState: (keys) => runtimes.pruneScreenState(keys),
+  });
   const readActivity = async () => {
     const sessions = await readTmuxActivity();
     if (!sessions) return null;
@@ -2195,18 +2553,22 @@ app.whenReady().then(async () => {
     const out = {};
     for (const [name, rec] of Object.entries(sessions)) {
       const cwd = rec.cwd ? projectsRoot.logicalizeCwd(rec.cwd, spellings) : null;
-      out[name] = { at: rec.at, asking: asking.fromTitle(rec.title), cwd };
+      out[name] = { at: rec.at, asking: Boolean(rec.asking), cwd };
     }
     return out;
   };
 
-  const pollActivity = () => readActivity().then((map) => {
-    if (!map) { clearInterval(activityTimer); return; }
-    const json = JSON.stringify(map);
-    if (json === lastActivity) return;
-    lastActivity = json;
-    if (!win.isDestroyed()) win.webContents.send('sessions:activity', map);
-  });
+  const pollActivity = () =>
+    readActivity().then((map) => {
+      if (!map) {
+        clearInterval(activityTimer);
+        return;
+      }
+      const json = JSON.stringify(map);
+      if (json === lastActivity) return;
+      lastActivity = json;
+      if (!win.isDestroyed()) win.webContents.send('sessions:activity', map);
+    });
 
   // The renderer asking for it directly, which it does once its restored tabs
   // exist. Pushes only carry changes, and a tab built after the last change
@@ -2219,23 +2581,19 @@ app.whenReady().then(async () => {
   // sent — so without this the first change after a load is spent becoming the
   // baseline instead of being reported. Every load, not just the first: a root
   // change reloads the window.
-  win.webContents.on('did-finish-load', () => { lastActivity = ''; pollActivity(); });
-  pollActivity();
-
-  ipcMain.handle('usage:stats', () => runtimes.getStats());
-
-  // Plan limits (what /usage shows). Separate from usage:stats: that one is a
-  // local multi-runtime scan, this one is the focused runtime's live Usage Quota.
-  // Plain login shells and non-quota runtimes receive an honest refusal rather
-  // than another runtime's numbers.
-  ipcMain.handle('usage:limits', (_event, agent) => {
-    const runtimeId = agent === 'shell' || agent == null ? null : agent;
-    return runtimes.getQuota(runtimeId);
+  win.webContents.on('did-finish-load', () => {
+    lastActivity = '';
+    pollActivity();
   });
+  pollActivity();
 
   ipcMain.handle('system:stats', () => {
     let disk = { diskUsed: 0, diskTotal: 0 };
-    try { disk = diskUsage.read('/'); } catch (_) { /* keep zeros */ }
+    try {
+      disk = diskUsage.read('/');
+    } catch (_) {
+      /* keep zeros */
+    }
     return {
       cpu: cpuPercent(),
       memUsed: os.totalmem() - os.freemem(),
@@ -2253,11 +2611,11 @@ app.whenReady().then(async () => {
       const image = embed
         ? await captureEmbedRegion(win, rect)
         : await win.webContents.capturePage({
-          x: Math.max(0, Math.round(rect.x)),
-          y: Math.max(0, Math.round(rect.y)),
-          width: Math.round(rect.width),
-          height: Math.round(rect.height),
-        });
+            x: Math.max(0, Math.round(rect.x)),
+            y: Math.max(0, Math.round(rect.y)),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+          });
       if (!image || image.isEmpty()) return { ok: false, error: 'empty capture' };
       const pics = path.join(os.homedir(), 'Pictures');
       const dir = fs.existsSync(pics) ? pics : os.homedir();
@@ -2271,8 +2629,10 @@ app.whenReady().then(async () => {
     }
   });
 
-  ipcMain.handle('preview:preload-url', () =>
-    'file://' + path.join(__dirname, 'preview-preload.js'));
+  ipcMain.handle(
+    'preview:preload-url',
+    () => 'file://' + path.join(__dirname, 'preview-preload.js'),
+  );
 
   // Launch a live preview for a project (static HTML or a running app) and
   // stream its lifecycle events back to the renderer.
@@ -2298,10 +2658,14 @@ app.whenReady().then(async () => {
       title: 'TabDesk',
       message: t('trust.title', 'This project received files over sync'),
       detail: (isTerminal
-        ? t('trust.detail.terminal',
-          'Opening it starts your agent with this folder as its working directory, and the agent reads and acts on what it finds there. These files arrived from the sync server, not from you.\n\n{path}')
-        : t('trust.detail',
-          'Running it executes commands this folder defines — npm scripts, run.sh, or a Python interpreter inside it. Those arrived from the sync server, not from you.\n\n{path}')
+        ? t(
+            'trust.detail.terminal',
+            'Opening it starts your agent with this folder as its working directory, and the agent reads and acts on what it finds there. These files arrived from the sync server, not from you.\n\n{path}',
+          )
+        : t(
+            'trust.detail',
+            'Running it executes commands this folder defines — npm scripts, run.sh, or a Python interpreter inside it. Those arrived from the sync server, not from you.\n\n{path}',
+          )
       ).replace('{path}', projectPath),
       noLink: true,
     });
@@ -2329,7 +2693,10 @@ app.whenReady().then(async () => {
   ipcMain.handle('preview:kind', (event, projectPath) => previewRunner.kindOf(projectPath));
 
   // Tear down the currently running preview process (if any).
-  ipcMain.handle('preview:stop', () => { previewRunner.stop(); return true; });
+  ipcMain.handle('preview:stop', () => {
+    previewRunner.stop();
+    return true;
+  });
 
   // ---- Run the project natively (its own window / dev server) ----
   ipcMain.handle('app:run', async (event, projectPath) => {
@@ -2348,7 +2715,10 @@ app.whenReady().then(async () => {
   // crafted preview URL can't reach a `mailto:`-style handler.
   ipcMain.handle('site:open-external', (event, url) => {
     const raw = String(url || '');
-    if (/^https?:\/\//i.test(raw)) { shell.openExternal(raw); return true; }
+    if (/^https?:\/\//i.test(raw)) {
+      shell.openExternal(raw);
+      return true;
+    }
 
     // file:// is here for one reason: a static preview has no server, so
     // handing it to the browser means handing it a path. Left as a bare scheme
@@ -2357,9 +2727,17 @@ app.whenReady().then(async () => {
     // file:// that goes anywhere is an HTML file that actually exists.
     if (/^file:\/\//i.test(raw)) {
       let p;
-      try { p = decodeURIComponent(new URL(raw).pathname); } catch (_) { return false; }
+      try {
+        p = decodeURIComponent(new URL(raw).pathname);
+      } catch (_) {
+        return false;
+      }
       if (!/\.html?$/i.test(p)) return false;
-      try { if (!fs.statSync(p).isFile()) return false; } catch (_) { return false; }
+      try {
+        if (!fs.statSync(p).isFile()) return false;
+      } catch (_) {
+        return false;
+      }
       shell.openExternal(raw);
       return true;
     }
@@ -2377,12 +2755,24 @@ app.whenReady().then(async () => {
   // (agent, scope, project) and instructions.js resolves and validates.
   registerExtensions(win);
 
-  ipcMain.on('term:create', async (event, { id, cols, rows, cwd, startCmd, agent, session, name }) => {
+  ipcMain.on('term:create', async (event, intent = {}) => {
+    const { id, cols, rows, cwd, session, name } = intent;
     if (terminals.has(id)) return;
     const incomingSession = validTabSession(session);
-    const wrapped = wrapStartCmd(startCmd, cwd, agent, session);
+    const launch = resolveTerminalLaunch(intent);
+    if (!launch || !launch.ok) {
+      sendTerminalDeclined(event.sender, id, incomingSession);
+      return;
+    }
+    const wrapped = wrapLaunch(launch, cwd);
+    const storedRuntime = launch.runtimeId === null ? 'shell' : launch.runtimeId;
     const pending = beginPendingStart(
-      'term', event.sender, id, incomingSession || wrapped.session, wrapped.session);
+      'term',
+      event.sender,
+      id,
+      incomingSession || wrapped.session,
+      wrapped.session,
+    );
     // Same gate as the embedded backend — this path is only taken when native
     // embedding is off, and it starts the same agent in the same directory.
     if (cwd) {
@@ -2394,15 +2784,20 @@ app.whenReady().then(async () => {
         return;
       }
     }
-    const shell = os.platform() === 'win32'
-      ? 'powershell.exe'
-      : (process.env.SHELL || '/bin/bash');
+    const shell = os.platform() === 'win32' ? 'powershell.exe' : process.env.SHELL || '/bin/bash';
 
     const startDir = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
     if (pending.ownership?.session) {
-      const owned = await sessionOwnership.rememberCurrent({
-        session: pending.ownership.session, cwd, agent, name,
-      }, () => pendingStartCurrent(pending));
+      const owned = await sessionOwnership.rememberCurrent(
+        {
+          session: pending.ownership.session,
+          cwd,
+          agent: storedRuntime,
+          runtimeId: launch.runtimeId,
+          name,
+        },
+        () => pendingStartCurrent(pending),
+      );
       if (!pendingStartCurrent(pending)) return;
       if (!owned) {
         finishPendingStart(pending);
@@ -2418,7 +2813,7 @@ app.whenReady().then(async () => {
         cols: cols || 80,
         rows: rows || 24,
         cwd: startDir,
-        env: process.env,
+        env: { ...process.env, ...(wrapped.env || {}) },
       });
       term.onData((data) => {
         if (!win.isDestroyed()) win.webContents.send(`term:data:${id}`, data);
@@ -2435,14 +2830,22 @@ app.whenReady().then(async () => {
     } catch (_) {
       const owned = finishPendingStart(pending);
       if (term) {
-        try { term.kill(); } catch (_) { /* partial resource is best effort */ }
+        try {
+          term.kill();
+        } catch (_) {
+          /* partial resource is best effort */
+        }
       }
       if (!owned) return;
       sendTerminalDeclined(event.sender, id, failPendingStart(pending));
       return;
     }
     if (!pendingStartCurrent(pending) || !finishPendingStart(pending)) {
-      try { term.kill(); } catch (_) { /* canceled before registration */ }
+      try {
+        term.kill();
+      } catch (_) {
+        /* canceled before registration */
+      }
       return;
     }
     // Auto-run the tab's command — the tmux attach for session tabs, a plain
@@ -2450,7 +2853,11 @@ app.whenReady().then(async () => {
     if (wrapped.session) tmuxSessions.set(id, wrapped.session);
     terminals.set(id, term);
     if (wrapped.cmd) {
-      setTimeout(() => { try { term.write(wrapped.cmd + '\r'); } catch (_) {} }, 350);
+      setTimeout(() => {
+        try {
+          term.write(wrapped.cmd + '\r');
+        } catch (_) {}
+      }, 350);
     }
   });
 
@@ -2462,7 +2869,11 @@ app.whenReady().then(async () => {
   ipcMain.on('term:resize', (event, { id, cols, rows }) => {
     const term = terminals.get(id);
     if (term && cols > 0 && rows > 0) {
-      try { term.resize(cols, rows); } catch (_) { /* ignore transient resize errors */ }
+      try {
+        term.resize(cols, rows);
+      } catch (_) {
+        /* ignore transient resize errors */
+      }
     }
   });
 
@@ -2471,7 +2882,11 @@ app.whenReady().then(async () => {
     const term = terminals.get(id);
     if (term) {
       terminals.delete(id);
-      try { term.kill(); } catch (_) { /* already exited */ }
+      try {
+        term.kill();
+      } catch (_) {
+        /* already exited */
+      }
     }
     closeTerminalOwnership('term', event.sender, id);
   });

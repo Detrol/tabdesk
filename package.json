@@ -1,7 +1,7 @@
 {
   "name": "tabdesk",
   "version": "0.5.0",
-  "description": "Terminal workspace for Claude Code projects: a tab rail of terminals on the left, the active project on the right.",
+  "description": "Terminal workspace for agentic development projects: a tab rail of terminals on the left, the active project on the right.",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
@@ -128,12 +128,12 @@
       ],
       "category": "Development;TerminalEmulator",
       "icon": "build/icons",
-      "synopsis": "Terminal workspace for Claude Code projects",
+      "synopsis": "Terminal workspace for agentic development projects",
       "desktop": {
         "entry": {
           "Name": "TabDesk",
-          "Comment": "Terminal workspace for Claude Code projects",
-          "Keywords": "terminal;claude;projects;development;",
+          "Comment": "Terminal workspace for agentic development projects",
+          "Keywords": "terminal;agents;projects;development;",
           "StartupWMClass": "TabDesk"
         }
       },

@@ -1,14 +1,32 @@
 // Preload for the settings window.
 //
-// Narrow like the picker's and the update window's. Theme and language are the
-// only things this window can change so far; the sync configuration lands here
-// in a later phase and gets its own handles rather than a generic setter, so
-// nothing in the renderer can write arbitrary keys into settings.json.
+// Narrow like the picker's and the update window's: exposes RuntimeBridge plus
+// explicit handlers for theme, language, projects root, sync, and portable.
 
 const { contextBridge, ipcRenderer } = require('electron');
 
-let boot = { theme: null, i18n: null, settings: {} };
-try { boot = ipcRenderer.sendSync('app:boot') || boot; } catch (_) { /* main not ready */ }
+let boot = { theme: null, i18n: null, settings: {}, runtimes: null };
+try {
+  boot = ipcRenderer.sendSync('app:boot') || boot;
+} catch (_) {
+  /* main not ready */
+}
+
+contextBridge.exposeInMainWorld('runtimes', {
+  bootSnapshot: () => ipcRenderer.invoke('runtimes:boot-snapshot'),
+  getState: (projectPathOrOpts) => ipcRenderer.invoke('runtimes:state', projectPathOrOpts),
+  selectRuntime: (args) => ipcRenderer.invoke('runtimes:select', args),
+  setDefaultRuntime: (runtimeId) => ipcRenderer.invoke('runtimes:set-default', runtimeId),
+  setLaunchOption: (args) => ipcRenderer.invoke('runtimes:set-option', args),
+  listSessions: (args) => ipcRenderer.invoke('runtimes:sessions', args),
+  getQuota: (runtimeId) => ipcRenderer.invoke('runtimes:quota', runtimeId),
+  getStats: () => ipcRenderer.invoke('runtimes:stats'),
+  onChanged: (cb) => {
+    const listener = (_event, data) => cb(data);
+    ipcRenderer.on('runtimes:changed', listener);
+    return () => ipcRenderer.removeListener('runtimes:changed', listener);
+  },
+});
 
 contextBridge.exposeInMainWorld('api', {
   boot,
@@ -43,13 +61,8 @@ contextBridge.exposeInMainWorld('api', {
   testSync: () => ipcRenderer.invoke('sync:test'),
   pickKeyFile: () => ipcRenderer.invoke('sync:pick-key'),
 
-  // ---- project files ----
   // ---- statistics & about ----
-  // Same handlers the status bar used before these numbers moved in here; the
-  // scan behind usage:stats is cached in main, so opening this pane repeatedly
-  // costs an IPC round trip and nothing more.
-  getUsageStats: () => ipcRenderer.invoke('usage:stats'),
-  getUsageLimits: () => ipcRenderer.invoke('usage:limits'),
+  getUsageStats: () => ipcRenderer.invoke('runtimes:stats'),
   appVersion: () => ipcRenderer.invoke('app:version'),
   openExternal: (url) => ipcRenderer.invoke('site:open-external', url),
 
@@ -87,8 +100,7 @@ contextBridge.exposeInMainWorld('api', {
   // machine, so they get a copy button rather than a careful drag-select.
   copyText: (text) => ipcRenderer.invoke('clipboard:write', text),
 
-  // Export / import of memory, CLAUDE.md and preferences — its own window,
-  // reached from here since the rail no longer carries a button for it.
+  // Export / import of memory, instruction files and preferences.
   openPortable: () => ipcRenderer.invoke('portable:open'),
 
   close: () => ipcRenderer.send('settings:close'),

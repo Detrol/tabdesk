@@ -1,14 +1,13 @@
 // "New tab" project picker.
 //
-// Every new tab starts from a project: one that already exists under
-// ~/claude-projects, a new folder created here, or a folder browsed for
-// elsewhere. A plain shell is still reachable, but it is now a deliberate
-// choice rather than what "+" happens to do.
+// Every new tab starts from a project: one that already exists under the
+// configured projects folder, a new folder created here, or a folder browsed
+// for elsewhere. A plain shell is still reachable as a deliberate choice.
 //
 // Two questions, one window: which project the tab belongs to, and what it
-// starts in it — a plain terminal or one of the agent CLIs installed on this
-// machine. The second one has an answer already (the project remembers what it
-// ran last), so it is optional; picking a project is what closes the window.
+// starts in it — a plain terminal or one of the agent runtimes installed on
+// this machine. The second one has an answer already (the project remembers
+// what it ran last), so it is optional; picking a project closes the window.
 
 const listEl = document.getElementById('pk-list');
 const searchEl = document.getElementById('pk-search');
@@ -18,17 +17,19 @@ const errorEl = document.getElementById('pk-error');
 const startsEl = document.getElementById('pk-starts');
 
 let projects = [];
-// null means "whatever this project already starts with" — an untouched row
-// must not overwrite a per-project choice made from the rail's agent menu.
-let startAgent = null;
+// undefined means "whatever this project already starts with" — an untouched
+// row must not overwrite a per-project choice made from the rail's agent menu.
+// null means explicit plain login shell; a string id means that Agent Runtime.
+let startRuntime = undefined;
 
-// The agent rides along with the project so main's renderer can store it the
-// same way the agent menu does. A plain shell tab has no project to store it
-// against, so it carries none.
+// The chosen runtime rides along with the project so main's renderer can store
+// it the same way the agent menu does. A plain loose terminal has no project.
 function choose(choice) {
-  window.api.done(choice && choice.kind === 'project' && startAgent
-    ? { ...choice, agent: startAgent }
-    : choice);
+  window.api.done(
+    choice && choice.kind === 'project' && startRuntime !== undefined
+      ? { ...choice, runtimeId: startRuntime }
+      : choice,
+  );
 }
 
 function showError(msg) {
@@ -86,17 +87,18 @@ function renderList() {
 
 // Clicking the chip that is already on turns it back off: that is how you get
 // out of an override and back to the project's own choice.
-function renderStarts(agents) {
+function renderStarts(choices) {
   startsEl.innerHTML = '';
-  for (const a of agents) {
+  for (const c of choices) {
     const chip = document.createElement('button');
     chip.type = 'button';
-    chip.className = 'pk-start' + (a.id === startAgent ? ' on' : '');
-    chip.textContent = `${a.id === 'shell' ? '⌨' : '🤖'} ${a.label}`;
-    chip.title = a.hint ? window.t(a.hint) : (a.command || '');
+    const isOn = startRuntime !== undefined && startRuntime === c.runtimeId;
+    chip.className = 'pk-start' + (isOn ? ' on' : '');
+    chip.textContent = `${c.runtimeId === null ? '⌨' : '🤖'} ${c.label}`;
+    chip.title = c.hint ? window.t(c.hint) : '';
     chip.addEventListener('click', () => {
-      startAgent = startAgent === a.id ? null : a.id;
-      renderStarts(agents);
+      startRuntime = startRuntime === c.runtimeId ? undefined : c.runtimeId;
+      renderStarts(choices);
     });
     startsEl.appendChild(chip);
   }
@@ -105,12 +107,21 @@ function renderStarts(agents) {
 async function create() {
   errorEl.classList.add('hidden');
   const name = nameEl.value.trim();
-  if (!name) { nameEl.focus(); return; }
+  if (!name) {
+    nameEl.focus();
+    return;
+  }
 
   const res = await window.api.createProject(name);
   if (!res || !res.ok) {
-    const key = { empty: 'picker.err.empty', invalid: 'picker.err.invalid', exists: 'picker.err.exists' }[res && res.error];
-    showError(key ? window.t(key) : window.t('picker.err.failed', { error: (res && res.error) || '' }));
+    const key = {
+      empty: 'picker.err.empty',
+      invalid: 'picker.err.invalid',
+      exists: 'picker.err.exists',
+    }[res && res.error];
+    showError(
+      key ? window.t(key) : window.t('picker.err.failed', { error: (res && res.error) || '' }),
+    );
     return;
   }
   choose({ kind: 'project', name: res.name, path: res.path, model: 'default' });
@@ -126,7 +137,9 @@ searchEl.addEventListener('keydown', (e) => {
   if (first) first.click();
 });
 
-nameEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') create(); });
+nameEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') create();
+});
 document.getElementById('pk-create').addEventListener('click', create);
 
 document.getElementById('pk-browse').addEventListener('click', async () => {
@@ -136,7 +149,9 @@ document.getElementById('pk-browse').addEventListener('click', async () => {
 
 document.getElementById('pk-shell').addEventListener('click', () => choose({ kind: 'shell' }));
 document.getElementById('pk-cancel').addEventListener('click', () => choose(null));
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') choose(null); });
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') choose(null);
+});
 
 window.api.listProjects().then((list) => {
   projects = list || [];
@@ -144,13 +159,23 @@ window.api.listProjects().then((list) => {
   searchEl.focus();
 });
 
-// Nothing installed but the shell still gives one chip, so the row never turns
-// up empty — but there is no choice to make, so it doesn't earn the space.
-window.api.listAgents().then((agents) => {
-  const list = agents || [];
-  if (list.length < 2) {
+// Nothing installed but the shell still gives one choice, so there is no
+// override to pick and the row stays hidden.
+const bootRuntimes = (window.api.boot && window.api.boot.runtimes) || null;
+const loadSnapshot =
+  window.runtimes && typeof window.runtimes.bootSnapshot === 'function'
+    ? window.runtimes.bootSnapshot()
+    : Promise.resolve(bootRuntimes);
+
+loadSnapshot.then((snap) => {
+  const installed = snap && Array.isArray(snap.installed) ? snap.installed : [];
+  const choices = [
+    ...installed.map((rt) => ({ runtimeId: rt.id, label: rt.label, hint: rt.hint })),
+    { runtimeId: null, label: window.t('agent.shell.label'), hint: 'agent.hint.shell' },
+  ];
+  if (choices.length < 2) {
     document.getElementById('pk-starts-sec').classList.add('hidden');
     return;
   }
-  renderStarts(list);
+  renderStarts(choices);
 });

@@ -6,6 +6,7 @@
 
 const themeSel = document.getElementById('st-theme');
 const langSel = document.getElementById('st-lang');
+const defaultRuntimeSel = document.getElementById('st-default-runtime');
 const savedEl = document.getElementById('st-saved');
 
 // Local copies, not a handle on boot.settings: contextBridge deep-clones and
@@ -14,8 +15,11 @@ const savedEl = document.getElementById('st-saved');
 // the menu snap back to the previous theme after a pick, while the colours the
 // pick applied stayed — the two disagreed because only one of them was real.
 const bootSettings = (window.api.boot && window.api.boot.settings) || {};
+const bootRuntimes = (window.api.boot && window.api.boot.runtimes) || {};
 let currentTheme = bootSettings.theme || 'system';
 let currentLanguage = bootSettings.language || 'system';
+let currentDefaultRuntime = bootRuntimes.defaultRuntime ?? bootSettings.defaultRuntime ?? null;
+let runtimeSnapshot = bootRuntimes;
 
 // ---- section switcher ----
 
@@ -60,7 +64,9 @@ function wireCopy(btnId, srcId) {
     const ok = await window.api.copyText(text);
     btn.textContent = window.t(ok ? 'settings.copied' : 'settings.copyFailed');
     clearTimeout(timer);
-    timer = setTimeout(() => { btn.textContent = window.t('settings.copy'); }, 1400);
+    timer = setTimeout(() => {
+      btn.textContent = window.t('settings.copy');
+    }, 1400);
   });
 }
 
@@ -110,7 +116,7 @@ async function loadThemes() {
     }
     const opt = document.createElement('option');
     opt.value = th.id;
-    opt.textContent = th.family ? (th.variant || th.name) : th.name;
+    opt.textContent = th.family ? th.variant || th.name : th.name;
     opt.selected = th.id === currentTheme;
     parent.appendChild(opt);
   }
@@ -118,8 +124,48 @@ async function loadThemes() {
 
 async function loadLanguages() {
   const list = await window.api.listLanguages();
-  fill(langSel, [{ code: 'system', name: window.t('settings.language.system') }, ...list],
-    currentLanguage, (l) => ({ value: l.code, label: l.name }));
+  fill(
+    langSel,
+    [{ code: 'system', name: window.t('settings.language.system') }, ...list],
+    currentLanguage,
+    (l) => ({ value: l.code, label: l.name }),
+  );
+}
+
+function renderDefaultRuntime(snap) {
+  if (!defaultRuntimeSel) return;
+  const installed = snap && Array.isArray(snap.installed) ? snap.installed : [];
+  const catalog = snap && Array.isArray(snap.catalog) ? snap.catalog : [];
+  const first = installed[0] || null;
+  const autoLabel = first
+    ? window.t('settings.defaultRuntime.autoNamed', { agent: first.label })
+    : window.t('settings.defaultRuntime.auto');
+  const items = [{ value: '', label: autoLabel }];
+  for (const rt of installed) {
+    items.push({ value: rt.id, label: rt.label });
+  }
+  if (currentDefaultRuntime && !installed.some((rt) => rt.id === currentDefaultRuntime)) {
+    const known = catalog.find((rt) => rt.id === currentDefaultRuntime);
+    items.push({
+      value: currentDefaultRuntime,
+      label: window.t('settings.defaultRuntime.unavailable', {
+        agent: (known && known.label) || currentDefaultRuntime,
+      }),
+    });
+  }
+  fill(defaultRuntimeSel, items, currentDefaultRuntime || '', (item) => item);
+}
+
+async function loadDefaultRuntime() {
+  if (!defaultRuntimeSel) return;
+  if (window.runtimes && typeof window.runtimes.bootSnapshot === 'function') {
+    const fresh = await window.runtimes.bootSnapshot().catch(() => null);
+    if (fresh) {
+      runtimeSnapshot = fresh;
+      currentDefaultRuntime = fresh.defaultRuntime ?? null;
+    }
+  }
+  renderDefaultRuntime(runtimeSnapshot);
 }
 
 // The resolved projects folder (env override and legacy adoption included),
@@ -156,18 +202,49 @@ langSel.addEventListener('change', async () => {
   flashSaved();
 });
 
+if (defaultRuntimeSel) {
+  defaultRuntimeSel.addEventListener('change', async () => {
+    const next = defaultRuntimeSel.value || null;
+    if (!window.runtimes || typeof window.runtimes.setDefaultRuntime !== 'function') return;
+    const res = await window.runtimes.setDefaultRuntime(next);
+    if (!res || !res.ok) return;
+    currentDefaultRuntime = res.defaultRuntime ?? null;
+    await loadDefaultRuntime();
+    flashSaved();
+  });
+}
+
+if (window.runtimes && typeof window.runtimes.onChanged === 'function') {
+  window.runtimes.onChanged((ev) => {
+    if (ev && ev.snapshot) {
+      runtimeSnapshot = ev.snapshot;
+      currentDefaultRuntime = ev.snapshot.defaultRuntime ?? null;
+      renderDefaultRuntime(runtimeSnapshot);
+    } else if (ev && (ev.kind === 'defaultRuntime' || ev.kind === 'portable')) {
+      loadDefaultRuntime();
+    }
+  });
+}
+
 // ---- sync ----
 
 const el = (id) => document.getElementById(id);
-const hostEl = el('st-host'), portEl = el('st-port'), userEl = el('st-user'),
-      pathEl = el('st-path'), authEl = el('st-auth'), keyEl = el('st-key'),
-      secretEl = el('st-secret'), secretLabel = el('st-secret-label'),
-      secretHint = el('st-secret-hint'), hostKeyBox = el('st-hostkey'),
-      hostKeyText = el('st-hostkey-text'), acceptBtn = el('st-accept'),
-      testOut = el('st-test-out');
+const hostEl = el('st-host'),
+  portEl = el('st-port'),
+  userEl = el('st-user'),
+  pathEl = el('st-path'),
+  authEl = el('st-auth'),
+  keyEl = el('st-key'),
+  secretEl = el('st-secret'),
+  secretLabel = el('st-secret-label'),
+  secretHint = el('st-secret-hint'),
+  hostKeyBox = el('st-hostkey'),
+  hostKeyText = el('st-hostkey-text'),
+  acceptBtn = el('st-accept'),
+  testOut = el('st-test-out');
 
 let syncCfg = null;
-let pendingHostKey = null;   // probed, not yet accepted
+let pendingHostKey = null; // probed, not yet accepted
 
 function applyAuthMode() {
   const isKey = authEl.value === 'key';
@@ -175,9 +252,10 @@ function applyAuthMode() {
   secretLabel.textContent = window.t(isKey ? 'settings.sync.passphrase' : 'settings.sync.password');
   // An empty field means "leave what is stored alone", which is not obvious —
   // say so, and say whether there is anything stored to leave alone.
-  secretHint.textContent = syncCfg && syncCfg.hasSecret
-    ? window.t('settings.sync.secret.stored')
-    : window.t('settings.sync.secret.none');
+  secretHint.textContent =
+    syncCfg && syncCfg.hasSecret
+      ? window.t('settings.sync.secret.stored')
+      : window.t('settings.sync.secret.none');
 }
 
 // `state` is what we actually know, which is not the same as what is stored:
@@ -194,8 +272,10 @@ function showHostKey(state, key, known) {
     return;
   }
   const fp = `SHA256:${key.sha256}`;
-  if (state === 'pinned') hostKeyText.textContent = `${window.t('settings.sync.hostkey.pinned')}\n${fp}`;
-  else if (state === 'known') hostKeyText.textContent = `${window.t('settings.sync.hostkey.ok')}\n${fp}`;
+  if (state === 'pinned')
+    hostKeyText.textContent = `${window.t('settings.sync.hostkey.pinned')}\n${fp}`;
+  else if (state === 'known')
+    hostKeyText.textContent = `${window.t('settings.sync.hostkey.ok')}\n${fp}`;
   else if (state === 'changed') {
     hostKeyText.textContent =
       `${window.t('settings.sync.hostkey.changed')}\n` +
@@ -224,8 +304,12 @@ async function loadSync() {
 // The whole form, minus the secret unless it was typed into.
 function formPatch() {
   const patch = {
-    host: hostEl.value, port: portEl.value, user: userEl.value,
-    remotePath: pathEl.value, authMethod: authEl.value, keyPath: keyEl.value,
+    host: hostEl.value,
+    port: portEl.value,
+    user: userEl.value,
+    remotePath: pathEl.value,
+    authMethod: authEl.value,
+    keyPath: keyEl.value,
   };
   if (secretEl.value) patch.secret = secretEl.value;
   return patch;
@@ -243,7 +327,10 @@ async function saveSync() {
   applyAuthMode();
   // save() drops the pin when host or port changed; reflect that rather than
   // leaving a fingerprint on screen that is no longer trusted.
-  if (!syncCfg.hostKey) { pendingHostKey = null; showHostKey('none', null, null); }
+  if (!syncCfg.hostKey) {
+    pendingHostKey = null;
+    showHostKey('none', null, null);
+  }
   flashSaved();
   return true;
 }
@@ -251,12 +338,18 @@ async function saveSync() {
 for (const f of [hostEl, portEl, userEl, pathEl, keyEl]) {
   f.addEventListener('change', saveSync);
 }
-authEl.addEventListener('change', async () => { await saveSync(); applyAuthMode(); });
+authEl.addEventListener('change', async () => {
+  await saveSync();
+  applyAuthMode();
+});
 secretEl.addEventListener('change', saveSync);
 
 el('st-key-pick').addEventListener('click', async () => {
   const picked = await window.api.pickKeyFile();
-  if (picked) { keyEl.value = picked; await saveSync(); }
+  if (picked) {
+    keyEl.value = picked;
+    await saveSync();
+  }
 });
 
 el('st-probe').addEventListener('click', async () => {
@@ -266,7 +359,9 @@ el('st-probe').addEventListener('click', async () => {
   const res = await window.api.probeSync({});
   if (!res.ok) {
     hostKeyBox.className = 'st-hostkey st-hostkey-changed';
-    hostKeyText.textContent = window.t(`settings.sync.err.${res.code}`, { detail: res.detail || '' });
+    hostKeyText.textContent = window.t(`settings.sync.err.${res.code}`, {
+      detail: res.detail || '',
+    });
     return;
   }
   pendingHostKey = res.hostKey;
@@ -292,23 +387,34 @@ el('st-test').addEventListener('click', async () => {
     return;
   }
   testOut.className = 'st-hint st-bad';
-  testOut.textContent = res.code === 'incomplete'
-    ? window.t('settings.sync.err.incomplete', { fields: (res.missing || []).join(', ') })
-    : window.t(`settings.sync.err.${res.code}`, { detail: res.detail || '' });
+  testOut.textContent =
+    res.code === 'incomplete'
+      ? window.t('settings.sync.err.incomplete', { fields: (res.missing || []).join(', ') })
+      : window.t(`settings.sync.err.${res.code}`, { detail: res.detail || '' });
 });
 
 // Strings baked into JS (the option labels) have to be rebuilt on a language
 // change; data-i18n attributes are handled by ui.js.
 window.ui.onChange((kind) => {
-  if (kind === 'language') { loadThemes(); loadLanguages(); applyAuthMode(); }
+  if (kind === 'language') {
+    loadThemes();
+    loadLanguages();
+    renderDefaultRuntime(runtimeSnapshot);
+    applyAuthMode();
+  }
 });
 
 document.getElementById('st-close').addEventListener('click', () => window.api.close());
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') window.api.close(); });
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') window.api.close();
+});
 
 loadThemes();
 loadLanguages();
-loadKeyState().then(() => loadSync()).then(loadFiles);
+loadDefaultRuntime();
+loadKeyState()
+  .then(() => loadSync())
+  .then(loadFiles);
 
 // ---- project files ----
 //
@@ -325,7 +431,7 @@ const maxMbEl = el('st-maxmb');
 const gitignoreEl = el('st-usegitignore');
 
 let projects = [];
-const stateEls = new Map();   // project path -> the span showing its status
+const stateEls = new Map(); // project path -> the span showing its status
 
 function fmtBytes(n) {
   if (n < 1024) return `${n} B`;
@@ -367,7 +473,8 @@ function renderProjects(pushing) {
 
 async function toggleProject(project, on) {
   const chosen = [...filesList.querySelectorAll('input[type=checkbox]')]
-    .filter((b) => b.checked).map((b) => b.dataset.path);
+    .filter((b) => b.checked)
+    .map((b) => b.dataset.path);
   await window.api.saveSync({ pushProjects: chosen });
   if (on) await window.api.watchStart(slugOf(project.path), project.path);
   else await window.api.watchStop(slugOf(project.path));
@@ -424,7 +531,10 @@ gitignoreEl.addEventListener('change', async () => {
 // meant the lookup's early return swallowed every one of them — the receive
 // status never moved off whatever it said at load.
 window.api.onSyncEvent((ev) => {
-  if (ev.type === 'live-state' || ev.type === 'poll-ok') { refreshPullState(); return; }
+  if (ev.type === 'live-state' || ev.type === 'poll-ok') {
+    refreshPullState();
+    return;
+  }
   if (ev.type === 'pull-done') {
     filesOut.className = 'st-hint st-ok';
     filesOut.textContent = window.t('settings.pull.received', { slug: ev.slug, n: ev.written });
@@ -447,7 +557,8 @@ window.api.onSyncEvent((ev) => {
   } else if (ev.type === 'push-done') {
     span.className = 'st-file-state';
     span.textContent = window.t('settings.files.sent', {
-      n: ev.count, size: fmtBytes(ev.uploadedBytes || 0),
+      n: ev.count,
+      size: fmtBytes(ev.uploadedBytes || 0),
     });
     // Anything the manifest refused has to be visible: "synced" must not mean
     // "synced except the parts you would have wanted to know about".
@@ -455,7 +566,10 @@ window.api.onSyncEvent((ev) => {
       filesOut.className = 'st-hint st-bad';
       filesOut.textContent = window.t('settings.files.skipped', {
         n: ev.skipped.length,
-        list: ev.skipped.slice(0, 3).map((s) => s.path).join(', '),
+        list: ev.skipped
+          .slice(0, 3)
+          .map((s) => s.path)
+          .join(', '),
       });
     }
   } else if (ev.type === 'push-error') {
@@ -511,7 +625,8 @@ async function loadPull() {
     const meta = document.createElement('span');
     meta.className = 'st-file-state';
     meta.textContent = window.t('settings.pull.meta', {
-      n: p.count, from: p.deviceName || '?',
+      n: p.count,
+      from: p.deviceName || '?',
     });
 
     box.addEventListener('change', togglePull);
@@ -524,7 +639,8 @@ async function loadPull() {
 
 async function togglePull() {
   const chosen = [...pullList.querySelectorAll('input[type=checkbox]')]
-    .filter((b) => b.checked).map((b) => b.dataset.slug);
+    .filter((b) => b.checked)
+    .map((b) => b.dataset.slug);
   await window.api.saveSync({ pullProjects: chosen });
   syncCfg = await window.api.getSyncConfig();
   // Restarting rather than adding: the loop holds the live channel and the
@@ -568,11 +684,19 @@ const tdFp = el('st-td-fp');
 let inviteTimer = null;
 
 function tdShow(which) {
-  for (const [node, name] of [[tdNone, 'none'], [tdHave, 'have'],
-    [tdRecovery, 'recovery'], [tdInvite, 'invite'], [tdJoinBox, 'join']]) {
+  for (const [node, name] of [
+    [tdNone, 'none'],
+    [tdHave, 'have'],
+    [tdRecovery, 'recovery'],
+    [tdInvite, 'invite'],
+    [tdJoinBox, 'join'],
+  ]) {
     node.classList.toggle('hidden', name !== which);
   }
-  if (which !== 'invite') { clearInterval(inviteTimer); inviteTimer = null; }
+  if (which !== 'invite') {
+    clearInterval(inviteTimer);
+    inviteTimer = null;
+  }
 }
 
 async function loadKeyState() {
@@ -637,7 +761,9 @@ function renderInviteCountdown(expiresAt) {
     }
     const m = Math.floor(ms / 60000);
     const s = Math.floor((ms % 60000) / 1000);
-    left.textContent = window.t('settings.td.invite.left', { time: `${m}:${String(s).padStart(2, '0')}` });
+    left.textContent = window.t('settings.td.invite.left', {
+      time: `${m}:${String(s).padStart(2, '0')}`,
+    });
   };
   clearInterval(inviteTimer);
   tick();
@@ -652,9 +778,10 @@ async function makeInvite() {
     out.className = 'st-hint st-bad';
     // `incomplete` is the common one on a device that has a key but no server
     // yet, and it should name the fields rather than say "that did not work".
-    out.textContent = res.code === 'incomplete'
-      ? window.t('settings.td.err.incomplete', { fields: (res.missing || []).join(', ') })
-      : window.t(`settings.td.err.${res.code}`);
+    out.textContent =
+      res.code === 'incomplete'
+        ? window.t('settings.td.err.incomplete', { fields: (res.missing || []).join(', ') })
+        : window.t(`settings.td.err.${res.code}`);
     return;
   }
   out.textContent = '';
@@ -682,7 +809,10 @@ el('st-td-join-cancel').addEventListener('click', () => loadKeyState());
 el('st-td-join-text').addEventListener('input', async () => {
   const out = el('st-td-join-out');
   const text = el('st-td-join-text').value.trim();
-  if (!text) { out.textContent = ''; return; }
+  if (!text) {
+    out.textContent = '';
+    return;
+  }
   const p = await window.api.invitePreview(text);
   if (!p.ok) {
     out.className = 'st-hint st-bad';
@@ -692,9 +822,12 @@ el('st-td-join-text').addEventListener('input', async () => {
   // Say what accepting would do before it is done — in particular that it
   // replaces a key this device may already have, which is not undoable.
   out.className = 'st-hint';
-  out.textContent = window.t('settings.td.join.preview', {
-    user: p.user, host: p.host, path: p.path,
-  }) + (p.replacesExistingKey ? ` ${window.t('settings.td.join.replaces')}` : '');
+  out.textContent =
+    window.t('settings.td.join.preview', {
+      user: p.user,
+      host: p.host,
+      path: p.path,
+    }) + (p.replacesExistingKey ? ` ${window.t('settings.td.join.replaces')}` : '');
   if (p.replacesExistingKey) out.className = 'st-hint st-bad';
 });
 
@@ -738,7 +871,10 @@ function fmtUsageLine(tokens, msgs) {
 }
 
 async function loadStats() {
-  const u = await window.api.getUsageStats();
+  const u =
+    window.runtimes && typeof window.runtimes.getStats === 'function'
+      ? await window.runtimes.getStats()
+      : await window.api.getUsageStats();
   if (!u || !u.total) return;
   const totalTokens = Number(u.total.tokens) || 0;
   const totalMsgs = Number(u.total.msgs) || 0;
@@ -778,8 +914,12 @@ async function loadAbout() {
   el('st-version').textContent = (await window.api.appVersion()) || '–';
 }
 
-el('st-repo').addEventListener('click', () => window.api.openExternal('https://github.com/Detrol/tabdesk'));
-el('st-origin').addEventListener('click', () => window.api.openExternal('https://github.com/TheJonaz/tabdesk'));
+el('st-repo').addEventListener('click', () =>
+  window.api.openExternal('https://github.com/Detrol/tabdesk'),
+);
+el('st-origin').addEventListener('click', () =>
+  window.api.openExternal('https://github.com/TheJonaz/tabdesk'),
+);
 
 // The transcript scan behind this is the expensive one, so it runs when the
 // pane is actually opened rather than on every settings launch.

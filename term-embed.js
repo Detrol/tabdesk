@@ -47,7 +47,9 @@ function solid(c, fallback) {
 // Told when a terminal is first on screen, so the renderer can drop the "▶
 // terminal…" placeholder it draws underneath.
 let notifyReady = null;
-function setReadyNotifier(fn) { notifyReady = fn; }
+function setReadyNotifier(fn) {
+  notifyReady = fn;
+}
 
 // ---- Activity ---------------------------------------------------------------
 //
@@ -62,7 +64,9 @@ function setReadyNotifier(fn) { notifyReady = fn; }
 // tab we want to flag. We only ever compare the counter to its previous value;
 // the bytes themselves are never read.
 let notifyActivity = null;
-function setActivityNotifier(fn) { notifyActivity = fn; }
+function setActivityNotifier(fn) {
+  notifyActivity = fn;
+}
 
 const ACTIVITY_POLL_MS = 500;
 
@@ -87,7 +91,7 @@ function wcharOf(pid) {
     const m = /wchar:\s*(\d+)/.exec(fs.readFileSync(`/proc/${pid}/io`, 'utf8'));
     return m ? Number(m[1]) : null;
   } catch (_) {
-    return null;      // exited, or no procfs (non-Linux)
+    return null; // exited, or no procfs (non-Linux)
   }
 }
 
@@ -117,9 +121,9 @@ function pollActivity() {
     // terminal is visible; only the reporting is suppressed. That leaves the
     // first hidden poll comparing against a fresh number either way.
     if (!rec.hidden) continue;
-    if (prev === null) continue;                              // baseline, not activity
-    if (at - rec.startedAt < ACTIVITY_GRACE_MS) continue;     // still starting up
-    if (w - prev < ACTIVITY_MIN_BYTES) continue;              // idle repaint trickle
+    if (prev === null) continue; // baseline, not activity
+    if (at - rec.startedAt < ACTIVITY_GRACE_MS) continue; // still starting up
+    if (w - prev < ACTIVITY_MIN_BYTES) continue; // idle repaint trickle
     if (notifyActivity) notifyActivity(id);
   }
 }
@@ -149,7 +153,8 @@ function init(win) {
 function xdo(args) {
   return new Promise((resolve) => {
     execFile('xdotool', args, { timeout: 4000 }, (err, stdout) =>
-      resolve(err ? null : String(stdout).trim()));
+      resolve(err ? null : String(stdout).trim()),
+    );
   });
 }
 
@@ -181,9 +186,10 @@ async function sized(rec, rect) {
   const out = await xdo(['getwindowgeometry', '--shell', rec.win]);
   const w = /WIDTH=(\d+)/.exec(out || '');
   const h = /HEIGHT=(\d+)/.exec(out || '');
-  if (!w || !h) return true;   // no answer: believe the move rather than loop on it
-  return Math.abs(Number(w[1]) - rect.w) <= SIZE_SLACK &&
-         Math.abs(Number(h[1]) - rect.h) <= SIZE_SLACK;
+  if (!w || !h) return true; // no answer: believe the move rather than loop on it
+  return (
+    Math.abs(Number(w[1]) - rect.w) <= SIZE_SLACK && Math.abs(Number(h[1]) - rect.h) <= SIZE_SLACK
+  );
 }
 
 // Take the window down and make sure it stays down.
@@ -202,9 +208,12 @@ async function unmap(rec) {
   await xdo(['windowunmap', rec.win]);
   for (const delay of UNMAP_RECHECKS) {
     await wait(delay);
-    if (rec.dead || !rec.hidden) return;      // a show landed; drain() maps it
-    if (await onScreen(rec)) { await xdo(['windowunmap', rec.win]); continue; }
-    if (Date.now() - rec.startedAt > STARTUP_RACE_MS) return;  // down, and past the race
+    if (rec.dead || !rec.hidden) return; // a show landed; drain() maps it
+    if (await onScreen(rec)) {
+      await xdo(['windowunmap', rec.win]);
+      continue;
+    }
+    if (Date.now() - rec.startedAt > STARTUP_RACE_MS) return; // down, and past the race
   }
 }
 
@@ -232,9 +241,12 @@ async function findWindow(title, rec, tries = 50) {
   return null;
 }
 
-async function create(id, { cwd, startCmd }) {
+async function create(id, { cwd, startCmd, env }) {
   if (embeds.has(id)) return;
-  if (!parentXid) { log.warn('no parent XID (not X11?); cannot embed'); return; }
+  if (!parentXid) {
+    log.warn('no parent XID (not X11?); cannot embed');
+    return;
+  }
 
   // Tab ids restart at t1 every launch, so a bare `tabdesk-t1` is not unique on
   // the display: an xterm orphaned by an earlier run (the app exiting without
@@ -245,35 +257,68 @@ async function create(id, { cwd, startCmd }) {
   const title = `tabdesk-${process.pid}-${id}`;
   const shell = process.env.SHELL || '/bin/bash';
   // Run the project command, then drop into an interactive shell so the pane
-  // stays usable after (e.g.) Claude Code exits.
+  // stays usable after an agent session exits.
   const inner = startCmd ? `${startCmd}; exec ${shell} -i` : `exec ${shell} -i`;
 
   const args = [
-    '-into', String(parentXid),   // reparent into the Electron window at launch
-    '-T', title,                  // set the initial title so we can find it…
-    '-xrm', 'XTerm*allowTitleOps: false', // …and freeze it (apps can't rename)
-    '-b', '0', '-bw', '0',        // no inner padding, no window border
-    '+sb',                        // no scrollbar
-    '-bg', solid(colors.background, '#03060f'),
-    '-fg', solid(colors.foreground, '#eaf4ff'),
-    '-cr', solid(colors.cursor, '#34e2ff'),
-    '-fa', 'DejaVu Sans Mono', '-fs', '11',
-    '-e', shell, '-lc', inner,
+    '-into',
+    String(parentXid), // reparent into the Electron window at launch
+    '-T',
+    title, // set the initial title so we can find it…
+    '-xrm',
+    'XTerm*allowTitleOps: false', // …and freeze it (apps can't rename)
+    '-b',
+    '0',
+    '-bw',
+    '0', // no inner padding, no window border
+    '+sb', // no scrollbar
+    '-bg',
+    solid(colors.background, '#03060f'),
+    '-fg',
+    solid(colors.foreground, '#eaf4ff'),
+    '-cr',
+    solid(colors.cursor, '#34e2ff'),
+    '-fa',
+    'DejaVu Sans Mono',
+    '-fs',
+    '11',
+    '-e',
+    shell,
+    '-lc',
+    inner,
   ];
 
-  const rec = { id, title, proc: null, win: null, applied: null, pending: null, busy: false,
-                mapped: false, hidden: false, ready: false, dead: false, wchar: null,
-                settle: null, wantFocus: false, startedAt: Date.now(),
-                fails: 0, verified: false };
+  const rec = {
+    id,
+    title,
+    proc: null,
+    win: null,
+    applied: null,
+    pending: null,
+    busy: false,
+    mapped: false,
+    hidden: false,
+    ready: false,
+    dead: false,
+    wchar: null,
+    settle: null,
+    wantFocus: false,
+    startedAt: Date.now(),
+    fails: 0,
+    verified: false,
+  };
   embeds.set(id, rec);
   startActivityPolling();
 
   rec.proc = spawn('xterm', args, {
-    detached: true,               // own process group -> killable as a unit
+    detached: true, // own process group -> killable as a unit
     stdio: 'ignore',
-    cwd: cwd || undefined,        // the shell inherits the terminal's cwd
+    cwd: cwd || undefined, // the shell inherits the terminal's cwd
+    env: env ? { ...process.env, ...env } : process.env,
   });
-  rec.proc.on('exit', () => { rec.dead = true; });
+  rec.proc.on('exit', () => {
+    rec.dead = true;
+  });
 
   const win = await findWindow(title, rec);
   if (!win || rec.dead || !embeds.has(id)) return;
@@ -293,11 +338,11 @@ async function create(id, { cwd, startCmd }) {
   //
   // From here on, mapping is something only apply() does, and it always has a
   // rect to map to.
-  rec.mapped = true;                      // xterm's doing, not ours
+  rec.mapped = true; // xterm's doing, not ours
   if (rec.hidden || !rec.pending) {
     rec.mapped = false;
     rec.applied = null;
-    await unmap(rec);                     // and see that it stays unmapped
+    await unmap(rec); // and see that it stays unmapped
   }
   await drain(rec);
 }
@@ -310,10 +355,18 @@ const APPLY_RETRIES = 3;
 const APPLY_RETRY_MS = 200;
 
 async function apply(rec, rect) {
-  const args = ['windowmove', rec.win, String(rect.x), String(rect.y),
-                'windowsize', rec.win, String(rect.w), String(rect.h)];
+  const args = [
+    'windowmove',
+    rec.win,
+    String(rect.x),
+    String(rect.y),
+    'windowsize',
+    rec.win,
+    String(rect.w),
+    String(rect.h),
+  ];
   if (!rec.mapped) args.push('windowmap', rec.win);
-  args.push('windowraise', rec.win);   // see raise()
+  args.push('windowraise', rec.win); // see raise()
   // xdotool runs a chain and stops at the first command that fails, so a failed
   // call tells us nothing about how much of it landed. Writing the rect down
   // anyway is what turns one hiccup into a ghost: the next sync sees its own
@@ -322,7 +375,7 @@ async function apply(rec, rect) {
   if ((await xdo(args)) === null) {
     rec.applied = null;
     if (rec.fails++ < APPLY_RETRIES) {
-      if (!rec.pending) rec.pending = rect;   // a newer rect wins over this one
+      if (!rec.pending) rec.pending = rect; // a newer rect wins over this one
       await wait(APPLY_RETRY_MS);
     }
     return;
@@ -339,18 +392,24 @@ async function apply(rec, rect) {
     rec.verified = true;
     if (!(await onScreen(rec)) || !(await sized(rec, rect))) {
       rec.applied = null;
-      rec.mapped = false;      // make the retry map it explicitly
+      rec.mapped = false; // make the retry map it explicitly
       rec.pending = rect;
       return;
     }
   }
   // First time on screen — the renderer can drop its placeholder now.
-  if (!rec.ready) { rec.ready = true; if (notifyReady) notifyReady(rec.id); }
+  if (!rec.ready) {
+    rec.ready = true;
+    if (notifyReady) notifyReady(rec.id);
+  }
   // A focus asked for before the window existed (opening a tab starts xterm and
   // selects it in the same breath) lands here, once there is something to focus.
   // Not awaited: focus() retries for up to a second, and drain() is still on the
   // hook for the next resize frame.
-  if (rec.wantFocus) { rec.wantFocus = false; focus(rec.id); }
+  if (rec.wantFocus) {
+    rec.wantFocus = false;
+    focus(rec.id);
+  }
 }
 
 // Put the keyboard in this terminal.
@@ -388,7 +447,10 @@ async function focusStuck(rec) {
 async function focus(id) {
   const rec = embeds.get(id);
   if (!rec || rec.dead) return;
-  if (!rec.win || !rec.mapped || rec.hidden) { rec.wantFocus = true; return; }
+  if (!rec.win || !rec.mapped || rec.hidden) {
+    rec.wantFocus = true;
+    return;
+  }
   const seq = ++focusSeq;
   for (const delay of FOCUS_TRIES) {
     if (delay) await wait(delay);
@@ -476,9 +538,9 @@ async function drain(rec) {
       if (rec.hidden) {
         if (!rec.mapped) break;
         rec.mapped = false;
-        rec.applied = null;   // force a full move+size on the next show
+        rec.applied = null; // force a full move+size on the next show
         await unmap(rec);
-        continue;             // a show may have landed during the round trip
+        continue; // a show may have landed during the round trip
       }
       if (!rec.pending) break;
       const rect = rec.pending;
@@ -503,8 +565,10 @@ function place(id, rect) {
   if (!rec) return;
   rec.hidden = false;
   const norm = {
-    x: Math.round(rect.x), y: Math.round(rect.y),
-    w: Math.max(1, Math.round(rect.w)), h: Math.max(1, Math.round(rect.h)),
+    x: Math.round(rect.x),
+    y: Math.round(rect.y),
+    w: Math.max(1, Math.round(rect.w)),
+    h: Math.max(1, Math.round(rect.h)),
   };
   // latest-wins: drain() collapses a burst of resize frames into one move.
   rec.pending = norm;
@@ -541,10 +605,20 @@ function kill(id) {
   const rec = embeds.get(id);
   if (!rec) return;
   embeds.delete(id);
-  if (rec.settle) { clearTimeout(rec.settle); rec.settle = null; }
+  if (rec.settle) {
+    clearTimeout(rec.settle);
+    rec.settle = null;
+  }
   if (rec.proc && !rec.proc.killed) {
-    try { process.kill(-rec.proc.pid, 'SIGTERM'); }
-    catch (_) { try { rec.proc.kill(); } catch (_) { /* gone */ } }
+    try {
+      process.kill(-rec.proc.pid, 'SIGTERM');
+    } catch (_) {
+      try {
+        rec.proc.kill();
+      } catch (_) {
+        /* gone */
+      }
+    }
   }
 }
 
@@ -554,6 +628,15 @@ function killAll() {
 }
 
 module.exports = {
-  init, create, place, hide, focus, insert, kill, killAll,
-  setTheme, setReadyNotifier, setActivityNotifier,
+  init,
+  create,
+  place,
+  hide,
+  focus,
+  insert,
+  kill,
+  killAll,
+  setTheme,
+  setReadyNotifier,
+  setActivityNotifier,
 };
