@@ -22,7 +22,7 @@ const autonomy = require('./autonomy');
 const agents = require('./agents');
 const history = require('./history');
 const projectsRoot = require('./projects-root');
-const portable = require('./portable');
+const { createAgentRuntimes } = require('./runtimes');
 const updater = require('./updater');
 const usageLimits = require('./usage-limits');
 const diskUsage = require('./disk-usage');
@@ -33,7 +33,6 @@ const kimiLimits = require('./kimi-limits');
 const droidLimits = require('./droid-limits');
 const activity = require('./activity');
 const asking = require('./asking');
-const instructions = require('./instructions');
 const { createExtensions } = require('./extensions');
 const tray = require('./tray');
 const syncConfig = require('./sync/config');
@@ -67,12 +66,51 @@ const projectFiles = createProjectFiles();
 const terminalLinks = createTerminalLinks({ projectFiles, shell });
 const extensions = createExtensions({ validProject: async (dir) => (await projectFiles.resolveOwner(dir)).ok });
 
+function isValidInstructionProject(projectPath) {
+  const root = projectsRoot.resolve();
+  if (!root || typeof projectPath !== 'string' || !projectPath) return false;
+  const resolved = path.resolve(projectPath);
+  return resolved === root || path.dirname(resolved) === root;
+}
+
+const runtimes = createAgentRuntimes({
+  homeDir: os.homedir(),
+  userDataDir: () => app.getPath('userData'),
+  projectsRoot: () => projectsRoot.resolve(),
+  appVersion: () => app.getVersion(),
+  env: process.env,
+  settings,
+  isValidProject: isValidInstructionProject,
+});
+syncBundle.setPortable(runtimes.portable);
+app.on('will-quit', () => runtimes.dispose());
+
+function notifyPortableImported(win, result) {
+  const runtimeChanged =
+    result.runtimesWritten ||
+    result.optionsWritten ||
+    result.prefsChanged.includes('defaultRuntime');
+  if (!runtimeChanged || win.isDestroyed()) return;
+  const snap = runtimes.rendererBridge().bootSnapshot();
+  const models = { ...model.allFor() };
+  for (const [key, val] of Object.entries(snap.launchOptions || {})) {
+    if (key.startsWith('model|')) models[key.slice('model|'.length)] = val;
+  }
+  win.webContents.send('portable:imported', {
+    models,
+    byProject: snap.byProject,
+    launchOptions: snap.launchOptions,
+    defaultRuntime: snap.defaultRuntime,
+  });
+}
+
 function registerExtensions(win) {
-  ipcMain.handle('instructions:list', (event, projectPath) => instructions.list(projectPath));
+  ipcMain.handle('instructions:list', (event, projectPath) =>
+    runtimes.instructions.list(projectPath));
   ipcMain.handle('instructions:read', (event, { agent, scope, projectPath } = {}) =>
-    instructions.read(agent, scope, projectPath));
+    runtimes.instructions.read(agent, scope, projectPath));
   ipcMain.handle('instructions:write', (event, { agent, scope, projectPath, content } = {}) =>
-    instructions.write(agent, scope, projectPath, content));
+    runtimes.instructions.write(agent, scope, projectPath, content));
   for (const [channel, method] of Object.entries({
     list: 'list', read: 'read', write: 'write', create: 'create',
     preview: 'preview', install: 'install', remove: 'remove', 'set-enabled': 'setEnabled',
@@ -1760,26 +1798,28 @@ app.whenReady().then(async () => {
   });
 
   ipcMain.handle('portable:scan', () => {
-    try { return { ok: true, scan: portable.scan() }; }
+    try { return { ok: true, scan: runtimes.portable.scan() }; }
     catch (err) { return { ok: false, error: String(err.message || err) }; }
   });
 
   ipcMain.handle('portable:export', async (event, slugs) => {
     const owner = BrowserWindow.fromWebContents(event.sender);
     const res = await dialog.showSaveDialog(owner, {
-      defaultPath: path.join(app.getPath('documents') || os.homedir(), portable.suggestedName()),
+      defaultPath: path.join(app.getPath('documents') || os.homedir(), runtimes.portable.suggestedName()),
       filters: [{ name: 'TabDesk bundle', extensions: ['tabdesk'] }],
     });
     if (res.canceled || !res.filePath) return { ok: false, canceled: true };
     try {
-      const bundle = portable.buildBundle({ slugs: Array.isArray(slugs) ? slugs : null });
-      const written = portable.writeBundle(res.filePath, bundle);
+      const bundle = runtimes.portable.buildBundle({ slugs: Array.isArray(slugs) ? slugs : null });
+      const written = runtimes.portable.writeBundle(res.filePath, bundle);
+      const stats = runtimes.portable.countBundleStats(bundle);
       return {
         ok: true,
         path: written.path,
         bytes: written.bytes,
-        projects: bundle.projects.length,
-        memoryFiles: bundle.projects.reduce((n, p) => n + p.memory.length, 0),
+        projects: stats.projects,
+        memoryFiles: stats.memoryFiles,
+        instructionFiles: stats.instructionFiles,
       };
     } catch (err) {
       return { ok: false, error: String(err.message || err) };
@@ -1798,9 +1838,9 @@ app.whenReady().then(async () => {
     });
     if (res.canceled || !res.filePaths.length) return { ok: false, canceled: true };
     try {
-      const bundle = portable.readBundle(res.filePaths[0]);
+      const bundle = runtimes.portable.readBundle(res.filePaths[0]);
       pendingBundles.set(event.sender.id, bundle);
-      return { ok: true, file: res.filePaths[0], plan: portable.plan(bundle) };
+      return { ok: true, file: res.filePaths[0], plan: runtimes.portable.plan(bundle) };
     } catch (err) {
       pendingBundles.delete(event.sender.id);
       return { ok: false, error: String(err.message || err) };
@@ -1834,7 +1874,7 @@ app.whenReady().then(async () => {
     try {
       const bundle = await syncBundle.pull(deviceId);
       pendingBundles.set(event.sender.id, bundle);
-      return { ok: true, plan: portable.plan(bundle), source: 'remote' };
+      return { ok: true, plan: runtimes.portable.plan(bundle), source: 'remote' };
     } catch (err) {
       pendingBundles.delete(event.sender.id);
       return syncFail(err);
@@ -1990,7 +2030,7 @@ app.whenReady().then(async () => {
   ipcMain.handle('portable:replan', (event) => {
     const bundle = pendingBundles.get(event.sender.id);
     if (!bundle) return { ok: false, error: 'no bundle open' };
-    try { return { ok: true, plan: portable.plan(bundle) }; }
+    try { return { ok: true, plan: runtimes.portable.plan(bundle) }; }
     catch (err) { return { ok: false, error: String(err.message || err) }; }
   });
 
@@ -1998,17 +2038,15 @@ app.whenReady().then(async () => {
     const bundle = pendingBundles.get(event.sender.id);
     if (!bundle) return { ok: false, error: 'no bundle open' };
     let result;
-    try { result = portable.apply(bundle, options || {}); }
+    try { result = runtimes.portable.apply(bundle, options || {}); }
     catch (err) { return { ok: false, error: String(err.message || err) }; }
     if (!result.ok) return result;
 
-    // An import can change theme, language and model choices out from under the
-    // main window — re-push all three rather than leave it showing stale state.
+    // An import can change theme, language, default runtime, and launch choices
+    // out from under the main window — re-push rather than leave stale state.
     if (result.prefsChanged.includes('theme')) applyTheme(win);
     if (result.prefsChanged.includes('language')) applyLanguage(win);
-    if (result.modelsWritten && !win.isDestroyed()) {
-      win.webContents.send('portable:imported', { models: model.allFor() });
-    }
+    notifyPortableImported(win, result);
     return result;
   });
 

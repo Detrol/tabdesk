@@ -12,14 +12,17 @@
   const exList = $('pt-ex-list');
   const imList = $('pt-im-list');
 
-  let scan = null;      // what this machine has
-  let currentPlan = null;   // the diff of the bundle currently open
-  let syncReady = false;    // a server is configured and its host key accepted
+  let scan = null; // what this machine has
+  let currentPlan = null; // the diff of the bundle currently open
+  let syncReady = false; // a server is configured and its host key accepted
   let mode = 'export';
 
-  const fmtBytes = (n) => (n < 1024 ? `${n} B`
-    : n < 1024 * 1024 ? `${(n / 1024).toFixed(0)} kB`
-    : `${(n / (1024 * 1024)).toFixed(1)} MB`);
+  const fmtBytes = (n) =>
+    n < 1024
+      ? `${n} B`
+      : n < 1024 * 1024
+        ? `${(n / 1024).toFixed(0)} kB`
+        : `${(n / (1024 * 1024)).toFixed(1)} MB`;
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -49,13 +52,38 @@
   tabs.export.addEventListener('click', () => setMode('export'));
   tabs.import.addEventListener('click', () => setMode('import'));
   $('pt-close').addEventListener('click', () => window.api.close());
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') window.api.close(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') window.api.close();
+  });
 
   // ---- export ----
 
   function renderExport() {
     exList.textContent = '';
     if (!scan) return;
+
+    const globalData = scan.global || { instructions: [], memories: [] };
+    const globalInstrCount = (globalData.instructions || []).length;
+    const globalMemCount = (globalData.memories || []).reduce((n, g) => n + (g.fileCount || 0), 0);
+    if (globalInstrCount || globalMemCount) {
+      const li = el('li', 'pt-item');
+      const label = el('label');
+      const box = el('input');
+      box.type = 'checkbox';
+      box.checked = true;
+      box.dataset.slug = '__global__';
+
+      const bits = [];
+      if (globalMemCount) bits.push(window.t('portable.nMemory', { n: globalMemCount }));
+      if (globalInstrCount) bits.push(window.t('portable.nInstructions', { n: globalInstrCount }));
+      label.append(
+        box,
+        el('span', 'pt-name', window.t('portable.globalItem')),
+        el('span', 'pt-badge', bits.join(' · ')),
+      );
+      li.append(label);
+      exList.append(li);
+    }
 
     for (const project of scan.projects) {
       const li = el('li', 'pt-item');
@@ -68,11 +96,17 @@
 
       const bits = [];
       if (project.memoryCount) bits.push(window.t('portable.nMemory', { n: project.memoryCount }));
-      if (project.hasClaudeMd) bits.push('CLAUDE.md');
-      if (project.model) bits.push(project.model);
+      if (Array.isArray(project.instructionFiles) && project.instructionFiles.length) {
+        bits.push(project.instructionFiles.join(', '));
+      }
+      if (project.runtimeLabel) bits.push(project.runtimeLabel);
+      if (project.optionCount) bits.push(window.t('portable.nOptions', { n: project.optionCount }));
 
-      label.append(box, el('span', 'pt-name', project.name),
-                   el('span', 'pt-badge', bits.join(' · ')));
+      label.append(
+        box,
+        el('span', 'pt-name', project.name),
+        el('span', 'pt-badge', bits.join(' · ')),
+      );
       // A project whose path we couldn't reconstruct travels by slug alone.
       if (!project.path) label.append(el('span', 'pt-path', project.slug));
       li.append(label);
@@ -83,22 +117,26 @@
     $('pt-ex-summary').textContent = window.t('portable.exSummary', {
       projects: totals.projects,
       memory: totals.memoryFiles,
-      claudeMd: totals.claudeMd,
-      models: totals.models,
+      instructions: totals.instructionFiles,
+      choices: totals.runtimeChoices,
       size: fmtBytes(totals.bytes),
     });
   }
 
-  const checkAll = (on) => exList.querySelectorAll('input[type=checkbox]')
-    .forEach((box) => { box.checked = on; });
+  const checkAll = (on) =>
+    exList.querySelectorAll('input[type=checkbox]').forEach((box) => {
+      box.checked = on;
+    });
 
   $('pt-ex-all').addEventListener('click', () => checkAll(true));
   $('pt-ex-none').addEventListener('click', () => checkAll(false));
 
   // Which projects the export tab has ticked. Shared by "Export…" and
   // "Send to server" so the two never disagree about what is being sent.
-  const selectedSlugs = () => [...exList.querySelectorAll('input[type=checkbox]')]
-    .filter((box) => box.checked).map((box) => box.dataset.slug);
+  const selectedSlugs = () =>
+    [...exList.querySelectorAll('input[type=checkbox]')]
+      .filter((box) => box.checked)
+      .map((box) => box.dataset.slug);
 
   $('pt-export-btn').addEventListener('click', async () => {
     const slugs = selectedSlugs();
@@ -119,8 +157,10 @@
     if (res && res.ok) {
       out.className = 'pt-result';
       out.textContent = window.t('portable.exDone', {
-        file: res.path, size: fmtBytes(res.bytes),
-        projects: res.projects, memory: res.memoryFiles,
+        file: res.path,
+        size: fmtBytes(res.bytes),
+        projects: res.projects,
+        memory: res.memoryFiles,
       });
     } else {
       out.className = 'pt-result bad';
@@ -134,29 +174,70 @@
   function renderPlan(plan) {
     imList.textContent = '';
 
+    const globalCounts = { new: 0, changed: 0, same: 0 };
+    for (const item of plan.globalInstructions || []) {
+      if (globalCounts[item.status] !== undefined) globalCounts[item.status]++;
+    }
+    for (const group of plan.globalMemories || []) {
+      for (const file of group.files || []) {
+        if (globalCounts[file.status] !== undefined) globalCounts[file.status]++;
+      }
+    }
+    if (globalCounts.new || globalCounts.changed || globalCounts.same) {
+      const head = el('li', 'pt-item');
+      head.append(el('span', 'pt-name', window.t('portable.globalItem')));
+      for (const kind of ['new', 'changed', 'same']) {
+        if (globalCounts[kind]) {
+          head.append(
+            el(
+              'span',
+              `pt-badge ${kind}`,
+              window.t(`portable.st.${kind}`, { n: globalCounts[kind] }),
+            ),
+          );
+        }
+      }
+      imList.append(head);
+    }
+
     // Anything the import can't take goes to the top: a row that scrolls out of
     // sight reads as a row that isn't there.
-    const problem = (p) => Boolean(p.skipped || (p.claudeMd && p.claudeMd.status === 'no-project'));
-    const ordered = [...plan.projects].sort((a, b) => (problem(b) ? 1 : 0) - (problem(a) ? 1 : 0));
+    const hasMissingProject = (p) =>
+      Array.isArray(p.instructions) && p.instructions.some((i) => i.status === 'no-project');
+    const problem = (p) => Boolean(p.skipped || hasMissingProject(p));
+    const ordered = [...(plan.projects || [])].sort(
+      (a, b) => (problem(b) ? 1 : 0) - (problem(a) ? 1 : 0),
+    );
 
     for (const project of ordered) {
       const head = el('li', 'pt-item');
       head.append(el('span', 'pt-name', project.name));
       if (project.skipped) {
-        head.append(el('span', 'pt-badge blocked',
-          window.t('portable.st.unplaceableN', { n: project.fileCount || 0 })));
+        head.append(
+          el(
+            'span',
+            'pt-badge blocked',
+            window.t('portable.st.unplaceableN', { n: project.fileCount || 0 }),
+          ),
+        );
       } else {
         const counts = { new: 0, changed: 0, same: 0 };
-        for (const file of project.memory) counts[file.status]++;
-        if (project.claudeMd && counts[project.claudeMd.status] !== undefined) {
-          counts[project.claudeMd.status]++;
+        for (const file of project.memory || []) {
+          if (counts[file.status] !== undefined) counts[file.status]++;
+        }
+        for (const instr of project.instructions || []) {
+          if (counts[instr.status] !== undefined) counts[instr.status]++;
         }
         for (const kind of ['new', 'changed', 'same']) {
-          if (counts[kind]) head.append(el('span', `pt-badge ${kind}`, window.t(`portable.st.${kind}`, { n: counts[kind] })));
+          if (counts[kind]) {
+            head.append(
+              el('span', `pt-badge ${kind}`, window.t(`portable.st.${kind}`, { n: counts[kind] })),
+            );
+          }
         }
         // The slug moved because this machine's home differs — worth showing.
         if (project.slugChanged) head.append(el('span', 'pt-path', project.slug));
-        if (project.claudeMd && project.claudeMd.status === 'no-project') {
+        if (hasMissingProject(project)) {
           head.append(el('span', 'pt-badge blocked', window.t('portable.st.noProject')));
         }
       }
@@ -177,9 +258,12 @@
     const dropped = $('pt-im-dropped');
     const lost = [];
     if (plan.totals.unplaceableFiles) {
-      lost.push(window.t('portable.imDropped', {
-        files: plan.totals.unplaceableFiles, projects: plan.totals.unplaceable,
-      }));
+      lost.push(
+        window.t('portable.imDropped', {
+          files: plan.totals.unplaceableFiles,
+          projects: plan.totals.unplaceable,
+        }),
+      );
     }
     if (plan.totals.noProject) {
       lost.push(window.t('portable.imNoProject', { n: plan.totals.noProject }));
@@ -192,7 +276,9 @@
     rewrite.classList.toggle('hidden', !plan.rewriting);
     if (plan.rewriting) {
       rewrite.textContent = window.t('portable.imRewrite', {
-        from: source.home || '?', to: plan.localHome, n: plan.totals.pathRewrites,
+        from: source.home || '?',
+        to: plan.localHome,
+        n: plan.totals.pathRewrites,
       });
     }
 
@@ -255,7 +341,10 @@
     const wrap = $('pt-peers');
     // Nothing configured is the common case for everyone who is not syncing.
     // Say nothing rather than advertise a feature that would only error.
-    if (!ready || !ready.ok) { wrap.classList.add('hidden'); return; }
+    if (!ready || !ready.ok) {
+      wrap.classList.add('hidden');
+      return;
+    }
 
     syncReady = true;
     if (mode === 'export') $('pt-push-btn').classList.remove('hidden');
@@ -277,10 +366,15 @@
     note.textContent = '';
     for (const p of res.peers) {
       const li = document.createElement('li');
-      const meta = el('span', 'pt-peer-meta',
+      const meta = el(
+        'span',
+        'pt-peer-meta',
         window.t('portable.peers.meta', {
-          projects: p.projects, memory: p.memoryFiles, when: fmtWhen(p.updatedAt),
-        }));
+          projects: p.projects,
+          memory: p.memoryFiles,
+          when: fmtWhen(p.updatedAt),
+        }),
+      );
       const btn = el('button', 'pt-link', window.t('portable.peers.fetch'));
       btn.addEventListener('click', async () => {
         btn.disabled = true;
@@ -312,7 +406,9 @@
     }
     out.className = 'pt-result';
     out.textContent = window.t('portable.push.ok', {
-      projects: res.projects, memory: res.memoryFiles, size: fmtBytes(res.bytes),
+      projects: res.projects,
+      memory: res.memoryFiles,
+      size: fmtBytes(res.bytes),
     });
   });
 
@@ -321,8 +417,8 @@
     btn.disabled = true;
     const res = await window.api.applyBundle({
       memory: $('pt-opt-memory').checked,
-      claudeMd: $('pt-opt-claudemd').checked,
-      models: $('pt-opt-models').checked,
+      instructions: $('pt-opt-instructions').checked,
+      runtimeChoices: $('pt-opt-choices').checked,
       prefs: $('pt-opt-prefs').checked,
       overwrite: $('pt-opt-overwrite').checked,
     });
@@ -337,15 +433,21 @@
     }
 
     out.className = 'pt-result';
-    const conflicts = res.skipped.filter((s) => s.why === 'conflict' || s.why === 'conflict-model').length;
+    const conflicts = res.skipped.filter(
+      (s) => s.why === 'conflict' || s.why === 'conflict-runtime' || s.why === 'conflict-option',
+    ).length;
+    const choicesWritten =
+      typeof res.choicesWritten === 'number'
+        ? res.choicesWritten
+        : (res.runtimesWritten || 0) + (res.optionsWritten || 0);
     let text = window.t('portable.imDone', {
       written: res.written.length,
-      models: res.modelsWritten,
+      choices: choicesWritten,
       backup: res.backup,
     });
     if (conflicts) text += ' ' + window.t('portable.imConflicts', { n: conflicts });
-    // Everything else that got skipped — unplaceable projects, CLAUDE.md with
-    // nowhere to go, names that failed the safety check.
+    // Everything else that got skipped — unplaceable projects, instruction files
+    // with nowhere to go, names that failed the safety check.
     const dropped = res.skipped.length - conflicts;
     if (dropped) text += ' ' + window.t('portable.imSkipped', { n: dropped });
     if (res.failed.length) text += ' ' + window.t('portable.imFailed', { n: res.failed.length });
@@ -370,7 +472,9 @@
       scan = res.scan;
       renderExport();
     } else {
-      $('pt-ex-summary').textContent = window.t('portable.err.scan', { error: (res && res.error) || '' });
+      $('pt-ex-summary').textContent = window.t('portable.err.scan', {
+        error: (res && res.error) || '',
+      });
     }
   }
 

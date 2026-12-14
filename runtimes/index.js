@@ -4,6 +4,7 @@ const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
 const kit = require('./kit');
+const { createPortable } = require('./portable');
 
 const ASKING_BULLET = /^[ \t]{0,4}[●•][ \t]+\S/;
 const ASKING_WRAP = /^[ \t]{2,}\S/;
@@ -289,7 +290,23 @@ function emptyStatsPayload() {
 
 function createAgentRuntimes(options = {}) {
   const homeDir = path.resolve(options.homeDir || os.homedir());
-  const userDataDir = options.userDataDir ? path.resolve(options.userDataDir) : null;
+  const getUserDataDir = () => {
+    const raw =
+      typeof options.userDataDir === 'function' ? options.userDataDir() : options.userDataDir;
+    return raw ? path.resolve(raw) : null;
+  };
+  const getProjectsRoot = () => {
+    const raw =
+      typeof options.projectsRoot === 'function' ? options.projectsRoot() : options.projectsRoot;
+    return raw ? path.resolve(raw) : null;
+  };
+  const getAppVersion = () =>
+    (typeof options.appVersion === 'function' ? options.appVersion() : options.appVersion) || null;
+  const getHostname = () =>
+    (typeof options.hostname === 'function' ? options.hostname() : options.hostname) ||
+    os.hostname();
+  const userDataDir =
+    typeof options.userDataDir === 'string' ? path.resolve(options.userDataDir) : null;
   const env = { ...(options.env || process.env) };
   const settings = options.settings || createMemorySettings();
   const isValidProject =
@@ -1069,20 +1086,24 @@ function createAgentRuntimes(options = {}) {
     return aggregate;
   }
 
-  const portable = {
-    scan: () => ({
-      format: 'tabdesk-portable',
-      version: 2,
-      runtimes: definitions.map((def) => ({
-        id: def.id,
-        instructions: def.instructions || null,
-        hasMemory: Boolean(def.memory),
-      })),
-    }),
-    buildBundle: () => ({ ok: false, error: 'not implemented' }),
-    plan: () => ({ ok: false, error: 'not implemented' }),
-    apply: () => ({ ok: false, error: 'not implemented' }),
-  };
+  const portable = createPortable({
+    ctx,
+    definitions,
+    byId,
+    settings,
+    getProjectsRoot,
+    getUserDataDir,
+    getAppVersion,
+    getHostname,
+    readProjectRuntimesMap,
+    readLaunchOptionsMap,
+    readConfiguredDefaultRuntime,
+    resolveGlobalInstructionPath,
+    findOption,
+    isOptionValueValid,
+    optionKey,
+    emit,
+  });
 
   function extensionDrivers() {
     const installedIds = new Set(installedDefinitions().map((d) => d.id));

@@ -20,8 +20,23 @@
 // it is the newest state of each machine, and the receiving side diffs it.
 
 const path = require('path');
-const portable = require('../portable');
+let portable = require('../portable');
 const config = require('./config');
+
+function setPortable(impl) {
+  if (impl) portable = impl;
+}
+
+function summarizeBundle(bundle) {
+  if (typeof portable.countBundleStats === 'function') {
+    return portable.countBundleStats(bundle);
+  }
+  const projects = Array.isArray(bundle && bundle.projects) ? bundle.projects : [];
+  return {
+    projects: projects.length,
+    memoryFiles: projects.reduce((n, p) => n + ((p && p.memory) || []).length, 0),
+  };
+}
 const transport = require('./transport-sftp');
 const tcrypto = require('./crypto');
 const keys = require('./keys');
@@ -51,7 +66,8 @@ async function ensureDir(sftp, dir) {
       sftp.mkdir(cur, (err) => {
         // Racing another client to the same directory is fine; anything else
         // is not, and will surface on the write that follows anyway.
-        if (err && err.code !== 4) reject(err); else resolve();
+        if (err && err.code !== 4) reject(err);
+        else resolve();
       });
     });
   }
@@ -80,9 +96,13 @@ function getFile(sftp, src) {
     const rs = sftp.createReadStream(src);
     // SFTP reports a missing file as status 2, which would otherwise reach the
     // UI as the string "2" and get looked up as a translation key.
-    rs.on('error', (err) => reject(Object.assign(err, {
-      code: err && err.code === 2 ? 'no-bundle' : (err && err.code) || 'read',
-    })));
+    rs.on('error', (err) =>
+      reject(
+        Object.assign(err, {
+          code: err && err.code === 2 ? 'no-bundle' : (err && err.code) || 'read',
+        }),
+      ),
+    );
     rs.on('data', (c) => chunks.push(c));
     rs.on('end', () => resolve(Buffer.concat(chunks)));
   });
@@ -92,7 +112,10 @@ function readdir(sftp, dir) {
   return new Promise((resolve, reject) => {
     sftp.readdir(dir, (err, list) => {
       // An empty remote is the normal state before the first push, not an error.
-      if (err) { resolve([]); return; }
+      if (err) {
+        resolve([]);
+        return;
+      }
       resolve(list);
     });
   });
@@ -110,7 +133,11 @@ async function withConnection(fn) {
     await remoteFormat.require2(sftp, cfg);
     return await fn(sftp, cfg, k);
   } finally {
-    try { conn.end(); } catch (_) { /* already gone */ }
+    try {
+      conn.end();
+    } catch (_) {
+      /* already gone */
+    }
   }
 }
 
@@ -119,6 +146,7 @@ async function push(slugs) {
   const { deviceId, deviceName } = config.identity();
   const bundle = portable.buildBundle({ slugs: Array.isArray(slugs) ? slugs : null });
   const blob = portable.packBundle(bundle);
+  const stats = summarizeBundle(bundle);
 
   return withConnection(async (sftp, cfg, k) => {
     await ensureDir(sftp, remote(cfg, BUNDLES));
@@ -129,22 +157,33 @@ async function push(slugs) {
     // advertises a bundle that is not there yet.
     // The device id stays in the clear: it is a random UUID and says nothing.
     // The name, and what the device holds, do not.
-    await putFile(sftp, remote(cfg, DEVICES, deviceId), tcrypto.seal(k.meta, Buffer.from(JSON.stringify({
-      deviceId,
-      deviceName,
-      updatedAt: new Date().toISOString(),
-      projects: bundle.projects.length,
-      memoryFiles: bundle.projects.reduce((n, p) => n + p.memory.length, 0),
-      bytes: blob.length,
-    }), 'utf8'), `device|${deviceId}`));
+    await putFile(
+      sftp,
+      remote(cfg, DEVICES, deviceId),
+      tcrypto.seal(
+        k.meta,
+        Buffer.from(
+          JSON.stringify({
+            deviceId,
+            deviceName,
+            updatedAt: new Date().toISOString(),
+            projects: stats.projects,
+            memoryFiles: stats.memoryFiles,
+            bytes: blob.length,
+          }),
+          'utf8',
+        ),
+        `device|${deviceId}`,
+      ),
+    );
 
     return {
       ok: true,
       deviceId,
       deviceName,
       bytes: blob.length,
-      projects: bundle.projects.length,
-      memoryFiles: bundle.projects.reduce((n, p) => n + p.memory.length, 0),
+      projects: stats.projects,
+      memoryFiles: stats.memoryFiles,
     };
   });
 }
@@ -160,7 +199,8 @@ async function peers() {
         // eslint-disable-next-line no-await-in-loop
         const raw = await getFile(sftp, remote(cfg, DEVICES, entry.filename));
         const rec = JSON.parse(
-          tcrypto.open(k.meta, raw, `device|${entry.filename}`).toString('utf8'));
+          tcrypto.open(k.meta, raw, `device|${entry.filename}`).toString('utf8'),
+        );
         if (!rec.deviceId || rec.deviceId === deviceId) continue;
         out.push(rec);
       } catch (_) {
@@ -189,4 +229,4 @@ async function pull(deviceId) {
   });
 }
 
-module.exports = { push, peers, pull };
+module.exports = { push, peers, pull, setPortable };

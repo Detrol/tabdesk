@@ -1,3 +1,4 @@
+const fs = require('fs');
 const path = require('path');
 const kit = require('../kit');
 
@@ -41,6 +42,42 @@ module.exports = {
   instructions: {
     project: 'CLAUDE.md',
     global: (ctx) => path.join(homeDir(ctx), 'CLAUDE.md'),
+  },
+  memory: {
+    slugFor: kit.slugify,
+    projectDir: (ctx, projectPath) =>
+      path.join(homeDir(ctx), 'projects', kit.slugify(projectPath), 'memory'),
+    listOrphans(ctx, claimedProjectPaths) {
+      const projectsDir = path.join(homeDir(ctx), 'projects');
+      const claimed = new Set((claimedProjectPaths || []).map((p) => kit.slugify(p)));
+      const homeSlug = kit.slugify(ctx.homeDir);
+      let entries = [];
+      try {
+        entries = fs.readdirSync(projectsDir, { withFileTypes: true });
+      } catch (_) {
+        return [];
+      }
+      const out = [];
+      for (const entry of entries) {
+        if (!entry.isDirectory() || claimed.has(entry.name)) continue;
+        out.push({
+          slug: entry.name,
+          dir: path.join(projectsDir, entry.name, 'memory'),
+          anchored: entry.name.startsWith(homeSlug),
+        });
+      }
+      return out;
+    },
+    resolveOrphan(ctx, { slug, sourceHome }) {
+      const srcSlug = kit.slugify(sourceHome || '');
+      const rawSlug = String(slug || '');
+      if (!srcSlug || !rawSlug.startsWith(srcSlug)) return null;
+      const localSlug = kit.slugify(ctx.homeDir) + kit.slugify(rawSlug.slice(srcSlug.length));
+      return {
+        slug: localSlug,
+        dir: path.join(homeDir(ctx), 'projects', localSlug, 'memory'),
+      };
+    },
   },
   syncProtected: ['CLAUDE.md', '.claude'],
   tui: {
