@@ -304,11 +304,17 @@ function setup(stage, { installedAgents, restoredTabs }) {
         return 'paste from clipboard';
       },
       openExternal: (url) => { state.openedUrls.push(url); },
-      resolveTerminalLinks: async ({ candidates } = {}) => ({
+      resolveTerminalLinks: async ({ candidates, labels } = {}) => ({
         results: (candidates || []).map((c) => {
           const p = (c.path || '').replace(/^file:\\/\\//i, '');
           if (p.includes('main.js') || p.includes('README.md')) {
             return { exists: true, resolvedPath: p.startsWith('/') ? p : '/fixture/' + p, kind: 'file' };
+          }
+          return { exists: false, resolvedPath: '' };
+        }),
+        labelResults: (labels || []).map((l) => {
+          if (l.text === 'Läs överlämningen') {
+            return { exists: true, resolvedPath: '/fixture/main.js', kind: 'file', line: 9 };
           }
           return { exists: false, resolvedPath: '' };
         }),
@@ -1194,6 +1200,40 @@ app.whenReady().then(async () => {
       const unsafeBlocked = state.openedUrls.length === urlsBeforeUnsafe
         && state.openedFiles.length === filesBeforeUnsafe;
 
+      // Underlined titled link resolved via transcript fallback in ILinkProvider
+      const labelRow = '  • Läs överlämningen';
+      term.buffer = {
+        active: {
+          getLine(idx) {
+            if (idx !== 0) return undefined;
+            return {
+              isWrapped: false,
+              length: labelRow.length,
+              getCell(col) {
+                const ch = labelRow[col];
+                if (ch === undefined) return undefined;
+                return {
+                  getChars: () => ch,
+                  getWidth: () => 1,
+                  isUnderline: () => (col >= 4 ? 1 : 0),
+                };
+              },
+            };
+          },
+        },
+      };
+      const provided = await new Promise((resolve) => {
+        state.linkProviders[0].provideLinks(1, resolve);
+      });
+      const labelLink = provided && provided[0];
+      if (labelLink) {
+        labelLink.hover(hoverEvent);
+        popover.querySelector('.term-link-copy').click();
+        labelLink.activate();
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      const labelCopiedPath = state.clipboardWrites.at(-1);
+
       return {
         allowNonHttp,
         providerRegistered: state.linkProviders.length === 1,
@@ -1206,6 +1246,8 @@ app.whenReady().then(async () => {
         vscodeLocText,
         vscodeCopiedPath,
         unsafeBlocked,
+        labelLinkText: labelLink && labelLink.text,
+        labelCopiedPath,
         openedFiles: state.openedFiles,
         fileViewTargets: state.fileViewTargets,
       };
@@ -1219,20 +1261,24 @@ app.whenReady().then(async () => {
         && fileLinks.rightClickOnPopoverDidNotPaste
         && fileLinks.copiedPath === '/fixture/main.js',
       JSON.stringify(fileLinks));
-    ok('clicking OSC 8 file:// and Codex vscode://file/ hotlinks routes to Project Files while blocking unsafe schemes',
+    ok('clicking OSC 8 file://, Codex vscode://file/, and transcript-resolved underlined links routes to Project Files',
       fileLinks.vscodePathText === '/fixture/main.js'
         && fileLinks.vscodeLocText === ':18:3'
         && fileLinks.vscodeCopiedPath === '/fixture/main.js'
         && fileLinks.unsafeBlocked
-        && fileLinks.openedFiles.length === 2
+        && fileLinks.labelLinkText === 'Läs överlämningen'
+        && fileLinks.labelCopiedPath === '/fixture/main.js'
+        && fileLinks.openedFiles.length === 3
         && fileLinks.openedFiles[0].line === 42
         && fileLinks.openedFiles[1].line === 18
         && fileLinks.openedFiles[1].column === 3
-        && fileLinks.fileViewTargets.length === 2
+        && fileLinks.openedFiles[2].line === 9
+        && fileLinks.fileViewTargets.length === 3
         && fileLinks.fileViewTargets[0].path === 'main.js'
         && fileLinks.fileViewTargets[0].line === 42
         && fileLinks.fileViewTargets[1].line === 18
-        && fileLinks.fileViewTargets[1].column === 3,
+        && fileLinks.fileViewTargets[1].column === 3
+        && fileLinks.fileViewTargets[2].line === 9,
       JSON.stringify(fileLinks));
   } catch (error) {
     failures += 1;

@@ -1357,6 +1357,8 @@ function materialize(t) {
       termEl,
       getCwd: () => t.cwd,
       getProjectCwd: () => t.projectCwd,
+      getAgent: () => t.agent || runningAgent,
+      getAgentSession: () => t.agentSession || null,
       api: window.api,
       t: window.t,
       onOpenResult: handleTerminalFileResult,

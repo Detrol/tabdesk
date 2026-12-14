@@ -269,10 +269,13 @@
         if (!cell) continue;
         const width = typeof cell.getWidth === 'function' ? cell.getWidth() : 1;
         if (width === 0) continue;
+        const underlined = Boolean(
+          typeof cell.isUnderline === 'function' && cell.isUnderline() !== 0,
+        );
         const text = cell.getChars() || ' ';
         for (let i = 0; i < text.length; i++) {
           chars.push(text[i]);
-          coords.push({ x: col + 1, y: rowNumber, endX: col + width });
+          coords.push({ x: col + 1, y: rowNumber, endX: col + width, underlined });
         }
       }
       return;
@@ -282,7 +285,7 @@
       typeof line.translateToString === 'function' ? line.translateToString(trimRight) : '';
     for (let i = 0; i < str.length; i++) {
       chars.push(str[i]);
-      coords.push({ x: i + 1, y: rowNumber, endX: i + 1 });
+      coords.push({ x: i + 1, y: rowNumber, endX: i + 1, underlined: false });
     }
   }
 
@@ -319,6 +322,7 @@
     const text = chars.join('');
     return {
       text,
+      coords,
       startLineNumber: startIdx + 1,
       endLineNumber: endIdx + 1,
       toBufferRange(startOffset, endOffset) {
@@ -332,6 +336,34 @@
         };
       },
     };
+  }
+
+  const TRIVIAL_UNDERLINE_RE = /^[\s─═_\-•·.,:;!?|/\\()[\]{}<>]+$/;
+
+  function extractUnderlinedSpans(logical, excludedRanges = []) {
+    if (!logical || !logical.text || !Array.isArray(logical.coords)) return [];
+    const { text, coords } = logical;
+    const spans = [];
+    let i = 0;
+    while (i < coords.length) {
+      if (!coords[i] || !coords[i].underlined) {
+        i += 1;
+        continue;
+      }
+      let start = i;
+      while (i < coords.length && coords[i] && coords[i].underlined) i += 1;
+      let end = i;
+
+      while (start < end && /\s/.test(text[start])) start += 1;
+      while (end > start && /\s/.test(text[end - 1])) end -= 1;
+      if (end - start < 2 || end - start > 200) continue;
+
+      const label = text.slice(start, end);
+      if (TRIVIAL_UNDERLINE_RE.test(label) || /^https?:\/\//i.test(label)) continue;
+      if (overlapsSpan(start, end, excludedRanges)) continue;
+      spans.push({ start, end, text: label });
+    }
+    return spans;
   }
 
   function rangeOverlapsLine(range, lineNumber) {
@@ -509,6 +541,8 @@
     termEl,
     getCwd,
     getProjectCwd,
+    getAgent,
+    getAgentSession,
     api,
     t,
     onOpenResult,
@@ -540,38 +574,75 @@
       cache.set(key, { value, expiresAt: Date.now() + CACHE_TTL_MS });
     }
 
-    async function resolveMany(cwd, candidates) {
-      const resolved = new Array(candidates.length).fill(null);
-      const pending = [];
+    async function resolveBatch({ cwd, projectPath, agent, agentSession, candidates, labels }) {
+      const candidateList = Array.isArray(candidates) ? candidates : [];
+      const labelList = Array.isArray(labels) ? labels : [];
+      const resolvedCandidates = new Array(candidateList.length).fill(null);
+      const resolvedLabels = new Array(labelList.length).fill(null);
+      const pendingCandidates = [];
+      const pendingLabels = [];
 
-      for (let i = 0; i < candidates.length; i++) {
-        const item = candidates[i];
+      for (let i = 0; i < candidateList.length; i++) {
+        const item = candidateList[i];
         const key = cacheKey(cwd, item.uri || item.path);
         const hit = readCache(key);
-        if (hit) resolved[i] = hit;
-        else pending.push({ index: i, key, candidate: item });
+        if (hit) resolvedCandidates[i] = hit;
+        else pendingCandidates.push({ index: i, key, candidate: item });
       }
 
-      if (pending.length && api && typeof api.resolveTerminalLinks === 'function') {
+      for (let i = 0; i < labelList.length; i++) {
+        const item = labelList[i];
+        const key = `label\0${agent || ''}\0${agentSession || ''}\0${cwd || ''}\0${item.text}`;
+        const hit = readCache(key);
+        if (hit) resolvedLabels[i] = hit;
+        else pendingLabels.push({ index: i, key, label: item });
+      }
+
+      if (
+        (pendingCandidates.length || pendingLabels.length) &&
+        api &&
+        typeof api.resolveTerminalLinks === 'function'
+      ) {
         try {
           const response = await api.resolveTerminalLinks({
             cwd,
-            candidates: pending.map(({ candidate }) => ({
+            projectPath,
+            agent,
+            agentSession,
+            candidates: pendingCandidates.map(({ candidate }) => ({
               path: candidate.path,
               uri: candidate.uri,
             })),
+            labels: pendingLabels.map(({ label }) => ({ text: label.text })),
           });
           const results = response && Array.isArray(response.results) ? response.results : [];
-          for (let i = 0; i < pending.length; i++) {
+          for (let i = 0; i < pendingCandidates.length; i++) {
             const value = results[i] || { exists: false, resolvedPath: '' };
-            writeCache(pending[i].key, value);
-            resolved[pending[i].index] = value;
+            writeCache(pendingCandidates[i].key, value);
+            resolvedCandidates[pendingCandidates[i].index] = value;
+          }
+          const labelResults =
+            response && Array.isArray(response.labelResults) ? response.labelResults : [];
+          for (let i = 0; i < pendingLabels.length; i++) {
+            const value = labelResults[i] || { exists: false, resolvedPath: '' };
+            writeCache(pendingLabels[i].key, value);
+            resolvedLabels[pendingLabels[i].index] = value;
           }
         } catch (_) {
-          for (const entry of pending) resolved[entry.index] = { exists: false, resolvedPath: '' };
+          for (const entry of pendingCandidates) {
+            resolvedCandidates[entry.index] = { exists: false, resolvedPath: '' };
+          }
+          for (const entry of pendingLabels) {
+            resolvedLabels[entry.index] = { exists: false, resolvedPath: '' };
+          }
         }
       }
-      return resolved;
+      return { results: resolvedCandidates, labelResults: resolvedLabels };
+    }
+
+    async function resolveMany(cwd, candidates) {
+      const { results } = await resolveBatch({ cwd, candidates, labels: [] });
+      return results;
     }
 
     function hasActiveSelection() {
@@ -627,56 +698,96 @@
               }
 
               const rawCandidates = extractFileCandidates(logical.text);
-              if (!rawCandidates.length) {
-                callback(undefined);
-                return;
-              }
+              const excludedRanges = [
+                ...findWebUrlSpans(logical.text),
+                ...rawCandidates.map((c) => [c.start, c.end]),
+              ];
+              const rawLabels = extractUnderlinedSpans(logical, excludedRanges);
 
-              const visible = [];
+              const visibleCandidates = [];
               for (const candidate of rawCandidates) {
                 const range = logical.toBufferRange(candidate.start, candidate.end);
-                if (rangeOverlapsLine(range, bufferLineNumber)) visible.push({ candidate, range });
+                if (rangeOverlapsLine(range, bufferLineNumber)) {
+                  visibleCandidates.push({ candidate, range });
+                }
               }
-              if (!visible.length) {
+
+              const visibleLabels = [];
+              for (const span of rawLabels) {
+                const range = logical.toBufferRange(span.start, span.end);
+                if (rangeOverlapsLine(range, bufferLineNumber)) {
+                  visibleLabels.push({ span, range });
+                }
+              }
+
+              if (!visibleCandidates.length && !visibleLabels.length) {
                 callback(undefined);
                 return;
               }
 
               const cwd = typeof getCwd === 'function' ? getCwd() : '';
-              resolveMany(
+              const projectPath = typeof getProjectCwd === 'function' ? getProjectCwd() : '';
+              const agent = typeof getAgent === 'function' ? getAgent() : '';
+              const agentSession = typeof getAgentSession === 'function' ? getAgentSession() : null;
+
+              const makeLink = (range, text, info) => ({
+                range,
+                text,
+                activate: () => {
+                  if (hasActiveSelection()) return;
+                  popover.hide();
+                  openLink(info);
+                },
+                hover: (event) => popover.show(event, info),
+                leave: () => popover.scheduleHide(),
+              });
+
+              resolveBatch({
                 cwd,
-                visible.map((entry) => entry.candidate),
-              ).then((results) => {
+                projectPath,
+                agent,
+                agentSession,
+                candidates: visibleCandidates.map((entry) => entry.candidate),
+                labels: visibleLabels.map((entry) => entry.span),
+              }).then(({ results, labelResults }) => {
                 if (disposed) {
                   callback(undefined);
                   return;
                 }
                 const links = [];
-                for (let i = 0; i < visible.length; i++) {
+                for (let i = 0; i < visibleCandidates.length; i++) {
                   const res = results[i];
                   if (!res || !res.exists || !res.resolvedPath) continue;
-                  const { candidate, range } = visible[i];
-                  const info = {
-                    raw: candidate.raw,
-                    uri: candidate.uri,
-                    path: candidate.path,
-                    resolvedPath: res.resolvedPath,
-                    kind: res.kind,
-                    line: candidate.line || res.line || null,
-                    column: candidate.column || res.column || null,
-                    endLine: candidate.endLine || res.endLine || null,
-                  };
-                  links.push({
-                    range,
-                    text: candidate.raw,
-                    activate: () => {
-                      if (hasActiveSelection()) return;
-                      popover.hide();
-                      openLink(info);
-                    },
-                    hover: (event) => popover.show(event, info),
-                    leave: () => popover.scheduleHide(),
-                  });
+                  const { candidate, range } = visibleCandidates[i];
+                  links.push(
+                    makeLink(range, candidate.raw, {
+                      raw: candidate.raw,
+                      uri: candidate.uri,
+                      path: candidate.path,
+                      resolvedPath: res.resolvedPath,
+                      kind: res.kind,
+                      line: candidate.line || res.line || null,
+                      column: candidate.column || res.column || null,
+                      endLine: candidate.endLine || res.endLine || null,
+                    }),
+                  );
+                }
+                for (let i = 0; i < visibleLabels.length; i++) {
+                  const res = labelResults[i];
+                  if (!res || !res.exists || !res.resolvedPath) continue;
+                  const { span, range } = visibleLabels[i];
+                  links.push(
+                    makeLink(range, span.text, {
+                      raw: span.text,
+                      uri: null,
+                      path: res.resolvedPath,
+                      resolvedPath: res.resolvedPath,
+                      kind: res.kind,
+                      line: res.line || null,
+                      column: res.column || null,
+                      endLine: res.endLine || null,
+                    }),
+                  );
                 }
                 callback(links.length ? links : undefined);
               });
@@ -756,6 +867,7 @@
     attachTerminalLinks,
     createLinkPopover,
     extractFileCandidates,
+    extractUnderlinedSpans,
     parseFileUri,
     readLogicalLine,
   };

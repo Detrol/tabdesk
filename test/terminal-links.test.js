@@ -6,9 +6,15 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 
 const { createProjectFiles } = require('../project-files');
-const { classifyExternalTarget, createTerminalLinks, parseFileUrl } = require('../terminal-links');
+const {
+  classifyExternalTarget,
+  createTerminalLinks,
+  extractMarkdownFileLinks,
+  parseFileUrl,
+} = require('../terminal-links');
 const {
   extractFileCandidates,
+  extractUnderlinedSpans,
   parseFileUri,
   readLogicalLine,
 } = require('../renderer/terminal-links');
@@ -31,9 +37,13 @@ function makeFakeBuffer(rows) {
         getCell(col) {
           const ch = row.text[col];
           if (ch === undefined) return undefined;
+          const underlined = Array.isArray(row.underline)
+            ? row.underline.some(([s, e]) => col >= s && col < e)
+            : false;
           return {
             getChars: () => ch,
             getWidth: () => 1,
+            isUnderline: () => (underlined ? 1 : 0),
           };
         },
       };
@@ -192,7 +202,7 @@ test('createTerminalLinks resolves paths and routes project, worktree, binary, e
 
   try {
     // resolvePaths
-    const resolved = terminalLinks.resolvePaths({
+    const resolved = await terminalLinks.resolvePaths({
       cwd: worktreeDir,
       candidates: [{ path: 'src/app.js' }, { path: '~/todo.txt' }, { path: 'does/not/exist.js' }],
     });
@@ -305,6 +315,161 @@ test('createTerminalLinks resolves paths and routes project, worktree, binary, e
     assert.equal(extDir.kind, 'directory');
   } finally {
     projectFiles.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('extractMarkdownFileLinks parses relative, space-quoted, line-numbered links and skips web/image/unsafe links', () => {
+  const md = [
+    '- [Läs överlämningen](.worktrees/wt-1/docs/README.md)',
+    '- [Hämta hela paketet som ZIP](.worktrees/wt-1/bundle.zip)',
+    '- [My Report](<docs/My Report.md:12:4>)',
+    '- [`main.js`](src/main.js#L10-L20)',
+    '- ![Preview](docs/preview.png)',
+    '- [Web](https://example.com/docs)',
+    '- [Bad](javascript:alert(1))',
+    '- [Läs överlämningen](.worktrees/wt-2/docs/README.md:5)',
+  ].join('\n');
+
+  const map = extractMarkdownFileLinks(md);
+  assert.deepEqual(map.get('Läs överlämningen'), {
+    path: '.worktrees/wt-2/docs/README.md',
+    uri: null,
+    line: 5,
+    column: null,
+    endLine: null,
+  });
+  assert.deepEqual(map.get('Hämta hela paketet som ZIP'), {
+    path: '.worktrees/wt-1/bundle.zip',
+    uri: null,
+    line: null,
+    column: null,
+    endLine: null,
+  });
+  assert.deepEqual(map.get('My Report'), {
+    path: 'docs/My Report.md',
+    uri: null,
+    line: 12,
+    column: 4,
+    endLine: null,
+  });
+  assert.equal(map.get('main.js').path, 'src/main.js');
+  assert.equal(map.get('main.js').line, 10);
+  assert.equal(map.get('main.js').endLine, 20);
+  assert.equal(map.has('Preview'), false);
+  assert.equal(map.has('Web'), false);
+  assert.equal(map.has('Bad'), false);
+});
+
+test('extractUnderlinedSpans finds wrapped underlined titles and ignores rules and excluded ranges', () => {
+  const buffer = makeFakeBuffer([
+    { text: '  • Hämta hela pake', wrapped: false, underline: [[4, 19]] },
+    { text: 'tet som ZIP        ', wrapped: true, underline: [[0, 11]] },
+    { text: '───────────────────', wrapped: false, underline: [[0, 19]] },
+  ]);
+
+  const logical = readLogicalLine(buffer, 1);
+  const spans = extractUnderlinedSpans(logical);
+  assert.deepEqual(spans, [{ start: 4, end: 30, text: 'Hämta hela paketet som ZIP' }]);
+
+  const ruleLogical = readLogicalLine(buffer, 3);
+  assert.deepEqual(extractUnderlinedSpans(ruleLogical), []);
+});
+
+test('createTerminalLinks resolves underlined Codex and Claude titled links from session transcripts', async () => {
+  const root = makeTempDir();
+  const projectDir = path.join(root, 'atdev');
+  const wtDir = path.join(projectDir, '.worktrees', 'blue-glass');
+  const codexSessionsDir = path.join(root, 'codex-sessions');
+  const codexDayDir = path.join(codexSessionsDir, '2026', '12', '14');
+  const claudeProjectsDir = path.join(root, 'claude-projects');
+  fs.mkdirSync(path.join(wtDir, 'docs'), { recursive: true });
+  fs.mkdirSync(codexDayDir, { recursive: true });
+
+  const readmeFile = path.join(wtDir, 'docs', 'README.md');
+  const zipFile = path.join(wtDir, 'ATDev-Blue-glass.zip');
+  fs.writeFileSync(readmeFile, '# Blue glass handoff\n');
+  fs.writeFileSync(zipFile, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x01]));
+
+  const codexRollout = path.join(
+    codexDayDir,
+    'rollout-2026-12-14T08-16-34-01a2713c-6831-75b1-9130-b44975d18d4e.jsonl',
+  );
+  fs.writeFileSync(
+    codexRollout,
+    [
+      JSON.stringify({ type: 'session_meta', payload: { cwd: projectDir } }),
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'item_completed',
+          item: {
+            type: 'AgentMessage',
+            content: [
+              {
+                type: 'Text',
+                text: [
+                  '- [Läs överlämningen](.worktrees/blue-glass/docs/README.md)',
+                  '- [Hämta hela paketet som ZIP](.worktrees/blue-glass/ATDev-Blue-glass.zip)',
+                ].join('\n'),
+              },
+            ],
+          },
+        },
+      }),
+    ].join('\n') + '\n',
+  );
+
+  const history = require('../history');
+  const claudeDir = path.join(claudeProjectsDir, history.claudeDirFor(projectDir));
+  fs.mkdirSync(claudeDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(claudeDir, 'sess-123.jsonl'),
+    JSON.stringify({
+      type: 'assistant',
+      message: {
+        content: [
+          { type: 'text', text: 'Se [Överlämning](.worktrees/blue-glass/docs/README.md:1)' },
+        ],
+      },
+    }) + '\n',
+  );
+
+  const terminalLinks = createTerminalLinks({
+    codexDb: path.join(root, 'missing.sqlite'),
+    codexSessionsDir,
+    claudeProjectsDir,
+    shell: { openPath: async () => '' },
+  });
+
+  try {
+    const codexRes = await terminalLinks.resolvePaths({
+      cwd: projectDir,
+      projectPath: projectDir,
+      agent: 'codex',
+      labels: [
+        { text: 'Läs överlämningen' },
+        { text: 'Hämta hela paketet som ZIP' },
+        { text: 'Blue glass' },
+      ],
+    });
+    assert.equal(codexRes.labelResults[0].exists, true);
+    assert.equal(codexRes.labelResults[0].resolvedPath, readmeFile);
+    assert.equal(codexRes.labelResults[1].exists, true);
+    assert.equal(codexRes.labelResults[1].resolvedPath, zipFile);
+    assert.equal(codexRes.labelResults[2].exists, false);
+
+    const claudeRes = await terminalLinks.resolvePaths({
+      cwd: projectDir,
+      projectPath: projectDir,
+      agent: 'claude',
+      agentSession: 'sess-123',
+      labels: [{ text: 'Överlämning' }],
+    });
+    assert.equal(claudeRes.labelResults[0].exists, true);
+    assert.equal(claudeRes.labelResults[0].resolvedPath, readmeFile);
+    assert.equal(claudeRes.labelResults[0].line, 1);
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
