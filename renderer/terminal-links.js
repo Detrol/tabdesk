@@ -541,6 +541,7 @@
     termEl,
     getCwd,
     getProjectCwd,
+    getRuntimeId,
     getAgent,
     getAgentSession,
     api,
@@ -574,7 +575,16 @@
       cache.set(key, { value, expiresAt: Date.now() + CACHE_TTL_MS });
     }
 
-    async function resolveBatch({ cwd, projectPath, agent, agentSession, candidates, labels }) {
+    async function resolveBatch({
+      cwd,
+      projectPath,
+      runtimeId,
+      agent,
+      agentSession,
+      candidates,
+      labels,
+    }) {
+      const effectiveRuntime = runtimeId !== undefined ? runtimeId : agent || null;
       const candidateList = Array.isArray(candidates) ? candidates : [];
       const labelList = Array.isArray(labels) ? labels : [];
       const resolvedCandidates = new Array(candidateList.length).fill(null);
@@ -592,7 +602,7 @@
 
       for (let i = 0; i < labelList.length; i++) {
         const item = labelList[i];
-        const key = `label\0${agent || ''}\0${agentSession || ''}\0${cwd || ''}\0${item.text}`;
+        const key = `label\0${effectiveRuntime || ''}\0${agentSession || ''}\0${cwd || ''}\0${item.text}`;
         const hit = readCache(key);
         if (hit) resolvedLabels[i] = hit;
         else pendingLabels.push({ index: i, key, label: item });
@@ -607,7 +617,8 @@
           const response = await api.resolveTerminalLinks({
             cwd,
             projectPath,
-            agent,
+            runtimeId: effectiveRuntime,
+            agent: effectiveRuntime,
             agentSession,
             candidates: pendingCandidates.map(({ candidate }) => ({
               path: candidate.path,
@@ -727,7 +738,12 @@
 
               const cwd = typeof getCwd === 'function' ? getCwd() : '';
               const projectPath = typeof getProjectCwd === 'function' ? getProjectCwd() : '';
-              const agent = typeof getAgent === 'function' ? getAgent() : '';
+              const runtimeId =
+                typeof getRuntimeId === 'function'
+                  ? getRuntimeId()
+                  : typeof getAgent === 'function'
+                    ? getAgent()
+                    : null;
               const agentSession = typeof getAgentSession === 'function' ? getAgentSession() : null;
 
               const makeLink = (range, text, info) => ({
@@ -745,7 +761,7 @@
               resolveBatch({
                 cwd,
                 projectPath,
-                agent,
+                runtimeId,
                 agentSession,
                 candidates: visibleCandidates.map((entry) => entry.candidate),
                 labels: visibleLabels.map((entry) => entry.span),
