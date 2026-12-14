@@ -491,6 +491,7 @@ function createTerminalLinks(options = {}) {
   const platform = options.platform || process.platform;
   const historyMod = options.history || defaultHistory;
   const store = options.opencodeStore || defaultOpencodeStore;
+  const runtimes = options.runtimes || null;
   const transcriptLinkCache = new Map();
   const transcriptFilesCache = new Map();
 
@@ -683,9 +684,45 @@ function createTerminalLinks(options = {}) {
     return map;
   }
 
-  async function resolvePaths({ cwd, projectPath, agent, agentSession, candidates, labels } = {}) {
+  async function getRuntimeLinkMap(runtimeId, cwd, projectPath, agentSession) {
+    if (!runtimes || typeof runtimes.extractTranscriptLinks !== 'function' || !runtimeId) {
+      return null;
+    }
+    const links = await runtimes.extractTranscriptLinks({
+      runtimeId,
+      cwd,
+      projectPath,
+      sessionId: agentSession || null,
+    });
+    const map = new Map();
+    if (!Array.isArray(links)) return map;
+    for (const item of links) {
+      if (!item || typeof item !== 'object') continue;
+      const key = normalizeLabel(item.label);
+      if (!key || map.has(key)) continue;
+      map.set(key, {
+        path: item.path || item.target || '',
+        uri: item.uri || null,
+        line: item.line || null,
+        column: item.column || null,
+        endLine: item.endLine || null,
+      });
+    }
+    return map;
+  }
+
+  async function resolvePaths({
+    cwd,
+    projectPath,
+    agent,
+    runtimeId,
+    agentSession,
+    candidates,
+    labels,
+  } = {}) {
     const homeDir = homeDirOf();
     const localHostname = typeof home.hostname === 'function' ? home.hostname() : os.hostname();
+    const resolvedRuntimeId = runtimeId !== undefined ? runtimeId : agent;
 
     const results =
       Array.isArray(candidates) && candidates.length
@@ -707,8 +744,21 @@ function createTerminalLinks(options = {}) {
     let labelResults = [];
     if (Array.isArray(labels) && labels.length) {
       const slice = labels.slice(0, MAX_LABELS);
-      const files = await getTranscriptFiles(agent, cwd, projectPath, agentSession);
-      const maps = files.map((file) => getLinksForTranscriptFile(file, agent)).filter(Boolean);
+      let maps = [];
+      if (runtimes && typeof runtimes.extractTranscriptLinks === 'function') {
+        const runtimeMap = await getRuntimeLinkMap(
+          resolvedRuntimeId,
+          cwd,
+          projectPath,
+          agentSession,
+        );
+        if (runtimeMap && runtimeMap.size > 0) maps = [runtimeMap];
+      } else {
+        const files = await getTranscriptFiles(resolvedRuntimeId, cwd, projectPath, agentSession);
+        maps = files
+          .map((file) => getLinksForTranscriptFile(file, resolvedRuntimeId))
+          .filter(Boolean);
+      }
 
       labelResults = slice.map((entry) => {
         const text = normalizeLabel(typeof entry === 'string' ? entry : entry && entry.text);

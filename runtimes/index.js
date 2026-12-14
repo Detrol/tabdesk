@@ -4,6 +4,7 @@ const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
 const kit = require('./kit');
+const sessionsKit = require('./sessions-kit');
 const quotaKit = require('./quota-kit');
 const statsWorker = require('./stats-worker');
 const { createPortable } = require('./portable');
@@ -1057,15 +1058,56 @@ function createAgentRuntimes(options = {}) {
     return rows.sort((a, b) => b.at - a.at);
   }
 
-  async function reconcileSessions({ runtimeId = null, cwd = null, sessions = [] } = {}) {
+  async function reconcileSessions({
+    runtimeId = null,
+    cwd = null,
+    sessions = [],
+    claimedIds = [],
+  } = {}) {
     const def = runtimeId ? byId.get(runtimeId) : null;
     if (!def || !def.sessions) {
       return { ok: false, reason: 'unsupported', matches: [] };
     }
     if (typeof def.sessions.reconcile === 'function') {
-      return def.sessions.reconcile(ctx, { cwd, sessions });
+      return def.sessions.reconcile(ctx, { cwd, sessions, claimedIds });
     }
-    return { ok: true, matches: [] };
+    if (!cwd || typeof def.sessions.list !== 'function') {
+      return { ok: true, matches: [] };
+    }
+    const rawRows = await Promise.resolve(def.sessions.list(ctx, cwd)).catch(() => []);
+    const rows = Array.isArray(rawRows)
+      ? rawRows
+          .filter((row) => row && kit.SAFE_SESSION_ID.test(String(row.id || '')))
+          .map((row) => ({
+            runtimeId: def.id,
+            id: String(row.id),
+            title: row.title || null,
+            at: Number(row.at) || 0,
+            born: Number(row.born) || 0,
+          }))
+      : [];
+    return sessionsKit.reconcileRuntimeSessions({
+      runtimeId: def.id,
+      rows,
+      sessions,
+      claimedIds,
+    });
+  }
+
+  async function lookupSessionTitles({ runtimeId = null, sessionIds = [] } = {}) {
+    if (!runtimeId || !Array.isArray(sessionIds) || sessionIds.length === 0) return new Map();
+    const def = byId.get(runtimeId);
+    if (!def || !def.sessions || typeof def.sessions.lookupTitles !== 'function') {
+      return new Map();
+    }
+    const safe = [...new Set(sessionIds)]
+      .filter((id) => typeof id === 'string' && kit.SAFE_SESSION_ID.test(id))
+      .slice(0, 64);
+    if (safe.length === 0) return new Map();
+    const result = await Promise.resolve(def.sessions.lookupTitles(ctx, safe)).catch(
+      () => new Map(),
+    );
+    return result instanceof Map ? result : new Map();
   }
 
   async function readTranscript({ runtimeId = null, cwd = null, sessionId = null } = {}) {
@@ -1081,13 +1123,16 @@ function createAgentRuntimes(options = {}) {
     projectPath = null,
     sessionId = null,
   } = {}) {
-    if (!runtimeId || !kit.SAFE_SESSION_ID.test(String(sessionId || ''))) return [];
+    if (!runtimeId) return [];
+    const hasSessionId = sessionId !== null && sessionId !== undefined && sessionId !== '';
+    if (hasSessionId && !kit.SAFE_SESSION_ID.test(String(sessionId))) return [];
+    if (!hasSessionId && !cwd && !projectPath) return [];
     const def = byId.get(runtimeId);
     if (!def || !def.sessions || typeof def.sessions.extractFileLinks !== 'function') return [];
     const links = await def.sessions.extractFileLinks(ctx, {
       cwd,
       projectPath: projectPath || cwd,
-      sessionId: String(sessionId),
+      sessionId: hasSessionId ? String(sessionId) : null,
     });
     return Array.isArray(links) ? links : [];
   }
@@ -1356,6 +1401,7 @@ function createAgentRuntimes(options = {}) {
     protectedSyncPaths,
     listSessions,
     reconcileSessions,
+    lookupSessionTitles,
     readTranscript,
     extractTranscriptLinks,
     getQuota,
