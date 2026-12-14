@@ -13,8 +13,24 @@ A linked git checkout belonging to a **Project**, exposed as a selectable root i
 _Avoid_: Branch folder, checkout copy
 
 **Session**:
-A running terminal instance tied to a **Project** or one of its **Worktrees**.
+A running terminal instance tied to a **Project** or one of its **Worktrees**, either driven by an **Agent Runtime** or running a plain login shell.
 _Avoid_: Tab, pane
+
+**Agent Runtime**:
+A locally installed agentic tool that can drive a **Session**, selected per **Project** or **Session**.
+_Avoid_: CLI, agent backend, provider
+
+**Launch Option**:
+A named configuration parameter for an **Agent Runtime** (such as model, reasoning effort, or autonomy level), remembered per **Project** and **Agent Runtime** and applied when a new **Session** starts.
+_Avoid_: Flag picker, CLI switch
+
+**Usage Quota**:
+An **Agent Runtime**'s live plan window utilization and credit balance for the focused **Session** or active **Project**, distinct from local historical usage statistics.
+_Avoid_: Usage stats, token meter
+
+**Portable Bundle**:
+A `.tabdesk` archive carrying preferences, **Agent Runtime** selections, **Launch Option** overrides, instruction files, and **Agent Runtime** memory files between machines without project source code or **Session** transcripts.
+_Avoid_: Sync snapshot, backup archive
 
 **Project Files**:
 TabDesk's built-in file tree and text editor panel for browsing and editing files belonging to a **Project**.
