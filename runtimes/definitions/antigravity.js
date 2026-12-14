@@ -260,4 +260,26 @@ module.exports = {
       apply: (value) => ({ args: ['--effort', value] }),
     },
   ],
+  extensions: {
+    envVars: ['AGY_HOME'],
+    skills: {
+      globalRoot: (ctx) => path.join(homeDir(ctx), 'skills'),
+      projectRoot: (_ctx, projectPath) => path.join(projectPath, '.agent', 'skills'),
+      sharedScopes: ['project'],
+      sharedLinkScopes: ['global'],
+      nativeToggle: false,
+    },
+    plugins: {
+      driver: 'cli',
+      scopes: ['global'],
+      installScopes: ['global'],
+      installScopeError: 'Antigravity plugins are user-scoped',
+      requiresTrust: false,
+      toggleSupported: true,
+      installableWithoutCatalogue: true,
+      previewArgs: null,
+      manifestFiles: ['plugin.json'],
+      roots: (ctx) => [path.join(homeDir(ctx), 'plugins')],
+    },
+  },
 };

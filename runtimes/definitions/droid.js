@@ -312,4 +312,84 @@ module.exports = {
       apply: (value) => ({ args: ['--auto', value] }),
     },
   ],
+  extensions: {
+    envVars: [],
+    skills: {
+      globalRoot: (ctx) => path.join(homeDir(ctx), 'skills'),
+      projectRoot: (_ctx, projectPath) => path.join(projectPath, '.factory', 'skills'),
+      sharedScopes: ['global', 'project'],
+      sharedLinkScopes: [],
+      extraRoots(ctx, { projectAncestors = [] } = {}) {
+        const roots = [
+          {
+            path: path.join(path.resolve(ctx.homeDir), '.agent', 'skills'),
+            scope: 'global',
+            source: 'droid',
+          },
+        ];
+        for (const base of projectAncestors) {
+          roots.push({
+            path: path.join(base, '.agent', 'skills'),
+            scope: 'project',
+            source: 'antigravity',
+          });
+        }
+        return roots;
+      },
+      nativeToggle: true,
+      toggleDriver: 'config',
+      matchByName: true,
+      configFiles(ctx, ancestors = []) {
+        const files = [settingsFile(ctx)];
+        for (const base of ancestors) {
+          files.push(
+            path.join(base, '.factory', 'settings.json'),
+            path.join(base, '.factory', 'settings.local.json'),
+          );
+        }
+        return files;
+      },
+      writeTarget(ctx, projectPath, { projectAncestors = [], readConfig } = {}) {
+        if (!projectPath) return settingsFile(ctx);
+        for (let index = projectAncestors.length - 1; index >= 0; index -= 1) {
+          const file = path.join(projectAncestors[index], '.factory', 'settings.local.json');
+          const config = typeof readConfig === 'function' ? readConfig(file) : kit.readJson(file);
+          if (Array.isArray(config && config.disabledSkills)) return file;
+        }
+        return path.join(projectPath, '.factory', 'settings.json');
+      },
+      readSkillEnabled(config, name) {
+        if (config && Array.isArray(config.disabledSkills)) {
+          return !config.disabledSkills.includes(name);
+        }
+        return undefined;
+      },
+      applySkillEnabled(config, name, enabled) {
+        if (config.disabledSkills !== undefined && !Array.isArray(config.disabledSkills)) {
+          throw new Error('Invalid Droid disabledSkills setting');
+        }
+        const disabled = new Set(config.disabledSkills || []);
+        if (enabled) disabled.delete(name);
+        else disabled.add(name);
+        config.disabledSkills = [...disabled];
+        return config;
+      },
+    },
+    plugins: {
+      driver: 'cli',
+      scopes: ['global', 'project'],
+      installScopes: ['global', 'project'],
+      requiresTrust: false,
+      toggleSupported: true,
+      installableWithoutCatalogue: true,
+      previewArgs: null,
+      manifestFiles: ['.factory-plugin/plugin.json', '.claude-plugin/plugin.json', 'plugin.json'],
+      roots: (ctx, scope, projectPath) =>
+        scope === 'global'
+          ? [path.join(homeDir(ctx), 'plugins')]
+          : projectPath
+            ? [path.join(projectPath, '.factory', 'plugins')]
+            : [],
+    },
+  },
 };

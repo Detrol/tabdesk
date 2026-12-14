@@ -497,4 +497,40 @@ module.exports = {
       apply: (value) => ({ args: ['-c', `model_reasoning_effort=${value}`] }),
     },
   ],
+  extensions: {
+    envVars: ['CODEX_HOME'],
+    skills: {
+      globalRoot: (ctx) => path.join(homeDir(ctx), 'skills'),
+      projectRoot: null,
+      skipNames: ['.system'],
+      sharedScopes: ['global', 'project'],
+      sharedLinkScopes: [],
+      extraRoots: (ctx) => [
+        {
+          path: path.join(homeDir(ctx), 'skills', '.system'),
+          scope: 'global',
+          source: 'system',
+          readOnly: true,
+        },
+      ],
+      nativeToggle: true,
+      toggleDriver: 'codexRpc',
+      matchByName: false,
+    },
+    plugins: {
+      driver: 'codexRpc',
+      scopes: ['global'],
+      installScopes: ['global'],
+      installScopeError:
+        'Codex plugin installation is user-scoped; project installation is not supported',
+      requiresTrust: false,
+      toggleSupported: true,
+      previewArgs: ['plugin', 'list', '--json'],
+      manifestFiles: ['plugin.json', '.codex-plugin/plugin.json'],
+      roots: (ctx) => [
+        path.join(homeDir(ctx), 'plugins'),
+        path.join(homeDir(ctx), 'plugins', 'cache'),
+      ],
+    },
+  },
 };
