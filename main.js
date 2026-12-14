@@ -20,14 +20,12 @@ const model = require('./model');
 const effort = require('./effort');
 const autonomy = require('./autonomy');
 const agents = require('./agents');
-const history = require('./history');
 const projectsRoot = require('./projects-root');
 const portable = require('./portable');
 const updater = require('./updater');
 const usageLimits = require('./usage-limits');
 const diskUsage = require('./disk-usage');
 const recentProjects = require('./recent-projects');
-const transcript = require('./transcript');
 const codexLimits = require('./codex-limits');
 const kimiLimits = require('./kimi-limits');
 const droidLimits = require('./droid-limits');
@@ -47,6 +45,7 @@ const syncKeys = require('./sync/keys');
 const syncInvite = require('./sync/invite');
 const tabOrder = require('./renderer/tab-order');
 const { createProjectFiles } = require('./project-files');
+const { createAgentRuntimes } = require('./runtimes');
 const { createTerminalLinks } = require('./terminal-links');
 const {
   RESTORE_TIMEOUT_MS,
@@ -64,7 +63,14 @@ const {
 } = require('./main-lifecycle');
 
 const projectFiles = createProjectFiles();
-const terminalLinks = createTerminalLinks({ projectFiles, shell });
+const agentRuntimes = createAgentRuntimes({
+  homeDir: os.homedir(),
+  userDataDir: app && typeof app.getPath === 'function' ? app.getPath('userData') : null,
+  env: process.env,
+  settings,
+  isValidProject: (projectPath) => projectsRoot.resolve(projectPath) != null,
+});
+const terminalLinks = createTerminalLinks({ projectFiles, shell, runtimes: agentRuntimes });
 const extensions = createExtensions({ validProject: async (dir) => (await projectFiles.resolveOwner(dir)).ok });
 
 function registerExtensions(win) {
@@ -206,6 +212,73 @@ let lastActivity = '';
 // tab, unlike cwd.
 function openTabs() {
   return sessionRegistry.records();
+}
+
+const SCROLLBACK_MAX = 4 * 1024 * 1024;
+
+function runtimeIdForScrollback({ id, runtimeId, agent }) {
+  const explicit = runtimeId !== undefined ? runtimeId : agent;
+  if (explicit !== undefined) {
+    if (explicit === null || explicit === 'shell') return null;
+    return explicit === 'gemini' ? 'antigravity' : explicit;
+  }
+  const session = tmuxSessions.get(id);
+  if (!session) return null;
+  const rec = openTabs().find((r) => r && r.session === session);
+  if (rec && rec.agent) {
+    if (rec.agent === 'shell') return null;
+    return rec.agent === 'gemini' ? 'antigravity' : rec.agent;
+  }
+  const match = /^td-([a-z0-9]+)-/.exec(session);
+  if (!match || match[1] === 'shell') return null;
+  return match[1] === 'gemini' ? 'antigravity' : match[1];
+}
+
+async function listPreviousSessions(cwd) {
+  if (typeof cwd !== 'string' || !cwd || !fs.existsSync(cwd)) return [];
+  const rows = await agentRuntimes.listSessions({ cwd });
+  return rows.map((row) => ({ ...row, agent: row.runtimeId }));
+}
+
+function lookupRestoredCodexTitles(restored) {
+  return agentRuntimes.lookupSessionTitles({
+    runtimeId: 'codex',
+    sessionIds: restored
+      .filter((record) => record.agent === 'codex')
+      .map((record) => record.agentSession),
+  });
+}
+
+async function readSessionScrollback(args = {}) {
+  const { id, cwd, agentSession } = args;
+  const resolvedRuntimeId = runtimeIdForScrollback(args);
+  if (cwd && agentSession && resolvedRuntimeId) {
+    try {
+      const text = await agentRuntimes.readTranscript({
+        runtimeId: resolvedRuntimeId,
+        cwd,
+        sessionId: agentSession,
+      });
+      if (text) return { ok: true, text, source: 'transcript' };
+    } catch (_) {
+      /* fall through to tmux */
+    }
+  }
+  const session = tmuxSessions.get(id);
+  if (!session || !/^td-[A-Za-z0-9_-]+$/.test(session)) {
+    return { ok: false, reason: 'no-session' };
+  }
+  return new Promise((resolve) => {
+    execFile(
+      'tmux',
+      ['capture-pane', '-p', '-J', '-S', '-', '-t', '=' + session + ':'],
+      { maxBuffer: SCROLLBACK_MAX },
+      (err, stdout) => {
+        if (err) return resolve({ ok: false, reason: 'capture-failed' });
+        resolve({ ok: true, text: String(stdout).replace(/\s+$/, ''), source: 'tmux' });
+      },
+    );
+  });
 }
 
 function rememberTab(rec) {
@@ -1354,9 +1427,7 @@ app.whenReady().then(async () => {
           persistedSessions: claimed,
           operation,
         });
-        const titles = await history.codexSessionTitles(restored
-          .filter((record) => record.agent === 'codex')
-          .map((record) => record.agentSession));
+        const titles = await lookupRestoredCodexTitles(restored);
         return restored.map((record) => {
           const title = titles.get(record.agentSession);
           const named = title && title !== record.name ? { ...record, name: title } : record;
@@ -1413,45 +1484,9 @@ app.whenReady().then(async () => {
   // installed agents can still resume, read out of their own stores. Nothing
   // is asked of an agent that isn't installed, so an uninstalled codex costs
   // no walk of its rollout directory.
-  ipcMain.handle('sessions:previous', (event, cwd) => {
-    if (typeof cwd !== 'string' || !cwd || !fs.existsSync(cwd)) return [];
-    return history.previousSessions(cwd, agents.list().map((a) => a.id));
-  });
+  ipcMain.handle('sessions:previous', (event, cwd) => listPreviousSessions(cwd));
 
-  // A tab closed before it ever started its terminal still owns a reservation
-  // (and possibly a restored session) that nothing else would clean up.
-  // A session's output, history and all, as plain text. The terminal itself
-  // cannot offer this: tmux keeps the history and redraws the pane, so what
-  // the terminal holds is one screen and nothing above it — which is why a
-  // selection can never be dragged past the top. tmux will hand over the lot.
-  const SCROLLBACK_MAX = 4 * 1024 * 1024;
-  ipcMain.handle('term:scrollback', async (event, { id, cwd, agentSession } = {}) => {
-    // Fullscreen TUI tabs keep scrollback to themselves — tmux only sees the
-    // current pane. Claude and opencode both store the real conversation in
-    // their own session stores; try those first.
-    if (cwd && agentSession) {
-      try {
-        const text = await transcript.read(cwd, agentSession);
-        if (text) return { ok: true, text, source: 'transcript' };
-      } catch (_) { /* fall through to tmux */ }
-    }
-    const session = tmuxSessions.get(id);
-    if (!session || !/^td-[A-Za-z0-9_-]+$/.test(session)) {
-      return { ok: false, reason: 'no-session' };
-    }
-    // -p prints to stdout, -J unwraps lines the pane had to break, -S - starts
-    // at the oldest line tmux still has. The target needs the trailing colon:
-    // capture-pane wants a pane, and a bare `=name` is a session, which it
-    // refuses outright ("can't find pane").
-    return new Promise((resolve) => {
-      execFile('tmux', ['capture-pane', '-p', '-J', '-S', '-', '-t', '=' + session + ':'],
-        { maxBuffer: SCROLLBACK_MAX },
-        (err, stdout) => {
-          if (err) return resolve({ ok: false, reason: 'capture-failed' });
-          resolve({ ok: true, text: String(stdout).replace(/\s+$/, ''), source: 'tmux' });
-        });
-    });
-  });
+  ipcMain.handle('term:scrollback', (event, args) => readSessionScrollback(args));
 
   // Quiet, but finished or waiting for an answer? Only the screen knows — see
   // asking.js. Asked once, when a session falls silent, and the verdict is all

@@ -4,8 +4,10 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
+const { pathToFileURL } = require('url');
 
 const { createProjectFiles } = require('../project-files');
+const { createAgentRuntimes } = require('../runtimes');
 const {
   classifyExternalTarget,
   createTerminalLinks,
@@ -470,6 +472,299 @@ test('createTerminalLinks resolves underlined Codex and Claude titled links from
     assert.equal(claudeRes.labelResults[0].resolvedPath, readmeFile);
     assert.equal(claudeRes.labelResults[0].line, 1);
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('createTerminalLinks wired to AgentRuntimes resolves transcript Terminal File Links across all 7 runtimes and enforces ownership/Safe External Open', async () => {
+  const root = makeTempDir();
+  const homeDir = path.join(root, 'home');
+  const projectDir = path.join(root, 'repo');
+  const worktreeDir = path.join(projectDir, '.worktrees', 'feat-links');
+  const outsideDir = path.join(root, 'outside');
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(projectDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+
+  execFileSync('git', ['init', '-b', 'main'], { cwd: projectDir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: projectDir });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: projectDir });
+
+  const guideFile = path.join(projectDir, 'docs', 'guide.md');
+  fs.mkdirSync(path.dirname(guideFile), { recursive: true });
+  fs.writeFileSync(guideFile, '# Guide\nline 2\nline 3\n');
+  execFileSync('git', ['add', '.'], { cwd: projectDir });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: projectDir, stdio: 'ignore' });
+  execFileSync('git', ['worktree', 'add', '-b', 'feat-links', worktreeDir], {
+    cwd: projectDir,
+    stdio: 'ignore',
+  });
+
+  const wtGuide = path.join(worktreeDir, 'docs', 'guide.md');
+  const outsideNotes = path.join(outsideDir, 'notes.md');
+  const outsideLauncher = path.join(outsideDir, 'evil.desktop');
+  fs.writeFileSync(outsideNotes, '# Outside\n');
+  fs.writeFileSync(outsideLauncher, '[Desktop Entry]\nExec=id\n');
+
+  const realWt = fs.realpathSync(worktreeDir);
+  const slug = (p) => String(p).replace(/[^A-Za-z0-9]/g, '-');
+  const write = (file, body) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, body, 'utf8');
+  };
+  const jsonl = (...rows) => rows.map((r) => JSON.stringify(r)).join('\n') + '\n';
+
+  // 1. Claude
+  write(
+    path.join(homeDir, '.claude', 'projects', slug(realWt), 'cl-sess.jsonl'),
+    jsonl({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'text',
+            text: `See [Claude Guide](docs/guide.md:2:1) and [Outside Note](${outsideNotes}) and [Bad App](${outsideLauncher})`,
+          },
+        ],
+      },
+    }),
+  );
+
+  // 2. Codex
+  const codexRollout = path.join(
+    homeDir,
+    '.codex',
+    'sessions',
+    '2026',
+    '12',
+    '14',
+    'rollout-2026-12-14T10-00-00-11111111-1111-4111-8111-111111111111.jsonl',
+  );
+  write(
+    codexRollout,
+    jsonl(
+      { type: 'session_meta', payload: { cwd: realWt, originator: 'codex_cli_rs' } },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'assistant',
+          content: [{ type: 'output_text', text: 'Check [Codex Guide](docs/guide.md:3)' }],
+        },
+      },
+    ),
+  );
+
+  // 3. Antigravity
+  const agyBase = path.join(homeDir, '.gemini', 'antigravity-cli');
+  write(path.join(agyBase, 'conversations', 'agy-sess.db'), '');
+  const agyUri = pathToFileURL(realWt).href;
+  execFileSync(
+    'sqlite3',
+    [
+      path.join(agyBase, 'conversation_summaries.db'),
+      `CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, last_modified_time TEXT, workspace_uris TEXT, parent_conversation_id TEXT);
+       INSERT INTO conversation_summaries VALUES ('agy-sess', 'Agy', '2026-12-14 10:00:00+00:00', '${JSON.stringify([agyUri]).replace(/'/g, "''")}', '');`,
+    ],
+    { encoding: 'utf8' },
+  );
+  write(
+    path.join(agyBase, 'brain', 'agy-sess', '.system_generated', 'logs', 'transcript.jsonl'),
+    jsonl({ type: 'PLANNER_RESPONSE', content: 'Open [Agy Guide](docs/guide.md#L2)' }),
+  );
+
+  // 4. opencode
+  const ocDb = path.join(homeDir, '.local', 'share', 'opencode', 'opencode.db');
+  fs.mkdirSync(path.dirname(ocDb), { recursive: true });
+  execFileSync(
+    'sqlite3',
+    [
+      ocDb,
+      `CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL, title TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, time_archived INTEGER);
+       CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+       CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+       INSERT INTO session VALUES ('oc-sess', NULL, '${realWt}', 'OC', 1000, 2000, NULL);
+       INSERT INTO message VALUES ('m1', 'oc-sess', 1001, 1001, '{"role":"assistant","id":"m1"}');
+       INSERT INTO part VALUES ('p1', 'm1', 'oc-sess', 1002, 1002, '{"type":"text","text":"Read [OC Guide](docs/guide.md:2)"}');`,
+    ],
+    { encoding: 'utf8' },
+  );
+
+  // 5. Kimi
+  const kimiSessDir = path.join(homeDir, '.kimi-code', 'sessions', 'wd', 'kimi-sess');
+  write(
+    path.join(homeDir, '.kimi-code', 'session_index.jsonl'),
+    jsonl({ sessionId: 'kimi-sess', sessionDir: kimiSessDir, workDir: realWt }),
+  );
+  write(
+    path.join(kimiSessDir, 'state.json'),
+    JSON.stringify({ title: 'Kimi', updatedAt: '2026-12-14T10:00:00.000Z' }),
+  );
+  write(
+    path.join(kimiSessDir, 'agents', 'main', 'wire.jsonl'),
+    jsonl({
+      type: 'context.append_loop_event',
+      event: {
+        type: 'content.part',
+        part: { type: 'text', text: 'See [Kimi Guide](docs/guide.md:2)' },
+      },
+    }),
+  );
+
+  // 6. Grok
+  const grokSessDir = path.join(
+    homeDir,
+    '.grok',
+    'sessions',
+    encodeURIComponent(realWt),
+    'grok-sess',
+  );
+  write(
+    path.join(grokSessDir, 'summary.json'),
+    JSON.stringify({
+      info: { id: 'grok-sess', cwd: realWt },
+      generated_title: 'Grok',
+      updated_at: '2026-12-14T10:00:00.000Z',
+    }),
+  );
+  write(
+    path.join(grokSessDir, 'updates.jsonl'),
+    jsonl({
+      method: 'session/update',
+      params: {
+        sessionId: 'grok-sess',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Read [Grok Guide](docs/guide.md:2)' },
+        },
+      },
+    }),
+  );
+
+  // 7. Droid
+  write(
+    path.join(homeDir, '.factory', 'sessions-index.json'),
+    JSON.stringify({
+      entries: [{ sessionId: 'droid-sess', cwd: realWt, title: 'Droid', mtime: 2000 }],
+    }),
+  );
+  write(
+    path.join(homeDir, '.factory', 'sessions', slug(realWt), 'droid-sess.jsonl'),
+    jsonl(
+      { type: 'session_start', id: 'droid-sess', cwd: realWt },
+      {
+        type: 'message',
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Open [Droid Guide](docs/guide.md:2)' }],
+        },
+      },
+    ),
+  );
+
+  const runtimes = createAgentRuntimes({
+    homeDir,
+    env: { PATH: process.env.PATH || '/usr/bin:/bin' },
+  });
+  const projectFiles = createProjectFiles();
+  projectFiles.admitProject(projectDir, 'configured');
+  const openedExternal = [];
+  const terminalLinks = createTerminalLinks({
+    runtimes,
+    projectFiles,
+    os: { homedir: () => homeDir },
+    shell: {
+      openPath: async (p) => {
+        openedExternal.push(p);
+        return '';
+      },
+    },
+  });
+
+  try {
+    const cases = [
+      { agent: 'claude', session: 'cl-sess', label: 'Claude Guide', line: 2 },
+      {
+        agent: 'codex',
+        session: '11111111-1111-4111-8111-111111111111',
+        label: 'Codex Guide',
+        line: 3,
+      },
+      { agent: 'antigravity', session: 'agy-sess', label: 'Agy Guide', line: 2 },
+      { agent: 'opencode', session: 'oc-sess', label: 'OC Guide', line: 2 },
+      { agent: 'kimi', session: 'kimi-sess', label: 'Kimi Guide', line: 2 },
+      { agent: 'grok', session: 'grok-sess', label: 'Grok Guide', line: 2 },
+      { agent: 'droid', session: 'droid-sess', label: 'Droid Guide', line: 2 },
+    ];
+
+    for (const tc of cases) {
+      const resolved = await terminalLinks.resolvePaths({
+        cwd: worktreeDir,
+        projectPath: projectDir,
+        agent: tc.agent,
+        agentSession: tc.session,
+        labels: [{ text: tc.label }],
+      });
+      assert.equal(resolved.labelResults[0].exists, true, `${tc.agent} link should resolve`);
+      assert.equal(resolved.labelResults[0].resolvedPath, wtGuide);
+      assert.equal(resolved.labelResults[0].line, tc.line);
+
+      const opened = await terminalLinks.openTarget({
+        target: resolved.labelResults[0].resolvedPath,
+        cwd: worktreeDir,
+        projectPath: projectDir,
+        line: resolved.labelResults[0].line,
+      });
+      assert.equal(opened.ok, true);
+      assert.equal(opened.mode, 'project-files');
+      assert.equal(opened.relativePath, 'docs/guide.md');
+    }
+
+    // Outside file allowed via Safe External Open; .desktop launcher blocked
+    const claudeExtra = await terminalLinks.resolvePaths({
+      cwd: worktreeDir,
+      projectPath: projectDir,
+      agent: 'claude',
+      agentSession: 'cl-sess',
+      labels: [{ text: 'Outside Note' }, { text: 'Bad App' }],
+    });
+    assert.equal(claudeExtra.labelResults[0].exists, true);
+    assert.equal(claudeExtra.labelResults[1].exists, true);
+
+    const extOk = await terminalLinks.openTarget({
+      target: claudeExtra.labelResults[0].resolvedPath,
+      cwd: worktreeDir,
+      projectPath: projectDir,
+    });
+    assert.equal(extOk.ok, true);
+    assert.equal(extOk.mode, 'external');
+    assert.equal(openedExternal.at(-1), fs.realpathSync(outsideNotes));
+
+    const extBlocked = await terminalLinks.openTarget({
+      target: claudeExtra.labelResults[1].resolvedPath,
+      cwd: worktreeDir,
+      projectPath: projectDir,
+    });
+    assert.equal(extBlocked.ok, false);
+    assert.equal(extBlocked.reason, 'blocked-executable');
+
+    // Unsupported runtimes and plain shell never guess across other stores
+    for (const unsupported of ['aider', 'cursor', null]) {
+      const res = await terminalLinks.resolvePaths({
+        cwd: worktreeDir,
+        projectPath: projectDir,
+        runtimeId: unsupported,
+        labels: [{ text: 'Claude Guide' }],
+      });
+      assert.equal(
+        res.labelResults[0].exists,
+        false,
+        `${unsupported} must not resolve Claude link`,
+      );
+    }
+  } finally {
+    runtimes.dispose();
+    projectFiles.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
