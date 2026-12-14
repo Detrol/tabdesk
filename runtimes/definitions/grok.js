@@ -1,6 +1,8 @@
+const fs = require('fs');
 const path = require('path');
 const toml = require('smol-toml');
 const kit = require('../kit');
+const quotaKit = require('../quota-kit');
 
 function readTomlConfig(file) {
   const text = kit.readText(file);
@@ -31,6 +33,82 @@ async function discoverModels(ctx) {
   return ctx.choiceCache.set(cacheKey, choices, ctx.clock);
 }
 
+async function parseGrokUpdatesUsage(file, dayKey) {
+  const days = {};
+  let activeRole = null;
+  let assistantTurns = 0;
+
+  await quotaKit.streamJsonLines(file, (line) => {
+    if (!line.startsWith('{')) return;
+    let rec;
+    try {
+      rec = JSON.parse(line);
+    } catch (_) {
+      return;
+    }
+    const update = rec && rec.params && rec.params.update;
+    if (!update || typeof update !== 'object') return;
+    if (update.sessionUpdate === 'agent_message_chunk') {
+      if (activeRole !== 'assistant') {
+        activeRole = 'assistant';
+        assistantTurns += 1;
+      }
+    } else if (
+      update.sessionUpdate === 'user_message_chunk' ||
+      update.sessionUpdate === 'tool_call'
+    ) {
+      activeRole = update.sessionUpdate === 'user_message_chunk' ? 'user' : null;
+    }
+  });
+
+  if (dayKey) {
+    quotaKit.addDayBucket(days, dayKey, 0, assistantTurns, 1);
+  }
+  return days;
+}
+
+async function collectGrokLocalUsage(ctx, fileCache) {
+  const sessionsDir = path.join(homeDir(ctx), 'sessions');
+  const summaryFiles = quotaKit.walkFiles(sessionsDir, (_full, name) => name === 'summary.json');
+  const combined = {};
+  const fallbackMs = kit.nowOf(ctx.clock);
+
+  for (const summaryFile of summaryFiles) {
+    const summary = kit.readJson(summaryFile);
+    if (!summary || typeof summary !== 'object') continue;
+    if (summary.session_kind === 'subagent') continue;
+
+    let sumStat = null;
+    try {
+      sumStat = fs.statSync(summaryFile);
+    } catch (_) {
+      sumStat = null;
+    }
+    const ts = quotaKit.normalizeTimestampMs(
+      summary.updated_at || summary.last_active_at || summary.created_at,
+      (sumStat && sumStat.mtimeMs) || fallbackMs,
+    );
+    const dayKey = quotaKit.localDay(ts);
+    const updatesFile = path.join(path.dirname(summaryFile), 'updates.jsonl');
+
+    let upStat = null;
+    try {
+      upStat = fs.statSync(updatesFile);
+    } catch (_) {
+      upStat = null;
+    }
+    if (upStat && upStat.isFile()) {
+      const days = await fileCache.read(updatesFile, upStat, () =>
+        parseGrokUpdatesUsage(updatesFile, dayKey),
+      );
+      quotaKit.mergeDayMaps(combined, days);
+    } else if (dayKey) {
+      quotaKit.addDayBucket(combined, dayKey, 0, 0, 1);
+    }
+  }
+  return combined;
+}
+
 module.exports = {
   id: 'grok',
   label: 'Grok',
@@ -51,6 +129,9 @@ module.exports = {
   tui: {
     nativeSelection: true,
     dedupeRedraws: false,
+  },
+  localUsage: {
+    collect: collectGrokLocalUsage,
   },
   options: [
     {

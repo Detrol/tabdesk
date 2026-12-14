@@ -1,6 +1,5 @@
 const { app, BrowserWindow, ipcMain, nativeTheme, shell, dialog,
         desktopCapturer, screen, clipboard } = require('electron');
-const { Worker } = require('worker_threads');
 const { spawn, execFile, execFileSync } = require('child_process');
 const crypto = require('crypto');
 const path = require('path');
@@ -24,13 +23,10 @@ const history = require('./history');
 const projectsRoot = require('./projects-root');
 const portable = require('./portable');
 const updater = require('./updater');
-const usageLimits = require('./usage-limits');
+const { createAgentRuntimes } = require('./runtimes');
 const diskUsage = require('./disk-usage');
 const recentProjects = require('./recent-projects');
 const transcript = require('./transcript');
-const codexLimits = require('./codex-limits');
-const kimiLimits = require('./kimi-limits');
-const droidLimits = require('./droid-limits');
 const activity = require('./activity');
 const asking = require('./asking');
 const instructions = require('./instructions');
@@ -238,23 +234,17 @@ async function liveSessions(operation) {
   return taken;
 }
 
-// Aggregate Claude Code usage off the main thread.
-function scanUsage() {
-  return new Promise((resolve) => {
-    let worker;
-    try {
-      worker = new Worker(path.join(__dirname, 'usage-worker.js'), {
-        workerData: {
-          dir: path.join(os.homedir(), '.claude', 'projects'),
-          // Worker threads can't reach Electron's `app`, so the per-file cache
-          // location is decided here.
-          cacheFile: path.join(app.getPath('userData'), 'usage-cache.json'),
-        },
-      });
-    } catch (_) { return resolve(null); }
-    worker.once('message', (msg) => { resolve(msg); worker.terminate(); });
-    worker.once('error', () => resolve(null));
-  });
+let agentRuntimesInstance = null;
+function getAgentRuntimes() {
+  if (!agentRuntimesInstance) {
+    agentRuntimesInstance = createAgentRuntimes({
+      homeDir: os.homedir(),
+      userDataDir: app.getPath('userData'),
+      env: process.env,
+      settings,
+    });
+  }
+  return agentRuntimesInstance;
 }
 
 // Live CPU% via idle/total deltas between calls.
@@ -2173,7 +2163,10 @@ app.whenReady().then(async () => {
   // learned anything about its own.
   ipcMain.handle('sessions:activity-now', () => readActivity().then((m) => m || {}));
   const activityTimer = setInterval(pollActivity, activity.POLL_MS);
-  app.on('will-quit', () => clearInterval(activityTimer));
+  app.on('will-quit', () => {
+    clearInterval(activityTimer);
+    if (agentRuntimesInstance) agentRuntimesInstance.dispose();
+  });
   // A page that has just loaded holds no baseline, and only differences are
   // sent — so without this the first change after a load is spent becoming the
   // baseline instead of being reported. Every load, not just the first: a root
@@ -2181,21 +2174,15 @@ app.whenReady().then(async () => {
   win.webContents.on('did-finish-load', () => { lastActivity = ''; pollActivity(); });
   pollActivity();
 
-  ipcMain.handle('usage:stats', () => scanUsage());
+  ipcMain.handle('usage:stats', () => getAgentRuntimes().getStats());
 
   // Plan limits (what /usage shows). Separate from usage:stats: that one is a
-  // local scan of the transcripts, this one is the account's real quota.
-  // The meters follow the focused session's runtime: Claude and Codex both
-  // publish their windows somewhere readable; for anything else the renderer
-  // gets an honest refusal rather than another runtime's numbers.
+  // local multi-runtime scan, this one is the focused runtime's live Usage Quota.
+  // Plain login shells and non-quota runtimes receive an honest refusal rather
+  // than another runtime's numbers.
   ipcMain.handle('usage:limits', (_event, agent) => {
-    if (agent === 'codex') return codexLimits.getLimits();
-    if (agent === 'kimi') return kimiLimits.getLimits();
-    if (agent === 'droid') return droidLimits.getLimits();
-    if (!agent || agent === 'claude' || agent === 'shell') return usageLimits.getLimits();
-    // opencode (and anything else without a plan endpoint): honest refusal.
-    // The renderer hides the plan meters rather than inventing local spend bars.
-    return { ok: false, reason: 'unsupported' };
+    const runtimeId = agent === 'shell' || agent == null ? null : agent;
+    return getAgentRuntimes().getQuota(runtimeId);
   });
 
   ipcMain.handle('system:stats', () => {
