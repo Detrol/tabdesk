@@ -246,7 +246,7 @@ function mergeRecord(map, root, logicalPath, packagePath, meta) {
       primaryRoot: root.path,
       discoveryPaths: [],
       agentIds: new Set(),
-      codexEntry: null,
+      nativeEntries: new Map(),
       readOnly: root.readOnly || owner === 'imported' || owner === 'invalid',
       managed: root.managed,
     };
@@ -412,10 +412,10 @@ function configuredStatus(ctx, ext, record, agentId) {
       reason: 'This runtime has no confirmed per-skill toggle',
     };
   }
-  if (spec.toggleDriver === 'codexRpc') {
-    const enabled =
-      typeof record.codexEntry?.enabled === 'boolean' ? record.codexEntry.enabled : null;
-    const toggle = spec.nativeToggle && record.source !== 'plugin';
+  if (typeof spec.listNativeSkills === 'function') {
+    const entry = record.nativeEntries?.get(agentId) || null;
+    const enabled = typeof entry?.enabled === 'boolean' ? entry.enabled : null;
+    const toggle = Boolean(spec.nativeToggle) && record.source !== 'plugin';
     return {
       enabled,
       toggle,
@@ -470,33 +470,21 @@ function nativeToggle(ext, agentId) {
   return Boolean(ext.driverById(agentId)?.skills?.nativeToggle);
 }
 
-async function codexSkills(ctx, ext) {
-  const rpcDriver = skillDrivers(ext).find(
-    (driver) => driver.skills.toggleDriver === 'codexRpc' && agentInfo(ctx, driver.id),
-  );
-  if (typeof ctx.rpc !== 'function' || !rpcDriver) return { driverId: null, entries: [] };
-  const cwd = ctx.projectPath || ext.homeDir || ctx.home;
-  try {
-    const result = await ctx.rpc(
-      'skills/list',
-      {
-        cwds: ctx.projectPath ? [ctx.projectPath] : [],
-        forceReload: true,
-      },
-      { cwd },
-    );
-    return {
-      driverId: rpcDriver.id,
-      entries: (result?.data || []).flatMap((entry) => entry.skills || []),
-    };
-  } catch (error) {
-    warn(ctx, `Codex skills could not be refreshed: ${error.message}`);
-    return { driverId: rpcDriver.id, entries: [] };
+async function listNativeSkills(ctx, ext) {
+  const found = [];
+  for (const driver of skillDrivers(ext)) {
+    if (typeof driver.skills.listNativeSkills !== 'function' || !agentInfo(ctx, driver.id))
+      continue;
+    const rpc = typeof ctx.rpcFor === 'function' ? ctx.rpcFor(driver) : ctx.rpc;
+    const entries = await driver.skills.listNativeSkills({
+      projectPath: ctx.projectPath,
+      rpc,
+      warn: (message) => warn(ctx, message),
+    });
+    if (!Array.isArray(entries)) continue;
+    for (const entry of entries) found.push({ driverId: driver.id, entry });
   }
-}
-
-function scopeFromCodex(scope) {
-  return scope === 'repo' ? 'project' : 'global';
+  return found;
 }
 
 async function recordsFor(ctx) {
@@ -504,16 +492,16 @@ async function recordsFor(ctx) {
   const roots = rootDescriptors(ctx, ext);
   const map = new Map();
   for (const root of roots) scanRoot(ctx, root, roots, map);
-  const { driverId: rpcDriverId, entries: codex } = await codexSkills(ctx, ext);
-  const codexByPath = new Map();
-  for (const entry of codex) {
-    if (!entry?.path || !entry.name || !rpcDriverId) continue;
+  const nativeFound = await listNativeSkills(ctx, ext);
+  const nativeByPath = new Map();
+  for (const { driverId, entry } of nativeFound) {
+    if (!entry?.path || !entry.name || !driverId) continue;
     const directory = skillDir(entry.path);
     const resolved = realPath(directory);
     const record = map.get(resolved);
     if (record) {
-      record.codexEntry = entry;
-      record.agentIds.add(rpcDriverId);
+      record.nativeEntries.set(driverId, entry);
+      record.agentIds.add(driverId);
       if (entry.pluginId) {
         record.pluginId = entry.pluginId;
         record.source = 'plugin';
@@ -524,13 +512,21 @@ async function recordsFor(ctx) {
       continue;
     }
     const pluginId = entry.pluginId || undefined;
-    const system = ['system', 'admin'].includes(entry.scope);
-    const newRecord = {
-      id: skillId(resolved, pluginId || rpcDriverId),
+    const system = Boolean(entry.system);
+    const key = `${pluginId || ''}:${resolved}`;
+    let existing = nativeByPath.get(key);
+    if (existing) {
+      existing.nativeEntries.set(driverId, entry);
+      existing.agentIds.add(driverId);
+      continue;
+    }
+    const nativeEntries = new Map([[driverId, entry]]);
+    existing = {
+      id: skillId(resolved, pluginId || driverId),
       name: entry.name,
       description: entry.description || '',
-      scope: scopeFromCodex(entry.scope),
-      source: pluginId ? 'plugin' : system ? 'system' : rpcDriverId,
+      scope: entry.scope === 'project' ? 'project' : 'global',
+      source: pluginId ? 'plugin' : system ? 'system' : driverId,
       path: resolved,
       version: undefined,
       pluginId,
@@ -539,13 +535,13 @@ async function recordsFor(ctx) {
       physicalPath: resolved,
       primaryRoot: null,
       discoveryPaths: [],
-      agentIds: new Set([rpcDriverId]),
-      codexEntry: entry,
+      agentIds: new Set([driverId]),
+      nativeEntries,
       readOnly: true,
     };
-    codexByPath.set(`${pluginId || ''}:${resolved}`, newRecord);
+    nativeByPath.set(key, existing);
   }
-  for (const record of codexByPath.values()) {
+  for (const record of nativeByPath.values()) {
     map.set(`${record.pluginId || ''}:${record.physicalPath}`, record);
   }
   const activeAgents = skillAgents(ctx, ext);
@@ -615,7 +611,14 @@ async function resolveRecord(ctx, id) {
     }
     return record;
   }
-  if (row.source === 'system' || row.source === 'plugin' || row.source === 'codex') {
+  const ext = resolveExtensionContext(ctx);
+  const sourceDriver = ext.driverById(row.source);
+  const isNativeRuntimeRow = Boolean(
+    sourceDriver &&
+    sourceDriver.skills &&
+    typeof sourceDriver.skills.listNativeSkills === 'function',
+  );
+  if (row.source === 'system' || row.source === 'plugin' || isNativeRuntimeRow) {
     const record = {
       ...row,
       physicalPath: skillDir(row.path),
@@ -624,7 +627,7 @@ async function resolveRecord(ctx, id) {
       agentIds: new Set(
         row.agents.filter((agent) => agent.enabled !== null).map((agent) => agent.id),
       ),
-      readOnly: row.source !== 'codex',
+      readOnly: !isNativeRuntimeRow,
       editable: false,
       removable: false,
     };
@@ -1176,20 +1179,14 @@ async function setEnabled(rawCtx, args) {
     }
   }
   if (spec.matchByName) await rejectNameConflict(ctx, record, agent);
-  if (spec.toggleDriver === 'codexRpc') {
-    if (typeof ctx.rpc !== 'function') throw new Error('Codex app-server is unavailable');
-    const result = await ctx.rpc(
-      'skills/config/write',
-      {
-        path: path.resolve(record.physicalPath || record.path),
-        enabled: state,
-      },
-      { cwd: ctx.projectPath || ext.homeDir || ctx.home },
-    );
-    const effective = result?.effectiveEnabled ?? result?.effective_enabled;
-    if (effective !== undefined && effective !== state) {
-      throw new Error('Codex did not apply the requested skill state');
-    }
+  if (typeof spec.setSkillEnabled === 'function') {
+    const rpc = typeof ctx.rpcFor === 'function' ? ctx.rpcFor(driver) : ctx.rpc;
+    await spec.setSkillEnabled({
+      skillPath: record.physicalPath || record.path,
+      enabled: state,
+      projectPath: ctx.projectPath,
+      rpc,
+    });
     return { ok: true, needsNewSession: true };
   }
   const ancestors = projectAncestors(ctx.projectPath);

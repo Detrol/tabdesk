@@ -998,55 +998,78 @@ describe('AgentRuntimes — resolveLaunch synthesis, env delivery, resume omissi
 });
 
 describe('AgentRuntimes — active configuration watching', () => {
-  it('watches the active runtime config files, emits config change only when defaults change, and swaps watchers on runtime switch', async () => {
-    const h = createHarness({ bins: ['codex', 'agy'] });
-    const proj = '/tmp/watch-proj';
+  it('watches all installed runtimes config files, preserves watchers across Claude -> Codex -> Claude switches, reconciles catalog changes, and cleans up on dispose', async () => {
+    const h = createHarness({ bins: ['claude', 'codex'] });
+    const projA = '/tmp/watch-proj-a';
+    const projB = '/tmp/watch-proj-b';
+    const claudeSettings = path.join(h.homeDir, '.claude', 'settings.json');
     const codexConfig = path.join(h.homeDir, '.codex', 'config.toml');
     const agySettings = path.join(h.homeDir, '.gemini', 'antigravity-cli', 'settings.json');
+    fs.mkdirSync(path.dirname(claudeSettings), { recursive: true });
     fs.mkdirSync(path.dirname(codexConfig), { recursive: true });
     fs.mkdirSync(path.dirname(agySettings), { recursive: true });
+    fs.writeFileSync(claudeSettings, JSON.stringify({ model: 'sonnet' }));
     fs.writeFileSync(codexConfig, 'model = "gpt-5.6-sol"\n');
     fs.writeFileSync(agySettings, JSON.stringify({ model: 'Orchestrator (Neon)' }));
 
     const events = [];
     const unsub = h.bridge.onChanged((ev) => events.push(ev));
 
-    // Activating codex via getState starts watching codex's config.toml
-    await h.bridge.getState(proj);
+    // Querying Claude watches all installed runtimes' config files (Claude + Codex, not uninstalled Antigravity)
+    await h.bridge.getState({ projectPath: projA, runtimeId: 'claude' });
+    assert.equal(h.watchers.has(path.resolve(claudeSettings)), true);
     assert.equal(h.watchers.has(path.resolve(codexConfig)), true);
     assert.equal(h.watchers.has(path.resolve(agySettings)), false);
 
     // Touching file without changing default emits nothing
+    h.triggerWatch(claudeSettings);
     h.triggerWatch(codexConfig);
     assert.equal(events.filter((e) => e.kind === 'config').length, 0);
 
-    // Editing default model triggers config event
+    // Switching Claude -> Codex -> Claude (cached switch back without re-querying Claude)
+    // must keep Claude's watcher alive and emit config changes for BOTH runtimes.
+    await h.bridge.getState({ projectPath: projB, runtimeId: 'codex' });
+    assert.equal(h.watchers.has(path.resolve(claudeSettings)), true);
+    assert.equal(h.watchers.has(path.resolve(codexConfig)), true);
+
+    // Edit Claude's config while Codex was the most recent getState call (cached switch back to Claude / split pane)
+    fs.writeFileSync(claudeSettings, JSON.stringify({ model: 'opus' }));
+    h.triggerWatch(claudeSettings);
+    const cfgAfterClaude = events.filter((e) => e.kind === 'config');
+    assert.equal(cfgAfterClaude.length, 1);
+    assert.equal(cfgAfterClaude[0].runtimeId, 'claude');
+    assert.equal(cfgAfterClaude[0].defaults.model, 'opus');
+
+    // Edit Codex's config as well
     fs.writeFileSync(codexConfig, 'model = "gpt-5.6-terra"\n');
     h.triggerWatch(codexConfig);
-    const cfgEvents1 = events.filter((e) => e.kind === 'config');
-    assert.equal(cfgEvents1.length, 1);
-    assert.equal(cfgEvents1[0].runtimeId, 'codex');
-    assert.equal(cfgEvents1[0].defaults.model, 'gpt-5.6-terra');
+    const cfgAfterCodex = events.filter((e) => e.kind === 'config');
+    assert.equal(cfgAfterCodex.length, 2);
+    assert.equal(cfgAfterCodex[1].runtimeId, 'codex');
+    assert.equal(cfgAfterCodex[1].defaults.model, 'gpt-5.6-terra');
 
-    // Switching project runtime to antigravity swaps watchers to agy settings.json
-    h.bridge.selectRuntime({ projectPath: proj, runtimeId: 'antigravity' });
+    // Switching a project to plain shell does not tear down watchers for installed runtimes
+    h.bridge.selectRuntime({ projectPath: projA, runtimeId: null });
+    assert.equal(h.watchers.has(path.resolve(claudeSettings)), true);
+    assert.equal(h.watchers.has(path.resolve(codexConfig)), true);
+
+    // Installing Antigravity and uninstalling Codex reconciles watched files once discovery refreshes
+    makeExecutable(h.binDir, 'agy');
+    fs.unlinkSync(path.join(h.binDir, 'codex'));
+    h.clock.advance(6000);
+    h.bridge.bootSnapshot();
+    assert.equal(h.watchers.has(path.resolve(claudeSettings)), true);
     assert.equal(h.watchers.has(path.resolve(codexConfig)), false);
     assert.equal(h.watchers.has(path.resolve(agySettings)), true);
 
     fs.writeFileSync(agySettings, JSON.stringify({ model: 'Claude Opus 5.5' }));
     h.triggerWatch(agySettings);
-    const cfgEvents2 = events.filter((e) => e.kind === 'config');
-    assert.equal(cfgEvents2.length, 2);
-    assert.equal(cfgEvents2[1].runtimeId, 'antigravity');
-    assert.equal(cfgEvents2[1].defaults.model, 'Claude Opus 5.5');
+    const cfgAfterAgy = events.filter((e) => e.kind === 'config');
+    assert.equal(cfgAfterAgy.length, 3);
+    assert.equal(cfgAfterAgy[2].runtimeId, 'antigravity');
+    assert.equal(cfgAfterAgy[2].defaults.model, 'Claude Opus 5.5');
 
-    // Switching to plain shell unwatches all config files
-    h.bridge.selectRuntime({ projectPath: proj, runtimeId: null });
-    assert.equal(h.watchers.size, 0);
-
-    // Re-activating and disposing cleans up all watchers
-    await h.bridge.getState({ projectPath: proj, runtimeId: 'codex' });
-    assert.equal(h.watchers.size, 1);
+    // Disposing cleans up all watchers
     unsub();
     h.runtimes.dispose();
     assert.equal(h.watchers.size, 0);
@@ -1365,7 +1388,7 @@ describe('AgentRuntimes — classifyScreen, instructions, protectedSyncPaths, an
     const stats = await h.bridge.getStats();
     assert.equal(stats.total.tokens, 0);
     assert.deepEqual(stats.byRuntime, {});
-    assert.equal(h.runtimes.extensionDrivers().length, 7);
+    assert.equal(h.runtimes.extensionContext().drivers.length, 7);
     assert.equal(typeof h.runtimes.portable.scan, 'function');
     h.runtimes.dispose();
 
@@ -1472,8 +1495,8 @@ describe('AgentRuntimes — classifyScreen, instructions, protectedSyncPaths, an
     // Abandoned slow fetch must not have overwritten acct-3's cached value
     assert.deepEqual(await customBridge.getQuota('mock'), { ok: true, session: { pct: 40 } });
 
-    assert.equal(custom.extensionDrivers().length, 1);
-    assert.equal(custom.extensionDrivers()[0].id, 'mock');
+    assert.equal(custom.extensionContext().drivers.length, 1);
+    assert.equal(custom.extensionContext().drivers[0].id, 'mock');
     custom.dispose();
   });
 });

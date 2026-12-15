@@ -250,7 +250,7 @@ function claudeTitle(text) {
 async function listClaudeSessions(ctx, cwd) {
   const spellings = kit.spellingsOf(cwd);
   const base = projectsRoot(ctx);
-  const dirs = [...new Set(spellings.map(sessionsKit.slugForPath))].map((n) => path.join(base, n));
+  const dirs = [...new Set(spellings.map(kit.slugify))].map((n) => path.join(base, n));
 
   const stats = [];
   for (const dir of dirs) {
@@ -309,7 +309,7 @@ function findClaudeSessionFile(ctx, spellings, sessionId) {
   let best = null;
   let bestMtime = -1;
   for (const spelling of spellings) {
-    const file = path.join(base, sessionsKit.slugForPath(spelling), `${sessionId}.jsonl`);
+    const file = path.join(base, kit.slugify(spelling), `${sessionId}.jsonl`);
     if (!sessionsKit.isFileInsideDir(base, file)) continue;
     try {
       const st = fs.statSync(file);
@@ -564,6 +564,45 @@ module.exports = {
           : projectPath
             ? [path.join(projectPath, '.claude', 'plugins')]
             : [],
+      async list(_ctx, helpers, scope) {
+        const records = await helpers.jsonInventory(scope, ['plugin', 'list', '--json']);
+        const rows = [];
+        for (const record of records) {
+          const normalized = helpers.normalizeScope(record, scope);
+          if (
+            normalized.scope !== scope ||
+            record.installed === false ||
+            record.isInstalled === false
+          )
+            continue;
+          const selector = helpers.selectorFor(record);
+          const removable = record.installed !== false && record.isInstalled !== false;
+          const row = helpers.makeRow(scope, normalized.nativeScope, record, {
+            selector,
+            removable,
+          });
+          if (row) rows.push(row);
+        }
+        return rows;
+      },
+      async install(_ctx, helpers, { scope, selector }) {
+        await helpers.run(
+          ['plugin', 'install', selector, '--scope', scope === 'global' ? 'user' : 'project'],
+          helpers.cwdFor(scope),
+        );
+      },
+      async remove(_ctx, helpers, { row, scope }) {
+        await helpers.run(
+          ['plugin', 'uninstall', row.selector, '--scope', row.nativeScope, '--keep-data'],
+          helpers.cwdFor(scope),
+        );
+      },
+      async setEnabled(_ctx, helpers, { row, scope, enabled }) {
+        await helpers.run(
+          ['plugin', enabled ? 'enable' : 'disable', row.selector, '--scope', row.nativeScope],
+          helpers.cwdFor(scope),
+        );
+      },
     },
   },
 };

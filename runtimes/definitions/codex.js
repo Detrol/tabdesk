@@ -924,6 +924,7 @@ module.exports = {
   ],
   extensions: {
     envVars: ['CODEX_HOME'],
+    rpc: { bin: 'codex', args: ['app-server', '--stdio'], label: 'Codex' },
     skills: {
       globalRoot: (ctx) => path.join(homeDir(ctx), 'skills'),
       projectRoot: null,
@@ -941,6 +942,44 @@ module.exports = {
       nativeToggle: true,
       toggleDriver: 'codexRpc',
       matchByName: false,
+      async listNativeSkills(ctx, { projectPath, rpc, warn }) {
+        if (typeof rpc !== 'function') return [];
+        const cwd = projectPath || ctx.homeDir;
+        try {
+          const result = await rpc(
+            'skills/list',
+            { cwds: projectPath ? [projectPath] : [], forceReload: true },
+            { cwd },
+          );
+          return (result?.data || [])
+            .flatMap((entry) => entry.skills || [])
+            .map((entry) => ({
+              path: entry.path,
+              name: entry.name,
+              description: entry.description || '',
+              scope: entry.scope === 'repo' ? 'project' : 'global',
+              system: ['system', 'admin'].includes(entry.scope),
+              pluginId: entry.pluginId || undefined,
+              enabled: typeof entry.enabled === 'boolean' ? entry.enabled : null,
+            }));
+        } catch (error) {
+          if (typeof warn === 'function')
+            warn(`Codex skills could not be refreshed: ${error.message}`);
+          return [];
+        }
+      },
+      async setSkillEnabled(ctx, { skillPath, enabled, projectPath, rpc }) {
+        if (typeof rpc !== 'function') throw new Error('Codex app-server is unavailable');
+        const result = await rpc(
+          'skills/config/write',
+          { path: path.resolve(skillPath), enabled },
+          { cwd: projectPath || ctx.homeDir },
+        );
+        const effective = result?.effectiveEnabled ?? result?.effective_enabled;
+        if (effective !== undefined && effective !== enabled) {
+          throw new Error('Codex did not apply the requested skill state');
+        }
+      },
     },
     plugins: {
       driver: 'codexRpc',
@@ -956,6 +995,119 @@ module.exports = {
         path.join(homeDir(ctx), 'plugins'),
         path.join(homeDir(ctx), 'plugins', 'cache'),
       ],
+      async list(_ctx, helpers) {
+        const selectorOf = (record) => helpers.selectorFor(record) || String(record.name || '');
+        const installed = await helpers.jsonInventory('global', ['plugin', 'list', '--json']);
+        let projectStatus = new Map();
+        if (helpers.project) {
+          try {
+            const effective = await helpers.jsonInventory('project', ['plugin', 'list', '--json']);
+            projectStatus = new Map(
+              effective.map((record) => [selectorOf(record), helpers.stateFor(record)]),
+            );
+          } catch (error) {
+            helpers.warn(`Codex project plugin status could not be read: ${error.message}`);
+          }
+        }
+        const rows = [];
+        for (const record of installed) {
+          if (record.installed === false || record.isInstalled === false) continue;
+          const selector = selectorOf(record);
+          if (!selector) continue;
+          const globalEnabled = helpers.stateFor(record);
+          const projectEnabled = projectStatus.get(selector);
+          const changed =
+            projectEnabled !== undefined &&
+            projectEnabled !== null &&
+            globalEnabled !== null &&
+            projectEnabled !== globalEnabled;
+          const row = helpers.makeRow('global', 'user', record, {
+            selector,
+            enabled:
+              helpers.project && projectEnabled !== undefined && projectEnabled !== null
+                ? projectEnabled
+                : globalEnabled,
+            identity: changed ? `effective:${projectEnabled}` : '',
+            removable: true,
+            toggle: !changed,
+          });
+          if (row) {
+            if (changed) {
+              const codexAgent = row.agents.find((entry) => entry.id === 'codex');
+              codexAgent.toggle = false;
+              codexAgent.reason =
+                'This project reports a different effective state; Codex plugin changes are user-scoped.';
+              row.projectOverride = true;
+            }
+            row.globalEnabled = globalEnabled;
+            rows.push(row);
+          }
+        }
+        return rows;
+      },
+      async install(_ctx, helpers, { selector }) {
+        await helpers.run(['plugin', 'add', selector], helpers.home);
+      },
+      async remove(_ctx, helpers, { row }) {
+        await helpers.run(['plugin', 'remove', row.selector], helpers.home);
+      },
+      async setEnabled(_ctx, helpers, { row, scope, enabled }) {
+        if (scope !== 'global') {
+          throw new Error(
+            'Codex plugin enable state is user-scoped; project changes are not supported',
+          );
+        }
+        if (helpers.project) {
+          const selectorOf = (record) => helpers.selectorFor(record) || String(record.name || '');
+          let overridden = false;
+          try {
+            const global = await helpers.jsonInventory('global', ['plugin', 'list', '--json']);
+            const effective = await helpers.jsonInventory('project', ['plugin', 'list', '--json']);
+            const globalRecord = global.find((item) => selectorOf(item) === row.selector);
+            const projectRecord = effective.find((item) => selectorOf(item) === row.selector);
+            overridden =
+              Boolean(globalRecord) &&
+              Boolean(projectRecord) &&
+              helpers.stateFor(globalRecord) !== null &&
+              helpers.stateFor(projectRecord) !== null &&
+              helpers.stateFor(globalRecord) !== helpers.stateFor(projectRecord);
+          } catch (error) {
+            helpers.warn(`Codex project plugin status could not be checked: ${error.message}`);
+          }
+          if (overridden) {
+            throw new Error(
+              'Codex reports a different project-effective state; project plugin configuration cannot be changed here',
+            );
+          }
+        }
+        const key = row.pluginId || row.selector;
+        if (!/^[A-Za-z0-9@._/-]+$/.test(key)) {
+          throw new Error('Codex returned an unsafe plugin identifier');
+        }
+        const quoted = key.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+        if (typeof helpers.rpc !== 'function') {
+          throw new Error('Codex configuration API is unavailable');
+        }
+        const result = await helpers.rpc(
+          'config/value/write',
+          {
+            keyPath: `plugins."${quoted}".enabled`,
+            value: enabled,
+            mergeStrategy: 'upsert',
+          },
+          { cwd: helpers.home },
+        );
+        const status = String(result?.status || '');
+        if (status === 'okOverridden') {
+          throw new Error(
+            result.overriddenMetadata?.message ||
+              'Codex saved the user setting, but a higher-priority configuration overrides the effective plugin state',
+          );
+        }
+        if (status !== 'ok') {
+          throw new Error(result?.message || 'Codex did not confirm the plugin setting change');
+        }
+      },
     },
   },
 };

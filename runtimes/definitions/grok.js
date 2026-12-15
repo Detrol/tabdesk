@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
@@ -342,6 +343,94 @@ async function extractGrokFileLinks(ctx, { cwd, projectPath, sessionId }) {
   return sessionsKit.mergeLinkMaps(dirs.map(extractGrokLinksFromDir));
 }
 
+function grokInventoryScope(record) {
+  const native = String(
+    record.scope || record.installScope || record.pluginScope || '',
+  ).toLowerCase();
+  if (['project', 'local', 'repo', 'repository', 'workspace'].includes(native))
+    return { scope: 'project', nativeScope: native };
+  if (['user', 'global', 'cli', 'config'].includes(native))
+    return { scope: 'global', nativeScope: native === 'global' ? 'user' : native };
+  return null;
+}
+
+function grokIsSafeInventorySelector(selector) {
+  return (
+    /^(?:cli|config|project|user)\/[a-f0-9]{8}\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(selector) ||
+    /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}(?:@[A-Za-z0-9][A-Za-z0-9._-]{0,127})?$/.test(selector)
+  );
+}
+
+function grokDirectSource(selector) {
+  if (path.isAbsolute(selector)) return true;
+  if (
+    /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9._/-]+)?(?:#[A-Za-z0-9._/-]+)?$/.test(
+      selector,
+    )
+  )
+    return !selector.includes('..');
+  if (!/^https:\/\//i.test(selector)) return false;
+  try {
+    const url = new URL(selector);
+    return (
+      url.protocol === 'https:' &&
+      !!url.hostname &&
+      !url.username &&
+      !url.password &&
+      !url.search &&
+      (!url.port || url.port === '443') &&
+      url.pathname !== '/'
+    );
+  } catch (_) {
+    return false;
+  }
+}
+
+function grokSourceLabel(selector) {
+  if (path.isAbsolute(selector)) return path.basename(selector) || selector;
+  if (/^https:\/\//i.test(selector)) {
+    try {
+      return path.basename(new URL(selector).pathname).replace(/\.git$/i, '') || selector;
+    } catch (_) {
+      return selector;
+    }
+  }
+  return selector.split('#')[0].split('@')[0].split('/').pop() || selector;
+}
+
+function grokPluginId(record, nativeScope) {
+  const reported = String(record.pluginId || record.id || '');
+  if (/^(?:cli|config|project|user)\/[a-f0-9]{8}\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(reported))
+    return reported;
+  const name = String(record.name || '');
+  const pluginPath = record.path || record.installPath || record.directory;
+  if (!name || !pluginPath || !path.isAbsolute(pluginPath)) return '';
+  try {
+    const canonical = fs.realpathSync(pluginPath);
+    if (!fs.statSync(canonical).isDirectory()) return '';
+    const digest = crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 8);
+    const scope = ['cli', 'config', 'project', 'user'].includes(nativeScope) ? nativeScope : 'user';
+    return `${scope}/${digest}/${name}`;
+  } catch (_) {
+    return '';
+  }
+}
+
+function canonicalDirectory(value) {
+  if (typeof value !== 'string' || !path.isAbsolute(value)) return null;
+  try {
+    const canonical = fs.realpathSync(value);
+    return fs.statSync(canonical).isDirectory() ? canonical : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function grokNameFromSelector(selector) {
+  if (/^(?:cli|config|project|user)\/[a-f0-9]{8}\//.test(selector)) return selector.split('/')[2];
+  return selector.split('@')[0];
+}
+
 module.exports = {
   id: 'grok',
   label: 'Grok',
@@ -483,6 +572,164 @@ module.exports = {
                 path.join(projectPath, '.claude', 'plugins'),
               ]
             : [],
+      isSafeInventorySelector: grokIsSafeInventorySelector,
+      nameFromSelector: grokNameFromSelector,
+      validateSelector(selector, defaultValidate) {
+        if (grokDirectSource(selector)) return selector;
+        if (/^(?:cli|config|project|user)\/[a-f0-9]{8}\//.test(selector)) {
+          throw new Error('Choose a Grok plugin source, not a scoped inventory ID');
+        }
+        return defaultValidate(selector);
+      },
+      async list(_ctx, helpers, scope) {
+        const inspectScope = scope === 'project' ? 'project' : 'global';
+        const records = await helpers.jsonInventory(inspectScope, ['inspect', '--json']);
+        const installed = await helpers.jsonInventory(scope, ['plugin', 'list', '--json']);
+        const projectRecords =
+          scope === 'global' && helpers.project
+            ? await helpers.jsonInventory('project', ['inspect', '--json'])
+            : [];
+        const projectNames = new Set(
+          projectRecords
+            .filter((record) => grokInventoryScope(record)?.scope === 'project')
+            .map((record) => record.name)
+            .filter((name) => typeof name === 'string'),
+        );
+        const installedByName = new Map();
+        const installedByRepo = new Map();
+        for (const entry of installed) {
+          if (typeof entry.name === 'string') {
+            installedByName.set(entry.name, (installedByName.get(entry.name) || 0) + 1);
+          }
+          if (typeof entry.repo_key === 'string') {
+            installedByRepo.set(entry.repo_key, (installedByRepo.get(entry.repo_key) || 0) + 1);
+          }
+        }
+        const rows = [];
+        for (const record of records) {
+          const normalized = grokInventoryScope(record);
+          if (!normalized) {
+            helpers.warn(`Grok reported an unsupported plugin scope: ${record.scope || 'missing'}`);
+            continue;
+          }
+          if (
+            normalized.scope !== scope ||
+            record.installed === false ||
+            record.isInstalled === false
+          )
+            continue;
+          const selector = String(record.name || '');
+          const fullId = grokPluginId(record, normalized.nativeScope);
+          if (!grokIsSafeInventorySelector(selector) || !fullId) continue;
+          const pluginPath = canonicalDirectory(
+            record.path || record.installPath || record.directory,
+          );
+          const matchingInstalls = installed.filter((entry) => {
+            if (entry.name !== selector) return false;
+            const repoPath = canonicalDirectory(entry.path);
+            return Boolean(pluginPath) && Boolean(repoPath) && helpers.inside(repoPath, pluginPath);
+          });
+          const install = matchingInstalls.length === 1 ? matchingInstalls[0] : null;
+          const removable =
+            scope === 'global' &&
+            normalized.nativeScope === 'user' &&
+            Boolean(install) &&
+            installedByName.get(selector) === 1 &&
+            typeof install.repo_key === 'string' &&
+            installedByRepo.get(install.repo_key) === 1;
+          const removalReason =
+            scope === 'project'
+              ? 'Grok does not expose native uninstall for project-local plugins.'
+              : !install
+                ? 'This Grok plugin is not uniquely registered in the native user install registry.'
+                : installedByName.get(selector) !== 1
+                  ? 'Grok uninstall accepts plugin names, and the native registry has ambiguous matches.'
+                  : installedByRepo.get(install.repo_key) !== 1
+                    ? 'Grok uninstall removes every plugin from a source repository; selective removal is unavailable.'
+                    : undefined;
+          const row = helpers.makeRow(
+            scope,
+            normalized.nativeScope,
+            { ...record, pluginId: fullId },
+            {
+              selector: fullId,
+              identity: fullId,
+              enabled: null,
+              toggle: false,
+              toggleReason:
+                'Grok inspect reports plugin trust, not effective enablement; the native CLI inventory omits enablement.',
+              ...(scope === 'global' && projectNames.has(selector)
+                ? { projectOverride: true }
+                : {}),
+              removable,
+              removalReason,
+            },
+          );
+          if (row) rows.push(row);
+        }
+        return rows;
+      },
+      async preview(_ctx, helpers, { scope, selector }) {
+        const records = await helpers.jsonInventory(
+          scope,
+          ['plugin', 'list', '--available', '--json'],
+          'available',
+        );
+        const item = records.find((record) => helpers.selectorFor(record) === selector);
+        if (!item && grokDirectSource(selector)) {
+          return {
+            ok: true,
+            items: [
+              {
+                name: grokSourceLabel(selector),
+                description:
+                  'The native runtime will resolve this source; package metadata is not available until installation.',
+                selector,
+                components: { metadataAvailable: false },
+              },
+            ],
+          };
+        }
+        if (!item) {
+          throw new Error(
+            'The native grok catalogue did not return that plugin; check the selector and marketplace',
+          );
+        }
+        const row = helpers.makeRow(scope, scope === 'global' ? 'user' : 'project', item, {
+          selector,
+          removable: false,
+        });
+        return {
+          ok: true,
+          items: [
+            {
+              name: row?.name || item.name || selector,
+              description: row?.description || item.description || '',
+              selector,
+              components: row?.components || { metadataAvailable: false },
+            },
+          ],
+        };
+      },
+      async install(_ctx, helpers, { scope, selector }) {
+        await helpers.run(['plugin', 'install', selector, '--trust'], helpers.cwdFor(scope));
+      },
+      async remove(_ctx, helpers, { row, scope }) {
+        await helpers.run(
+          ['plugin', 'uninstall', grokNameFromSelector(row.selector), '--confirm'],
+          helpers.cwdFor(scope),
+        );
+      },
+      async setEnabled(_ctx, helpers, { row, scope, enabled }) {
+        const status = row.agents.find((entry) => entry.id === 'grok');
+        if (!status?.toggle) {
+          throw new Error(status?.reason || 'Grok has no verified effective plugin toggle here');
+        }
+        await helpers.run(
+          ['plugin', enabled ? 'enable' : 'disable', grokNameFromSelector(row.selector)],
+          helpers.cwdFor(scope),
+        );
+      },
     },
   },
 };

@@ -1,58 +1,12 @@
 const { isMainThread, parentPort, workerData, Worker } = require('worker_threads');
-const { execFile } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const kit = require('./kit');
 const quotaKit = require('./quota-kit');
+const { DEFAULT_DEFINITIONS } = require('./definitions');
 
 const CACHE_VERSION = 2;
-
-function defaultDefinitions() {
-  return [
-    require('./definitions/claude'),
-    require('./definitions/codex'),
-    require('./definitions/antigravity'),
-    require('./definitions/opencode'),
-    require('./definitions/kimi'),
-    require('./definitions/grok'),
-    require('./definitions/droid'),
-    require('./definitions/aider'),
-    require('./definitions/cursor'),
-  ];
-}
-
-function createWorkerExecCli(env) {
-  return function workerExecCli(bin, args = [], opts = {}) {
-    return new Promise((resolve) => {
-      try {
-        const child = execFile(
-          bin,
-          args,
-          {
-            timeout: opts.timeout || 8000,
-            maxBuffer: opts.maxBuffer || 8 * 1024 * 1024,
-            env: opts.env || env,
-            cwd: opts.cwd,
-          },
-          (error, stdout, stderr) => {
-            resolve({
-              ok: !error,
-              stdout: stdout == null ? '' : String(stdout),
-              stderr: stderr == null ? '' : String(stderr),
-              error: error || null,
-            });
-          },
-        );
-        child.on('error', (error) => {
-          resolve({ ok: false, stdout: '', stderr: '', error });
-        });
-      } catch (error) {
-        resolve({ ok: false, stdout: '', stderr: '', error });
-      }
-    });
-  };
-}
 
 function createFileCache(cacheFile) {
   let cached = {};
@@ -115,9 +69,11 @@ async function collectAllStats(options = {}) {
         : null;
   const definitions = Array.isArray(options.definitions)
     ? options.definitions
-    : defaultDefinitions();
+    : DEFAULT_DEFINITIONS;
   const execCli =
-    typeof options.execCli === 'function' ? options.execCli : createWorkerExecCli(env);
+    typeof options.execCli === 'function'
+      ? options.execCli
+      : kit.createDefaultExecCli(env, 8 * 1024 * 1024);
 
   const ctx = {
     homeDir,

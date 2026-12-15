@@ -298,11 +298,17 @@ function stripUserRequestWrapper(raw) {
   return match ? match[1].trim() : text;
 }
 
+const SKIP_BLOCK_TYPES = new Set(['thinking', 'reasoning']);
+
 function antigravityContentText(content) {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
   return content
-    .filter((b) => b && typeof b === 'object' && typeof b.text === 'string')
+    .filter((b) => {
+      if (!b || typeof b !== 'object' || typeof b.text !== 'string') return false;
+      const type = typeof b.type === 'string' ? b.type.trim().toLowerCase() : '';
+      return !SKIP_BLOCK_TYPES.has(type);
+    })
     .map((b) => b.text)
     .join('\n');
 }
@@ -415,6 +421,48 @@ async function extractAntigravityFileLinks(ctx, { cwd, projectPath, sessionId })
   return sessionsKit.mergeLinkMaps(files.map(extractAntigravityLinksFromFile));
 }
 
+function parseAntigravityPlugins(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  const records = [];
+  for (const raw of lines) {
+    const line = raw.trim().replace(/^[-*]\s*/, '');
+    if (
+      !line ||
+      /^(no imported plugins?\.?|imported plugins:?|plugins?:?|name\s+version|[-=─]+)$/i.test(line)
+    )
+      continue;
+    if (
+      /^(error|warning|usage|plugin|installed|source|status|description|skills?|agents?|rules?|mcp|hooks?|marketplace|path|version)\s*:/i.test(
+        line,
+      )
+    )
+      continue;
+    const tagged = line.match(/^\[(enabled|disabled)\]\s+([^\s|]+)(?:\s+(.*))?$/i);
+    const match = tagged ? null : line.match(/^([^\s|]+)(?:\s+([^|]*))?/);
+    if (!tagged && !match) continue;
+    const name = (tagged ? tagged[2] : match[1]).replace(/[,;:]$/, '');
+    if (!/^[A-Za-z0-9][A-Za-z0-9._@/-]{0,255}$/.test(name)) continue;
+    const details = (
+      tagged ? `[${tagged[1]}] ${tagged[3] || ''}` : line.slice(match[1].length)
+    ).toLowerCase();
+    const enabled = tagged
+      ? tagged[1].toLowerCase() === 'enabled'
+      : /\b(enabled|active)\b|✓|✔/.test(details)
+        ? true
+        : /\b(disabled|inactive)\b|✗|✘/.test(details)
+          ? false
+          : null;
+    records.push({
+      pluginId: name,
+      name: name.split('@')[0],
+      description: tagged?.[3] || '',
+      enabled,
+      installed: true,
+    });
+  }
+  return records;
+}
+
 module.exports = {
   id: 'antigravity',
   label: 'Antigravity CLI',
@@ -493,8 +541,48 @@ module.exports = {
       toggleSupported: true,
       installableWithoutCatalogue: true,
       previewArgs: null,
-      manifestFiles: ['plugin.json'],
+      manifestFiles: ['plugin.json', 'gemini-extension.json'],
       roots: (ctx) => [path.join(homeDir(ctx), 'plugins')],
+      validateSelector(selector, defaultValidate) {
+        if (path.isAbsolute(selector)) return selector;
+        if (/^https:\/\//i.test(selector)) {
+          const url = new URL(selector);
+          if (
+            url.hostname !== 'github.com' ||
+            url.username ||
+            url.password ||
+            url.search ||
+            url.hash ||
+            (url.port && url.port !== '443') ||
+            !/^\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\.git)?\/?$/.test(url.pathname)
+          ) {
+            throw new Error('Use a public GitHub HTTPS plugin source without credentials');
+          }
+          return selector;
+        }
+        return defaultValidate(selector);
+      },
+      async list(_ctx, helpers) {
+        const output = await helpers.run(['plugin', 'list'], helpers.home);
+        let records;
+        try {
+          records = helpers.selectedRecords(helpers.parseJson(output.stdout, 'Antigravity'));
+        } catch (_) {
+          records = parseAntigravityPlugins(output.stdout);
+        }
+        return records
+          .map((record) => helpers.makeRow('global', 'user', record, { removable: true }))
+          .filter(Boolean);
+      },
+      async install(_ctx, helpers, { selector }) {
+        await helpers.run(['plugin', 'install', selector], helpers.home);
+      },
+      async remove(_ctx, helpers, { row }) {
+        await helpers.run(['plugin', 'uninstall', row.selector], helpers.home);
+      },
+      async setEnabled(_ctx, helpers, { row, enabled }) {
+        await helpers.run(['plugin', enabled ? 'enable' : 'disable', row.selector], helpers.home);
+      },
     },
   },
 };

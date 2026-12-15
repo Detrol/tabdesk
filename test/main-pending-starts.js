@@ -1468,9 +1468,17 @@ async function run() {
     const afterSnap = window.runtimes && typeof window.runtimes.bootSnapshot === 'function'
       ? await window.runtimes.bootSnapshot()
       : null;
+    const reconcileRes = window.runtimes && typeof window.runtimes.reconcileSessions === 'function'
+      ? await window.runtimes.reconcileSessions({ runtimeId: 'aider', cwd: '/tmp', sessions: [] })
+      : null;
     if (off) off();
     return {
-      hasBridge: Boolean(window.runtimes && typeof window.runtimes.getState === 'function'),
+      hasBridge: Boolean(
+        window.runtimes &&
+          typeof window.runtimes.getState === 'function' &&
+          typeof window.runtimes.reconcileSessions === 'function',
+      ),
+      reconcileUnsupportedOk: Boolean(reconcileRes && reconcileRes.ok === false && reconcileRes.reason === 'unsupported'),
       bootHasRuntimes: Boolean(window.api.boot && window.api.boot.runtimes),
       catalogCount: snap?.catalog?.length || 0,
       setOk: Boolean(setRes?.ok),
@@ -1479,8 +1487,9 @@ async function run() {
     };
   })()`);
   check(
-    'preload exposes RuntimeBridge and broadcasts defaultRuntime changes',
+    'preload exposes RuntimeBridge (including reconcileSessions) and broadcasts defaultRuntime changes',
     bridgeCheck.hasBridge &&
+      bridgeCheck.reconcileUnsupportedOk &&
       bridgeCheck.bootHasRuntimes &&
       bridgeCheck.catalogCount >= 9 &&
       bridgeCheck.setOk &&
@@ -1582,6 +1591,73 @@ async function run() {
   );
   kill(sender, 'term', 'term-shell-env');
   releaseSessions(sender, plainShellSession);
+
+  // Legacy tmux (< 3.2) plain shell launch places `exec` before `env`, never `env ... exec ...`
+  const legacyBinDir = path.join(SCRATCH, 'legacy-tmux-bin');
+  fs.mkdirSync(legacyBinDir, { recursive: true });
+  const fakeTmux = path.join(legacyBinDir, 'tmux');
+  fs.writeFileSync(fakeTmux, '#!/bin/sh\necho "tmux 3.1c"\n', { mode: 0o755 });
+  const savedPath = process.env.PATH;
+  const legacyShellSession = 'td-shell-legacy-tmux-test';
+  const legacyKimiSession = 'td-kimi-legacy-tmux-test';
+  let legacyShellWrite = '';
+  let legacyKimiWrite = '';
+  try {
+    process.env.PATH = `${legacyBinDir}${path.delimiter}${savedPath}`;
+    const ptyBeforeLegacyShell = ptyStarts.length;
+    ipcMain.emit(
+      'term:create',
+      eventFor(sender),
+      payloadFor('term', 'term-shell-legacy', legacyShellSession, {
+        runtimeId: null,
+      }),
+    );
+    await waitFor(
+      () => ptyStarts.length > ptyBeforeLegacyShell && ptyStarts.at(-1).writes.length > 0,
+      'legacy tmux plain shell launch write',
+      2000,
+    );
+    legacyShellWrite = ptyStarts.at(-1).writes[0] || '';
+
+    const ptyBeforeLegacyKimi = ptyStarts.length;
+    ipcMain.emit(
+      'term:create',
+      eventFor(sender),
+      payloadFor('term', 'term-kimi-legacy', legacyKimiSession, {
+        runtimeId: 'kimi',
+        options: { effort: 'high' },
+      }),
+    );
+    await waitFor(
+      () => ptyStarts.length > ptyBeforeLegacyKimi && ptyStarts.at(-1).writes.length > 0,
+      'legacy tmux kimi launch write',
+      2000,
+    );
+    legacyKimiWrite = ptyStarts.at(-1).writes[0] || '';
+  } finally {
+    process.env.PATH = savedPath;
+  }
+  check(
+    'tmux < 3.2 plain shell fallback places exec before env and omits -e/-T flags',
+    !legacyShellWrite.includes(' -e ') &&
+      !legacyShellWrite.includes('-T hyperlinks') &&
+      /;\s*exec env /.test(legacyShellWrite) &&
+      !/env\b[^\n]*\bexec\b/.test(legacyShellWrite) &&
+      legacyShellWrite.includes(' -i'),
+    JSON.stringify({ legacyShellWrite }),
+  );
+  check(
+    'tmux < 3.2 agent launch prefixes command with env pairs instead of -e flags',
+    !legacyKimiWrite.includes(' -e ') &&
+      !legacyKimiWrite.includes('-T hyperlinks') &&
+      /;\s*env /.test(legacyKimiWrite) &&
+      legacyKimiWrite.includes('KIMI_MODEL_THINKING_EFFORT=high') &&
+      legacyKimiWrite.includes('kimi --auto'),
+    JSON.stringify({ legacyKimiWrite }),
+  );
+  kill(sender, 'term', 'term-shell-legacy');
+  kill(sender, 'term', 'term-kimi-legacy');
+  releaseSessions(sender, legacyShellSession, legacyKimiSession);
 
   // Check session:asking delegates to AgentRuntimes.classifyScreen
   activityFixture = { at: 150, screen: '● Would you like me to deploy?\n' };

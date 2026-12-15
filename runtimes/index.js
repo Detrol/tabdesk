@@ -2,12 +2,12 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execFile } = require('child_process');
 const kit = require('./kit');
 const sessionsKit = require('./sessions-kit');
 const quotaKit = require('./quota-kit');
 const statsWorker = require('./stats-worker');
 const { createPortable } = require('./portable');
+const { DEFAULT_DEFINITIONS } = require('./definitions');
 
 const ASKING_BULLET = /^[ \t]{0,4}[●•][ \t]+\S/;
 const ASKING_WRAP = /^[ \t]{2,}\S/;
@@ -15,18 +15,6 @@ const ASKING_OPTION = /^[ \t]{0,6}[❯›»▸]?[ \t]*\d+\.[ \t]+\S/;
 const ASKING_MARKED = /^[ \t]{0,6}[❯›»▸][ \t]*\d+\.[ \t]+\S/;
 const ASKING_HINT = /Enter to select[\s\S]{0,60}?to cancel/;
 const ASKING_WORDED = /\bDo you want to (proceed|continue|allow|use)\b/;
-
-const DEFAULT_DEFINITIONS = [
-  require('./definitions/claude'),
-  require('./definitions/codex'),
-  require('./definitions/antigravity'),
-  require('./definitions/opencode'),
-  require('./definitions/kimi'),
-  require('./definitions/grok'),
-  require('./definitions/droid'),
-  require('./definitions/aider'),
-  require('./definitions/cursor'),
-];
 
 const SHARED_BIN_DIRS = ['.local/bin', '.npm-global/bin', 'bin'];
 const DISCOVERY_CACHE_MS = 5000;
@@ -49,40 +37,8 @@ const EMPTY_CAPABILITIES = Object.freeze({
   dedupeRedraws: false,
 });
 
-function createDefaultExecCli(envProvider) {
-  return function defaultExecCli(bin, args = [], opts = {}) {
-    return new Promise((resolve) => {
-      try {
-        const child = execFile(
-          bin,
-          args,
-          {
-            timeout: opts.timeout || 8000,
-            maxBuffer: opts.maxBuffer || 4 * 1024 * 1024,
-            env: opts.env || envProvider(),
-            cwd: opts.cwd,
-          },
-          (error, stdout, stderr) => {
-            resolve({
-              ok: !error,
-              stdout: stdout == null ? '' : String(stdout),
-              stderr: stderr == null ? '' : String(stderr),
-              error: error || null,
-            });
-          },
-        );
-        child.on('error', (error) => {
-          resolve({ ok: false, stdout: '', stderr: '', error });
-        });
-      } catch (error) {
-        resolve({ ok: false, stdout: '', stderr: '', error });
-      }
-    });
-  };
-}
-
 function wrapExecCli(portExecCli, envProvider) {
-  if (typeof portExecCli !== 'function') return createDefaultExecCli(envProvider);
+  if (typeof portExecCli !== 'function') return kit.createDefaultExecCli(envProvider);
   return async function normalizedExecCli(bin, args = [], opts = {}) {
     try {
       const res = await portExecCli(bin, args, { env: envProvider(), ...opts });
@@ -424,6 +380,7 @@ function createAgentRuntimes(options = {}) {
     if (toPrepend.length > 0) {
       env.PATH = [...toPrepend, ...existing].join(path.delimiter);
       invalidateDiscovery();
+      if (watchersActive) reconcileConfigWatchers();
     }
     return env.PATH || '';
   }
@@ -513,9 +470,9 @@ function createAgentRuntimes(options = {}) {
     };
   }
 
-  let watchedRuntimeId = null;
-  let watchedDefaults = {};
-  const activeWatchers = new Map(); // resolved file -> unwatch()
+  let watchersActive = false;
+  const watchedDefaults = new Map(); // runtimeId -> { [optId]: defaultVal }
+  const activeWatchers = new Map(); // resolved file -> { unwatch, runtimes: Set<def> }
 
   function readRuntimeDefaults(def) {
     const out = {};
@@ -526,66 +483,89 @@ function createAgentRuntimes(options = {}) {
   }
 
   function clearConfigWatchers() {
-    for (const unwatch of activeWatchers.values()) {
+    for (const entry of activeWatchers.values()) {
       try {
-        if (typeof unwatch === 'function') unwatch();
+        if (entry && typeof entry.unwatch === 'function') entry.unwatch();
       } catch (_) {
         /* already unwatched */
       }
     }
     activeWatchers.clear();
-    watchedRuntimeId = null;
-    watchedDefaults = {};
+    watchedDefaults.clear();
+    watchersActive = false;
   }
 
-  function watchRuntimeConfig(runtimeId) {
-    if (runtimeId === null || !byId.has(runtimeId)) {
-      clearConfigWatchers();
-      return;
+  function reconcileConfigWatchers(extraRuntimeId = null) {
+    watchersActive = true;
+    const targetDefs = new Map();
+    for (const def of installedDefinitions()) {
+      targetDefs.set(def.id, def);
     }
-    const def = byId.get(runtimeId);
-    const desiredFiles = new Set();
-    for (const opt of sortedOptions(def)) {
-      const files = typeof opt.configFiles === 'function' ? opt.configFiles(ctx) : [];
-      for (const f of files || []) {
-        if (f) desiredFiles.add(path.resolve(f));
-      }
+    if (extraRuntimeId && byId.has(extraRuntimeId)) {
+      targetDefs.set(extraRuntimeId, byId.get(extraRuntimeId));
     }
 
-    if (watchedRuntimeId === def.id) {
-      let sameFiles = desiredFiles.size === activeWatchers.size;
-      if (sameFiles) {
-        for (const f of desiredFiles) {
-          if (!activeWatchers.has(f)) {
-            sameFiles = false;
-            break;
+    const desiredFiles = new Map(); // resolved file -> Set<def>
+    for (const def of targetDefs.values()) {
+      if (!watchedDefaults.has(def.id)) {
+        watchedDefaults.set(def.id, readRuntimeDefaults(def));
+      }
+      for (const opt of sortedOptions(def)) {
+        const files = typeof opt.configFiles === 'function' ? opt.configFiles(ctx) : [];
+        for (const f of files || []) {
+          if (!f) continue;
+          const resolved = path.resolve(f);
+          let set = desiredFiles.get(resolved);
+          if (!set) {
+            set = new Set();
+            desiredFiles.set(resolved, set);
           }
+          set.add(def);
         }
       }
-      if (sameFiles) return;
     }
 
-    clearConfigWatchers();
-    watchedRuntimeId = def.id;
-    watchedDefaults = readRuntimeDefaults(def);
+    for (const [file, entry] of [...activeWatchers.entries()]) {
+      if (!desiredFiles.has(file)) {
+        activeWatchers.delete(file);
+        try {
+          if (entry && typeof entry.unwatch === 'function') entry.unwatch();
+        } catch (_) {
+          /* already unwatched */
+        }
+      }
+    }
 
-    for (const file of desiredFiles) {
+    for (const id of [...watchedDefaults.keys()]) {
+      if (!targetDefs.has(id)) watchedDefaults.delete(id);
+    }
+
+    for (const [file, defs] of desiredFiles.entries()) {
+      const existing = activeWatchers.get(file);
+      if (existing) {
+        existing.runtimes = defs;
+        continue;
+      }
+      const entry = { unwatch: null, runtimes: defs };
       const onTick = () => {
-        if (watchedRuntimeId !== def.id) return;
-        const nextDefaults = readRuntimeDefaults(def);
-        let changed = false;
-        for (const [k, v] of Object.entries(nextDefaults)) {
-          if (watchedDefaults[k] !== v) {
-            changed = true;
-            break;
+        if (activeWatchers.get(file) !== entry) return;
+        for (const def of entry.runtimes) {
+          const prevDefaults = watchedDefaults.get(def.id) || {};
+          const nextDefaults = readRuntimeDefaults(def);
+          let changed = false;
+          for (const [k, v] of Object.entries(nextDefaults)) {
+            if (prevDefaults[k] !== v) {
+              changed = true;
+              break;
+            }
           }
+          if (!changed) continue;
+          watchedDefaults.set(def.id, nextDefaults);
+          emit({ kind: 'config', runtimeId: def.id, defaults: { ...nextDefaults } });
         }
-        if (!changed) return;
-        watchedDefaults = nextDefaults;
-        emit({ kind: 'config', runtimeId: def.id, defaults: { ...nextDefaults } });
       };
-      const unwatch = watchFile(file, { interval: 4000 }, onTick);
-      activeWatchers.set(file, unwatch);
+      entry.unwatch = watchFile(file, { interval: 4000 }, onTick);
+      activeWatchers.set(file, entry);
     }
   }
 
@@ -600,7 +580,7 @@ function createAgentRuntimes(options = {}) {
     map[projectPath] = runtimeId;
     settings.set('projectRuntimes', map);
     const resolved = resolveRuntimeForProject(projectPath);
-    watchRuntimeConfig(resolved);
+    reconcileConfigWatchers(resolved);
     emit({ kind: 'selection', projectPath, runtimeId: resolved });
     return { ok: true, runtimeId: resolved };
   }
@@ -684,6 +664,7 @@ function createAgentRuntimes(options = {}) {
 
   function bootSnapshot() {
     const installed = installedDefinitions();
+    if (watchersActive) reconcileConfigWatchers();
     const installedIds = new Set(installed.map((d) => d.id));
     return {
       installed: installed.map((def) => descriptorOf(def, true)),
@@ -704,7 +685,7 @@ function createAgentRuntimes(options = {}) {
     const runtimeId =
       opts.runtimeId !== undefined ? opts.runtimeId : resolveRuntimeForProject(projectPath);
 
-    watchRuntimeConfig(runtimeId);
+    reconcileConfigWatchers(runtimeId);
 
     if (runtimeId === null || !byId.has(runtimeId)) {
       return {
@@ -1251,6 +1232,14 @@ function createAgentRuntimes(options = {}) {
           : null,
       readSkillEnabled: skillsSpec.readSkillEnabled || null,
       applySkillEnabled: skillsSpec.applySkillEnabled || null,
+      listNativeSkills:
+        typeof skillsSpec.listNativeSkills === 'function'
+          ? (opts) => skillsSpec.listNativeSkills(runtimeCtx, opts)
+          : null,
+      setSkillEnabled:
+        typeof skillsSpec.setSkillEnabled === 'function'
+          ? (opts) => skillsSpec.setSkillEnabled(runtimeCtx, opts)
+          : null,
       trustedHomes,
     };
   }
@@ -1285,6 +1274,38 @@ function createAgentRuntimes(options = {}) {
           ? () => pluginsSpec.configDir(runtimeCtx)
           : null,
       inlineEnvVar: pluginsSpec.inlineEnvVar || null,
+      isSafeInventorySelector:
+        typeof pluginsSpec.isSafeInventorySelector === 'function'
+          ? (selector) => pluginsSpec.isSafeInventorySelector(selector)
+          : null,
+      nameFromSelector:
+        typeof pluginsSpec.nameFromSelector === 'function'
+          ? (selector) => pluginsSpec.nameFromSelector(selector)
+          : null,
+      validateSelector:
+        typeof pluginsSpec.validateSelector === 'function'
+          ? (selector, defaultValidate) => pluginsSpec.validateSelector(selector, defaultValidate)
+          : null,
+      list:
+        typeof pluginsSpec.list === 'function'
+          ? (helpers, scope) => pluginsSpec.list(runtimeCtx, helpers, scope)
+          : null,
+      preview:
+        typeof pluginsSpec.preview === 'function'
+          ? (helpers, args) => pluginsSpec.preview(runtimeCtx, helpers, args)
+          : null,
+      install:
+        typeof pluginsSpec.install === 'function'
+          ? (helpers, args) => pluginsSpec.install(runtimeCtx, helpers, args)
+          : null,
+      remove:
+        typeof pluginsSpec.remove === 'function'
+          ? (helpers, args) => pluginsSpec.remove(runtimeCtx, helpers, args)
+          : null,
+      setEnabled:
+        typeof pluginsSpec.setEnabled === 'function'
+          ? (helpers, args) => pluginsSpec.setEnabled(runtimeCtx, helpers, args)
+          : null,
     };
   }
 
@@ -1314,6 +1335,13 @@ function createAgentRuntimes(options = {}) {
           capabilities: capabilitiesOf(def),
           descriptor: descriptorOf(def, installedIds.has(def.id)),
           envVars: Array.isArray(def.extensions.envVars) ? [...def.extensions.envVars] : [],
+          rpc: def.extensions.rpc
+            ? {
+                bin: def.extensions.rpc.bin || def.bin,
+                args: Array.isArray(def.extensions.rpc.args) ? [...def.extensions.rpc.args] : [],
+                label: def.extensions.rpc.label || def.label || def.id,
+              }
+            : null,
           pluginUnavailableWarning: def.extensions.pluginUnavailableWarning || null,
           skills: compileSkillDriver(def.extensions.skills, resolvedHome, runtimeCtx),
           plugins: compilePluginDriver(def, def.extensions.plugins, runtimeCtx),
@@ -1348,24 +1376,6 @@ function createAgentRuntimes(options = {}) {
     };
   }
 
-  function extensionDrivers() {
-    const installedIds = new Set(installedDefinitions().map((d) => d.id));
-    return definitions
-      .filter((def) => Boolean(def.extensions))
-      .map((def) => ({
-        id: def.id,
-        label: def.label,
-        bin: def.bin,
-        installed: installedIds.has(def.id),
-        homeDir: resolveDefinitionHome(def, ctx),
-        capabilities: capabilitiesOf(def),
-        envVars: Array.isArray(def.extensions.envVars) ? [...def.extensions.envVars] : [],
-        pluginUnavailableWarning: def.extensions.pluginUnavailableWarning || null,
-        skills: def.extensions.skills || null,
-        plugins: def.extensions.plugins || null,
-      }));
-  }
-
   function rendererBridge() {
     return {
       bootSnapshot,
@@ -1374,10 +1384,12 @@ function createAgentRuntimes(options = {}) {
       setDefaultRuntime,
       setLaunchOption,
       listSessions,
+      reconcileSessions,
       getQuota,
       getStats,
       onChanged(listener) {
         listeners.add(listener);
+        reconcileConfigWatchers();
         return () => listeners.delete(listener);
       },
     };
@@ -1394,7 +1406,7 @@ function createAgentRuntimes(options = {}) {
   return {
     bootstrapPath,
     resolveLaunch,
-    watchActiveRuntime: watchRuntimeConfig,
+    watchActiveRuntime: reconcileConfigWatchers,
     classifyScreen,
     pruneScreenState,
     instructions,
@@ -1407,7 +1419,6 @@ function createAgentRuntimes(options = {}) {
     getQuota,
     getStats,
     portable,
-    extensionDrivers,
     extensionContext,
     onPath: (bin) => kit.onPath(bin, env.PATH),
     homeDirOf: (runtimeId) => resolveDefinitionHome(byId.get(runtimeId), ctx),

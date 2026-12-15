@@ -38,7 +38,21 @@ function createExtensions(options = {}) {
   const validProject = options.validProject || (() => false);
   const initialExt = activeRuntimes.extensionContext(options.home ? { home } : {});
   const run = options.run || common.runner(home, initialExt);
-  const rpc = options.rpc || common.codexRpc(home, initialExt);
+  const rpcByDriver = new Map();
+  function rpcFor(driver, ext = initialExt) {
+    if (options.rpc) return options.rpc;
+    if (!driver || !driver.rpc) return null;
+    const key = `${driver.id}:${driver.rpc.bin}:${driver.rpc.args.join('\0')}`;
+    if (!rpcByDriver.has(key)) {
+      rpcByDriver.set(
+        key,
+        common.stdioRpc(home, driver.rpc.bin, driver.rpc.args, ext, driver.rpc.label),
+      );
+    }
+    return rpcByDriver.get(key);
+  }
+  const defaultRpcDriver = initialExt.drivers.find((d) => Boolean(d.rpc)) || null;
+  const rpc = options.rpc || (defaultRpcDriver ? rpcFor(defaultRpcDriver, initialExt) : null);
   const sources = new Map();
   let pending = Promise.resolve();
   let queued = 0;
@@ -108,7 +122,17 @@ function createExtensions(options = {}) {
     if (args.scope !== undefined && !['global', 'project'].includes(args.scope))
       throw new Error('Invalid scope');
     if (args.scope === 'project' && !projectPath) throw new Error('Choose a project first');
-    return { home: ext.homeDir, env: ext.env, projectPath, agents, ext, run, rpc, warnings: [] };
+    return {
+      home: ext.homeDir,
+      env: ext.env,
+      projectPath,
+      agents,
+      ext,
+      run,
+      rpc,
+      rpcFor: (driver) => rpcFor(driver, ext),
+      warnings: [],
+    };
   }
 
   async function safe(operation) {

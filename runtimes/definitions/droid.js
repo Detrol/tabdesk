@@ -296,7 +296,7 @@ async function listDroidSessions(ctx, cwd) {
   for (const entry of candidates) {
     if (out.length >= sessionsKit.MAX_PER_RUNTIME) break;
     const id = String(entry.sessionId);
-    const file = path.join(base, 'sessions', sessionsKit.slugForPath(entry.cwd), `${id}.jsonl`);
+    const file = path.join(base, 'sessions', kit.slugify(entry.cwd), `${id}.jsonl`);
     if (await droidIsSubagent(file)) continue;
     const st = await fsp.stat(file).catch(() => null);
     out.push({
@@ -314,7 +314,7 @@ function findDroidSessionFile(ctx, spellings, sessionId) {
   let best = null;
   let bestMtime = -1;
   for (const spelling of spellings) {
-    const file = path.join(base, sessionsKit.slugForPath(spelling), `${sessionId}.jsonl`);
+    const file = path.join(base, kit.slugify(spelling), `${sessionId}.jsonl`);
     if (!sessionsKit.isFileInsideDir(base, file)) continue;
     try {
       const st = fs.statSync(file);
@@ -406,6 +406,134 @@ async function extractDroidFileLinks(ctx, { cwd, projectPath, sessionId }) {
   }
 
   return sessionsKit.mergeLinkMaps(files.map(extractDroidLinksFromFile));
+}
+
+function droidIsSafeInventorySelector(selector) {
+  return /^(?:@[A-Za-z0-9_.-]+\/)?[A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9][A-Za-z0-9._-]*(?:@(?:v?\d+(?:\.\d+){0,2}|[a-fA-F0-9]{8}))?)?$/.test(
+    selector,
+  );
+}
+
+function droidNameFromSelector(selector) {
+  if (selector.startsWith('@')) {
+    const slash = selector.indexOf('/');
+    const marketplace = selector.indexOf('@', slash + 1);
+    return selector.slice(0, marketplace < 0 ? selector.length : marketplace);
+  }
+  return selector.split('@')[0];
+}
+
+function parseDroidTextList(text) {
+  const rows = [];
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim().replace(/^[-*]\s*/, '');
+    if (
+      !line ||
+      /^(no plugins|plugins?:?|name\s+version|[-=─]+|installed plugins?)/i.test(line) ||
+      /^(description|skills?|agents?|rules?|mcp|hooks?|marketplace|path|version)\s*:/i.test(line)
+    )
+      continue;
+    const match = line.match(/^([^\s|]+)(.*)$/);
+    if (!match || !/^[A-Za-z0-9][A-Za-z0-9._@/-]{0,255}$/.test(match[1])) continue;
+    const status = match[2].toLowerCase();
+    rows.push({
+      pluginId: match[1],
+      name: match[1].split('@')[0],
+      enabled: /\b(enabled|active)\b/.test(status)
+        ? true
+        : /\b(disabled|inactive)\b/.test(status)
+          ? false
+          : null,
+      installed: true,
+    });
+  }
+  return rows;
+}
+
+function readDroidSettings(ctx, helpers, scope) {
+  const directory = scope === 'global' ? homeDir(ctx) : path.join(helpers.project, '.factory');
+  const baseFile = path.join(directory, 'settings.json');
+  const localFile = path.join(directory, 'settings.local.json');
+  let valid = true;
+  const read = (file) => {
+    try {
+      return helpers.readJson(file);
+    } catch (error) {
+      helpers.warn(`Droid plugin settings could not be read at ${file}: ${error.message}`);
+      valid = false;
+      return {};
+    }
+  };
+  const base = read(baseFile);
+  const local = read(localFile);
+  const values = Object.create(null);
+  const localValues = Object.create(null);
+  for (const [file, config, destination] of [
+    [baseFile, base, values],
+    [localFile, local, localValues],
+  ]) {
+    const entries = config.enabledPlugins;
+    if (entries === undefined) continue;
+    if (!entries || typeof entries !== 'object' || Array.isArray(entries)) {
+      helpers.warn(
+        `Droid plugin settings are invalid at ${file}: enabledPlugins must be an object`,
+      );
+      valid = false;
+      continue;
+    }
+    for (const [selector, enabled] of Object.entries(entries)) {
+      if (typeof enabled !== 'boolean') {
+        helpers.warn(`Droid plugin settings are invalid at ${file}: ${selector} must be a boolean`);
+        valid = false;
+      } else destination[selector] = enabled;
+    }
+  }
+  Object.assign(values, localValues);
+  return { baseFile, localFile, baseValues: values, localValues, valid };
+}
+
+function droidPluginState(helpers, scope, selector, record, user, projectSettings) {
+  if (scope === 'global' && projectSettings && !projectSettings.valid)
+    return {
+      enabled: null,
+      toggle: false,
+      reason: 'Project Droid plugin settings are invalid; repair them before changing this plugin.',
+    };
+  if (scope === 'global' && projectSettings && Object.hasOwn(projectSettings.baseValues, selector))
+    return {
+      enabled: projectSettings.baseValues[selector],
+      toggle: false,
+      reason: 'A project Droid setting overrides this user plugin.',
+    };
+  if (scope === 'global') {
+    if (!user.valid)
+      return {
+        enabled: null,
+        toggle: false,
+        reason: 'Droid plugin settings are invalid; repair them before changing this plugin.',
+      };
+    const enabled = Object.hasOwn(user.baseValues, selector)
+      ? user.baseValues[selector]
+      : (helpers.stateFor(record) ?? true);
+    return { enabled, toggle: true };
+  }
+  if (!projectSettings.valid)
+    return {
+      enabled: null,
+      toggle: false,
+      reason: 'Project Droid plugin settings are invalid; repair them before changing this plugin.',
+    };
+  if (Object.hasOwn(projectSettings.baseValues, selector))
+    return { enabled: projectSettings.baseValues[selector], toggle: true };
+  if (!user.valid)
+    return {
+      enabled: null,
+      toggle: false,
+      reason: 'User Droid plugin settings are invalid; repair them before changing this plugin.',
+    };
+  if (Object.hasOwn(user.baseValues, selector))
+    return { enabled: user.baseValues[selector], toggle: true };
+  return { enabled: helpers.stateFor(record) ?? true, toggle: true };
 }
 
 module.exports = {
@@ -537,6 +665,88 @@ module.exports = {
           : projectPath
             ? [path.join(projectPath, '.factory', 'plugins')]
             : [],
+      isSafeInventorySelector: droidIsSafeInventorySelector,
+      nameFromSelector: droidNameFromSelector,
+      async list(ctx, helpers, scope) {
+        const nativeScope = scope === 'global' ? 'user' : 'project';
+        const output = await helpers.run(
+          ['plugin', 'list', '--scope', nativeScope],
+          helpers.cwdFor(scope),
+        );
+        const text = String(output.stdout || '').trim();
+        if (/^no plugins installed/i.test(text)) return [];
+        let records;
+        try {
+          records = helpers.selectedRecords(helpers.parseJson(text, 'Droid'));
+        } catch (_) {
+          records = parseDroidTextList(text);
+        }
+        const user = readDroidSettings(ctx, helpers, 'global');
+        const projectSettings = helpers.project ? readDroidSettings(ctx, helpers, 'project') : null;
+        return records
+          .map((record) => {
+            if (record.installed === false || record.isInstalled === false) return null;
+            const selector = helpers.selectorFor(record);
+            const status = droidPluginState(
+              helpers,
+              scope,
+              selector,
+              record,
+              user,
+              projectSettings,
+            );
+            return helpers.makeRow(scope, nativeScope, record, {
+              selector,
+              enabled: status.enabled,
+              toggle: status.toggle,
+              toggleReason: status.reason,
+              removable: true,
+            });
+          })
+          .filter(Boolean);
+      },
+      async install(_ctx, helpers, { scope, selector }) {
+        await helpers.run(
+          ['plugin', 'install', selector, '--scope', scope === 'global' ? 'user' : 'project'],
+          helpers.cwdFor(scope),
+        );
+      },
+      async remove(_ctx, helpers, { row, scope }) {
+        await helpers.run(
+          ['plugin', 'uninstall', row.selector, '--scope', row.nativeScope],
+          helpers.cwdFor(scope),
+        );
+      },
+      async setEnabled(ctx, helpers, { row, scope, enabled }) {
+        const runtimeStatus = row.agents.find((entry) => entry.id === 'droid');
+        if (!runtimeStatus?.toggle) {
+          throw new Error(
+            runtimeStatus?.reason || 'This plugin has no supported toggle in the current scope',
+          );
+        }
+        const settings = readDroidSettings(ctx, helpers, scope);
+        if (!settings.valid) {
+          throw new Error(
+            'Droid plugin settings are invalid; repair them before changing this plugin',
+          );
+        }
+        const file = Object.hasOwn(settings.localValues, row.selector)
+          ? settings.localFile
+          : settings.baseFile;
+        helpers.updateJson(file, (config) => {
+          if (
+            config.enabledPlugins !== undefined &&
+            (!config.enabledPlugins ||
+              typeof config.enabledPlugins !== 'object' ||
+              Array.isArray(config.enabledPlugins))
+          ) {
+            throw new Error('Droid enabledPlugins must be an object; no change was made');
+          }
+          if (!config.enabledPlugins) config.enabledPlugins = {};
+          config.enabledPlugins[row.selector] = enabled;
+          return config;
+        });
+      },
     },
   },
 };

@@ -72,6 +72,8 @@ function setup(stage, fixture = {}) {
       rootLeaveDecision: null,
       allocations: [],
       historyRequests: [],
+      reconcileRequests: [],
+      scrollbackRequests: [],
       historyRows: [],
       renames: [],
       tray: null,
@@ -329,6 +331,49 @@ function setup(stage, fixture = {}) {
           ? [{ runtimeId: 'codex', id: 'earlier-analysis', title: 'Earlier analysis', at: Date.now() }]
           : state.historyRows;
       },
+      reconcileSessions: async ({ runtimeId, cwd, sessions = [], claimedIds = [] } = {}) => {
+        state.reconcileRequests.push({ runtimeId, cwd, sessions, claimedIds });
+        const rows = state.historyRows.filter((r) => (r.runtimeId ?? r.agent) === runtimeId);
+        const claimed = new Set((claimedIds || []).filter(Boolean));
+        for (const s of sessions) if (s && s.agentSession) claimed.add(s.agentSession);
+        const startOf = (s) => (s.tmuxCreatedAt === undefined ? s.bornAt : s.tmuxCreatedAt);
+        const inWindow = (s, born) =>
+          s.tmuxCreatedAt > 0 && born >= s.tmuxCreatedAt && born - s.tmuxCreatedAt <= 120_000;
+        const ordered = [...sessions].sort((a, b) => (startOf(a) || 0) - (startOf(b) || 0));
+        const matches = [];
+        for (const tab of ordered) {
+          const had = Boolean(tab.agentSession);
+          let row = had ? rows.find((r) => r.id === tab.agentSession) || null : null;
+          const started = startOf(tab);
+          if (!had && started) {
+            const cands = rows.filter((r) => !claimed.has(r.id) && r.born && r.born >= started - 5000);
+            if (tab.tmuxCreatedAt === undefined) {
+              row = [...cands].sort((a, b) => a.born - b.born)[0] || null;
+            } else {
+              const [m, another] = cands.filter((r) => inWindow(tab, r.born));
+              const contested = m && ordered.some((o) => o !== tab && !o.agentSession && inWindow(o, m.born));
+              row = m && !another && !contested ? m : null;
+            }
+            if (row) {
+              tab.agentSession = row.id;
+              claimed.add(row.id);
+            }
+          }
+          if (row) {
+            matches.push({
+              id: tab.id ?? null,
+              session: tab.session ?? null,
+              runtimeId,
+              agentSession: row.id,
+              title: row.title || null,
+              at: row.at || 0,
+              born: row.born || 0,
+              newlyBound: !had,
+            });
+          }
+        }
+        return { ok: true, matches };
+      },
       getQuota: async (runtimeId) => {
         state.quotaRequests.push(runtimeId);
         if (runtimeId && state.quotaByRuntime[runtimeId]) return state.quotaByRuntime[runtimeId];
@@ -397,6 +442,10 @@ function setup(stage, fixture = {}) {
         ]
         : ${JSON.stringify(restoredTabs || [])},
       activityNow: async () => ({}),
+      scrollback: async (args) => {
+        state.scrollbackRequests.push(args);
+        return { ok: true, text: 'scrollback output', source: 'transcript' };
+      },
       renameTab: (...args) => state.renames.push(args),
       allocateSession: async (...args) => {
         state.allocations.push(args);
@@ -797,13 +846,16 @@ async function runRuntimeCapabilitiesScenario() {
     const state = window.__sessionTest;
     const waitTick = () => new Promise((r) => setTimeout(r, 30));
 
-    // 1. Deleted legacy renderer symbols
+    // 1. Deleted legacy renderer symbols (including duplicated reconcile helpers)
     const legacyRemoved = typeof startCmdFor === 'undefined'
       && typeof EFFORT_LEVELS === 'undefined'
       && typeof AUTONOMY_LEVELS === 'undefined'
       && typeof SELECTS_ITSELF === 'undefined'
       && typeof NO_QUOTA_AGENTS === 'undefined'
-      && typeof TITLED_AGENTS === 'undefined';
+      && typeof TITLED_AGENTS === 'undefined'
+      && typeof titleMatchStart === 'undefined'
+      && typeof inRestoredTitleWindow === 'undefined'
+      && typeof recoverTitleRow === 'undefined';
 
     // 2. Structured launch intent (no startCmd shell string)
     const id = buildTab({
@@ -955,7 +1007,10 @@ async function runRuntimeCapabilitiesScenario() {
     loadTerminalAddons(ocTerm, ocTab.tabEl, document.createElement('div'), 'opencode');
     const forcedMouse = ocTerm._core._selectionService.shouldForceSelection();
 
-    // 8. Title sync & agentSession binding works for antigravity, opencode, AND kimi!
+    // 8. Title sync & agentSession binding delegates to RuntimeBridge.reconcileSessions()
+    //    and works for antigravity, opencode, AND kimi!
+    const historyCallsBeforeTitles = state.historyRequests.length;
+    const reconcileCallsBeforeTitles = state.reconcileRequests.length;
     const freshRow = { runtimeId: 'antigravity', id: 'new-conversation', born: tab.bornAt + 1000, title: null };
     const oldRow = { runtimeId: 'antigravity', id: 'old-conversation', born: ${createdAt} + 66_000,
       title: 'Title from an existing conversation' };
@@ -976,6 +1031,8 @@ async function runRuntimeCapabilitiesScenario() {
     const kimiTitled = kimiTab.agentSession === 'kimi-conv-1' && kimiTab.name === 'Kimi analysis';
     freshRow.title = 'Generated Antigravity title';
     await refreshTitles();
+    const usedReconcileBridge = state.reconcileRequests.length > reconcileCallsBeforeTitles
+      && state.historyRequests.length === historyCallsBeforeTitles;
     const freshTitle = tab.tabEl.querySelector('.label').textContent;
     const persisted = state.renames.some(([session, name, sid]) =>
       session === tab.session && name === freshRow.title && sid === freshRow.id);
@@ -984,6 +1041,36 @@ async function runRuntimeCapabilitiesScenario() {
       && restored.agentSession === oldRow.id;
     const ambiguous = [...tabs.values()].find((t) => t.session === 'td-antigravity-ambiguous');
     const ambiguousUntitled = !ambiguous.agentSession && ambiguous.name === 'Antigravity CLI';
+
+    // 8b. Agent menu changes project runtime ONLY for unmaterialized/new sessions,
+    //     preserving an already-materialized session's runtimeId, Launch Options, quota, and scrollback!
+    setActive(id);
+    await waitTick();
+    const unmatId = buildTab({ name: 'Fixture idle', cwd: '/fixture', runtimeId: 'antigravity' });
+    const unmatTab = tabs.get(unmatId);
+    const origOptionsBeforeSwitch = { ...(tab.options || {}) };
+    document.getElementById('agent-btn').click();
+    await waitTick();
+    const ocMenuItem = document.querySelector('#agent-menu .menu-item[data-runtime="opencode"]');
+    ocMenuItem.click();
+    await waitTick();
+    const toastAfterAgentSwitch = document.getElementById('toast')?.textContent || '';
+    await openHistory();
+    await waitTick();
+    const scrollbackReqAfterSwitch = state.scrollbackRequests.at(-1);
+    closeHistory();
+    const runningRuntimePreserved = tab.runtimeId === 'antigravity'
+      && tab.options?.model === origOptionsBeforeSwitch.model
+      && [...document.querySelectorAll('#launch-options .launch-opt-btn')].map((b) => b.dataset.optionId).join(',') === 'model,effort'
+      && !document.getElementById('m-session').classList.contains('hidden')
+      && document.querySelector('#m-session .m-val').textContent === '42%'
+      && scrollbackReqAfterSwitch?.runtimeId === 'antigravity'
+      && toastAfterAgentSwitch.includes('toast.agentLater');
+    const unmatUpdatedToOpencode = unmatTab.runtimeId === 'opencode';
+    const nextSessionId = await newSession('/fixture');
+    await waitTick();
+    const nextSessionTab = nextSessionId ? tabs.get(nextSessionId) : null;
+    const newSessionUsesOpencode = Boolean(nextSessionTab && nextSessionTab.runtimeId === 'opencode');
 
     // 9. Internal update terminal sends internalTask instead of raw shell command
     if (window.__triggerUpdateTerminal) window.__triggerUpdateTerminal({ task: 'update-install' });
@@ -1027,10 +1114,14 @@ async function runRuntimeCapabilitiesScenario() {
       rememberedWhileUntitled,
       opencodeTitled,
       kimiTitled,
+      usedReconcileBridge,
       freshTitle,
       persisted,
       recovered,
       ambiguousUntitled,
+      runningRuntimePreserved,
+      unmatUpdatedToOpencode,
+      newSessionUsesOpencode,
       updateIntent,
       blockedUnreservedStart,
     };
@@ -1658,8 +1749,9 @@ app.whenReady().then(async () => {
       JSON.stringify({ nativeMouse: caps.nativeMouse, forcedMouse: caps.forcedMouse }),
     );
     ok(
-      'session title sync and agentSession binding work across Antigravity, opencode, and Kimi',
-      caps.rememberedWhileUntitled &&
+      'session title sync delegates to RuntimeBridge.reconcileSessions() across Antigravity, opencode, and Kimi',
+      caps.usedReconcileBridge &&
+        caps.rememberedWhileUntitled &&
         caps.opencodeTitled &&
         caps.kimiTitled &&
         caps.freshTitle === 'Generated Antigravity title' &&
@@ -1667,6 +1759,7 @@ app.whenReady().then(async () => {
         caps.recovered &&
         caps.ambiguousUntitled,
       JSON.stringify({
+        usedReconcileBridge: caps.usedReconcileBridge,
         rememberedWhileUntitled: caps.rememberedWhileUntitled,
         opencodeTitled: caps.opencodeTitled,
         kimiTitled: caps.kimiTitled,
@@ -1674,6 +1767,15 @@ app.whenReady().then(async () => {
         persisted: caps.persisted,
         recovered: caps.recovered,
         ambiguousUntitled: caps.ambiguousUntitled,
+      }),
+    );
+    ok(
+      'changing project runtime via agent menu preserves already-materialized session runtime/options/quota/scrollback while applying to unmaterialized and new sessions',
+      caps.runningRuntimePreserved && caps.unmatUpdatedToOpencode && caps.newSessionUsesOpencode,
+      JSON.stringify({
+        runningRuntimePreserved: caps.runningRuntimePreserved,
+        unmatUpdatedToOpencode: caps.unmatUpdatedToOpencode,
+        newSessionUsesOpencode: caps.newSessionUsesOpencode,
       }),
     );
     ok(

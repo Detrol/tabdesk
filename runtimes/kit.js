@@ -1,3 +1,4 @@
+const { execFile } = require('child_process');
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
@@ -352,6 +353,40 @@ function formatCommand(argv) {
   return argv.map(shellQuote).join(' ');
 }
 
+function createDefaultExecCli(envOrProvider, defaultMaxBuffer = 4 * 1024 * 1024) {
+  const getEnv =
+    typeof envOrProvider === 'function' ? envOrProvider : () => envOrProvider || process.env;
+  return function defaultExecCli(bin, args = [], opts = {}) {
+    return new Promise((resolve) => {
+      try {
+        const child = execFile(
+          bin,
+          args,
+          {
+            timeout: opts.timeout || 8000,
+            maxBuffer: opts.maxBuffer || defaultMaxBuffer,
+            env: opts.env || getEnv(),
+            cwd: opts.cwd,
+          },
+          (error, stdout, stderr) => {
+            resolve({
+              ok: !error,
+              stdout: stdout == null ? '' : String(stdout),
+              stderr: stderr == null ? '' : String(stderr),
+              error: error || null,
+            });
+          },
+        );
+        child.on('error', (error) => {
+          resolve({ ok: false, stdout: '', stderr: '', error });
+        });
+      } catch (error) {
+        resolve({ ok: false, stdout: '', stderr: '', error });
+      }
+    });
+  };
+}
+
 function slugify(absPath) {
   return String(absPath).replace(/[^A-Za-z0-9]/g, '-');
 }
@@ -385,6 +420,7 @@ module.exports = {
   parseTsvModels,
   createChoiceCache,
   createQuotaCache,
+  createDefaultExecCli,
   shellQuote,
   formatCommand,
   slugify,

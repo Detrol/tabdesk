@@ -712,7 +712,11 @@ describe('AgentRuntimes sessions — Antigravity SQLite store, brain transcript.
         },
         {
           type: 'PLANNER_RESPONSE',
-          content: 'All fixed.',
+          content: [
+            { type: 'thinking', text: 'array thinking leak [Leak1](leak1.md)' },
+            { type: 'REASONING', text: 'array reasoning leak [Leak2](leak2.md)' },
+            { type: 'text', text: 'All fixed.' },
+          ],
         },
       ),
     );
@@ -726,6 +730,8 @@ describe('AgentRuntimes sessions — Antigravity SQLite store, brain transcript.
     assert.equal(text.includes('<USER_REQUEST>'), false);
     assert.equal(text.includes('hidden system instructions'), false);
     assert.equal(text.includes('secret agy thought'), false);
+    assert.equal(text.includes('array thinking leak'), false);
+    assert.equal(text.includes('array reasoning leak'), false);
     assert.ok(text.includes('Inspecting [Router](src/router.js#L20-L30) now.'));
     assert.ok(text.includes('[read_file]'));
     assert.ok(text.includes('[run_command]'));

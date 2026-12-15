@@ -11,7 +11,7 @@ const {
   readJson,
   updateJson,
   runner,
-  codexRpc,
+  stdioRpc,
 } = require('../extensions/common');
 
 function fixture(t) {
@@ -342,7 +342,13 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
   process.env.PATH = `${home}${path.delimiter}${previous}`;
   let result;
   try {
-    result = await codexRpc(home)('skills/list', { cwds: [home] }, { cwd: home, timeout: 3000 });
+    result = await stdioRpc(
+      home,
+      'codex',
+      ['app-server', '--stdio'],
+      null,
+      'Codex',
+    )('skills/list', { cwds: [home] }, { cwd: home, timeout: 3000 });
   } finally {
     process.env.PATH = previous;
   }

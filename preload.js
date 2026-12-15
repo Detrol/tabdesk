@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('runtimes', {
   setDefaultRuntime: (runtimeId) => ipcRenderer.invoke('runtimes:set-default', runtimeId),
   setLaunchOption: (args) => ipcRenderer.invoke('runtimes:set-option', args),
   listSessions: (args) => ipcRenderer.invoke('runtimes:sessions', args),
+  reconcileSessions: (args) => ipcRenderer.invoke('runtimes:reconcile-sessions', args),
   getQuota: (runtimeId) => ipcRenderer.invoke('runtimes:quota', runtimeId),
   getStats: () => ipcRenderer.invoke('runtimes:stats'),
   onChanged: (cb) => {
