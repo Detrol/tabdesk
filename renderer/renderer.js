@@ -2597,7 +2597,7 @@ async function instrRead() {
     return;
   }
   instrBody.value = res.content;
-  instrClean = res.content;
+  instrClean = instrBody.value;
   instrTitle.textContent = res.path;
   // A file that is not there yet is not an error — saving creates it.
   if (!res.exists) instrStatus.textContent = window.t('instructions.missing');
@@ -2652,9 +2652,11 @@ async function openInstructions() {
 }
 
 function closeInstructions() {
+  if (instrEl.classList.contains('hidden')) return true;
   if (!instrGuard()) return false;
   instrEl.classList.add('hidden');
   instrBody.value = '';
+  instrClean = '';
   return true;
 }
 

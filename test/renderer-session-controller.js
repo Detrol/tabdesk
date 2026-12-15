@@ -528,6 +528,8 @@ function setup(stage, fixture = {}) {
         return { ok: false, reason: 'blocked-executable', resolvedPath: args.target || '' };
       },
       gitBranch: async () => null,
+      instructionsList: async () => (${JSON.stringify(fixture.instructionsList || null)}),
+      instructionsRead: async () => (${JSON.stringify(fixture.instructionsRead || null)}),
     };
     window.api = new Proxy(api, {
       get(target, property) {
@@ -2216,6 +2218,134 @@ app.whenReady().then(async () => {
         fileLinks.fileViewTargets[1].column === 3 &&
         fileLinks.fileViewTargets[2].line === 9,
       JSON.stringify(fileLinks),
+    );
+
+    const instructionsWin = await createRenderer('instructions-close-guard', {
+      instructionsList: [
+        {
+          id: 'codex',
+          label: 'Codex',
+          projectFile: { name: 'AGENTS.md' },
+          globalFile: { path: '/home/user/.codex/AGENTS.md' },
+        },
+      ],
+      instructionsRead: {
+        ok: true,
+        exists: true,
+        path: '/fixture/AGENTS.md',
+        content: '# Notes\r\nLine 2\r\n',
+      },
+    });
+    await waitFor(instructionsWin, "projects.has('/fixture')", 'fixture project loaded');
+    const instrGuardResult = await instructionsWin.webContents.executeJavaScript(`(async () => {
+      const waitUntil = async (fn, timeoutMs = 3000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (fn()) return true;
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        return false;
+      };
+      const instrEl = document.getElementById('instr');
+      const instrBody = document.getElementById('instr-body');
+      const instrBtn = document.getElementById('instr-btn');
+      const instrClose = document.getElementById('instr-close');
+      const extensionsBtn = document.getElementById('extensions-btn');
+
+      const confirms = [];
+      let confirmAnswer = false;
+      window.confirm = (msg) => {
+        confirms.push(String(msg || ''));
+        return confirmAnswer;
+      };
+      const extOpens = [];
+      window.TabDeskExtensions = {
+        open(opts) {
+          extOpens.push(opts);
+        },
+        close() {
+          return true;
+        },
+        canClose() {
+          return true;
+        },
+      };
+
+      instrBtn.click();
+      await waitUntil(
+        () => !instrEl.classList.contains('hidden') && instrBody.value.includes('Line 2'),
+      );
+
+      instrClose.click();
+      const confirmsAfterCleanClose = confirms.length;
+      const hiddenAfterCleanClose = instrEl.classList.contains('hidden');
+
+      extensionsBtn.click();
+      const confirmsAfterExtensionsClick = confirms.length;
+      const extOpensAfterClean = extOpens.length;
+
+      instrBtn.click();
+      await waitUntil(
+        () => !instrEl.classList.contains('hidden') && instrBody.value.includes('Line 2'),
+      );
+      instrBody.value += 'dirty';
+      confirmAnswer = false;
+      const confirmsBeforeDirtyCancel = confirms.length;
+      extensionsBtn.click();
+      const confirmsAfterDirtyCancel = confirms.length - confirmsBeforeDirtyCancel;
+      const stillOpenAfterDirtyCancel = !instrEl.classList.contains('hidden');
+      const extOpensAfterDirtyCancel = extOpens.length;
+
+      confirmAnswer = true;
+      extensionsBtn.click();
+      const hiddenAfterDirtyConfirm = instrEl.classList.contains('hidden');
+      const extOpensAfterDirtyConfirm = extOpens.length;
+
+      confirmAnswer = false;
+      const confirmsBeforeSecondClick = confirms.length;
+      extensionsBtn.click();
+      const confirmsAfterSecondExtensionsClick = confirms.length - confirmsBeforeSecondClick;
+      const extOpensAfterSecondClick = extOpens.length;
+
+      return {
+        confirmsAfterCleanClose,
+        hiddenAfterCleanClose,
+        confirmsAfterExtensionsClick,
+        extOpensAfterClean,
+        confirmsAfterDirtyCancel,
+        stillOpenAfterDirtyCancel,
+        extOpensAfterDirtyCancel,
+        hiddenAfterDirtyConfirm,
+        extOpensAfterDirtyConfirm,
+        confirmsAfterSecondExtensionsClick,
+        extOpensAfterSecondClick,
+      };
+    })()`);
+    ok(
+      'closing an unedited CRLF instruction file does not trigger the dirty confirmation',
+      instrGuardResult.confirmsAfterCleanClose === 0 && instrGuardResult.hiddenAfterCleanClose,
+      JSON.stringify(instrGuardResult),
+    );
+    ok(
+      'opening Skills & Plugins after closing Instructions does not trigger a stale dirty confirmation',
+      instrGuardResult.confirmsAfterExtensionsClick === 0 &&
+        instrGuardResult.extOpensAfterClean === 1,
+      JSON.stringify(instrGuardResult),
+    );
+    ok(
+      'real unsaved instruction edits still prompt on Skills & Plugins and Cancel keeps Instructions open',
+      instrGuardResult.confirmsAfterDirtyCancel === 1 &&
+        instrGuardResult.stillOpenAfterDirtyCancel &&
+        instrGuardResult.extOpensAfterDirtyCancel === 1,
+      JSON.stringify(instrGuardResult),
+    );
+    ok(
+      'accepting discard closes Instructions and clears dirty state so subsequent Skills & Plugins clicks do not re-prompt',
+      instrGuardResult.hiddenAfterDirtyConfirm &&
+        instrGuardResult.extOpensAfterDirtyConfirm === 2 &&
+        instrGuardResult.confirmsAfterSecondExtensionsClick === 0 &&
+        instrGuardResult.extOpensAfterSecondClick === 3,
+      JSON.stringify(instrGuardResult),
     );
   } catch (error) {
     failures += 1;
