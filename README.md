@@ -56,7 +56,7 @@ ends it too. No tmux command is ever required.
   list, opencode and Kimi Code are asked for their providers, Grok is asked for
   its models, and a CLI that
   can only be configured from inside itself shows what it is set to, read-only.
-  Picks are stored per project *and* agent, so they never cross. Kimi effort
+  Picks are stored per project _and_ agent, so they never cross. Kimi effort
   uses `KIMI_MODEL_THINKING_EFFORT` (no CLI flag); plan meters follow the same
   `/usages` endpoint as Kimi's own `/usage`. Grok effort uses
   `--reasoning-effort`; its quota meters stay hidden because no quota source is available.
@@ -181,23 +181,20 @@ instead (screenshottable, but no native window).
 
 ## Project layout
 
-| File | Role |
-| --- | --- |
-| `main.js` | Electron main process — window, IPC, terminal (pty) lifecycle |
-| `preload.js` | Sandboxed bridge exposing `window.api` to the renderer |
-| `renderer/` | UI (`index.html`, `renderer.js`, `styles.css`, `ui.js` theme/i18n layer) |
-| `preview-runner.js` | Detects and launches a project for the live preview |
-| `preview-preload.js` | Element inspector injected into the preview webview |
-| `usage-worker.js` | Off-thread scan of `~/.claude/projects` for token usage |
-| `history.js` | Earlier conversations, read from the agents' own session stores |
-| `term-embed.js` | Native `xterm` embedding via X11 reparenting |
-| `theme.js` | Theme engine — GTK probe, token derivation, presets |
-| `themes/` | Theme presets (`neon.json`) |
-| `i18n.js`, `i18n/` | Translations and locale detection |
-| `settings.js` | Persisted preferences in `userData/settings.json` |
-| `autonomy.js` | Droid autonomy level management (`--auto <level>` per project) |
-| `droid-limits.js` | Factory API quota meter for Droid (`api.factory.ai/api/billing/limits`) |
-| `build/` | App icon (`icon.svg` source, `icon.png` used at runtime) |
+| File                 | Role                                                                                                                                    |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `main.js`            | Electron main process — window, IPC, terminal (pty) lifecycle                                                                           |
+| `preload.js`         | Sandboxed bridge exposing `window.api` and `window.runtimes` to the renderer                                                            |
+| `renderer/`          | UI (`index.html`, `renderer.js`, `styles.css`, `ui.js` theme/i18n layer)                                                                |
+| `runtimes/`          | Deep Agent Runtime registry, vertical adapters, launch options, session stores, quota readers, local stats worker, and portable bundles |
+| `preview-runner.js`  | Detects and launches a project for the live preview                                                                                     |
+| `preview-preload.js` | Element inspector injected into the preview webview                                                                                     |
+| `term-embed.js`      | Native `xterm` embedding via X11 reparenting                                                                                            |
+| `theme.js`           | Theme engine — GTK probe, token derivation, presets                                                                                     |
+| `themes/`            | Theme presets (`neon.json`)                                                                                                             |
+| `i18n.js`, `i18n/`   | Translations and locale detection                                                                                                       |
+| `settings.js`        | Persisted preferences in `userData/settings.json`                                                                                       |
+| `build/`             | App icon (`icon.svg` source, `icon.png` used at runtime)                                                                                |
 
 ## License
 

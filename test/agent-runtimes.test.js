@@ -1,5 +1,6 @@
 const { describe, it, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -202,6 +203,51 @@ describe('AgentRuntimes — catalog, discovery, bootstrapPath, and selection pri
     );
     // Calling bootstrapPath a second time does not duplicate directories
     assert.equal(h.runtimes.bootstrapPath(), nextPath);
+    h.runtimes.dispose();
+  });
+
+  it('tabdesk.sh desktop launcher aligns PATH directories and order with AgentRuntimes.bootstrapPath()', () => {
+    const basePath = '/usr/bin:/bin';
+    const h = createHarness({ bins: [], path: basePath });
+    const runtimeDirs = [
+      '.codex/bin',
+      '.opencode/bin',
+      '.kimi-code/bin',
+      '.grok/bin',
+      '.local/bin',
+      '.npm-global/bin',
+      'bin',
+    ];
+    for (const rel of runtimeDirs) {
+      fs.mkdirSync(path.join(h.homeDir, rel), { recursive: true });
+    }
+
+    const expectedPath = h.runtimes.bootstrapPath();
+
+    // Stage an isolated launcher directory with a stub electron binary that prints PATH.
+    const launcherDir = makeTempDir('tabdesk-sh-');
+    const launcherCopy = path.join(launcherDir, 'tabdesk.sh');
+    fs.copyFileSync(path.join(__dirname, '..', 'tabdesk.sh'), launcherCopy);
+    fs.chmodSync(launcherCopy, 0o755);
+    const stubDir = path.join(launcherDir, 'node_modules', '.bin');
+    fs.mkdirSync(stubDir, { recursive: true });
+    const stubElectron = path.join(stubDir, 'electron');
+    fs.writeFileSync(stubElectron, '#!/bin/sh\nprintf "%s" "$PATH"\n', { mode: 0o755 });
+    fs.chmodSync(stubElectron, 0o755);
+
+    const actualPath = execFileSync('/bin/sh', [launcherCopy], {
+      env: { HOME: h.homeDir, PATH: basePath },
+      encoding: 'utf8',
+    });
+
+    assert.equal(actualPath, expectedPath);
+
+    // Re-running with an already bootstrapped PATH does not duplicate any directory.
+    const secondPass = execFileSync('/bin/sh', [launcherCopy], {
+      env: { HOME: h.homeDir, PATH: actualPath },
+      encoding: 'utf8',
+    });
+    assert.equal(secondPass, expectedPath);
     h.runtimes.dispose();
   });
 
