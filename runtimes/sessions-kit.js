@@ -16,10 +16,6 @@ const RESTORED_TITLE_WINDOW_MS = 120_000;
 const SKIP_LINK_SCHEME_RE = /^(?:https?|mailto|javascript|data|tel|about):/i;
 const FILE_OR_EDITOR_URI_RE = /^(?:file|vscode|vscode-insiders|cursor|windsurf|zed):\/\//i;
 
-function slugForPath(cwd) {
-  return String(cwd).replace(/[^A-Za-z0-9]/g, '-');
-}
-
 function dirSpellings(cwd, projectPath) {
   const out = new Set();
   for (const dir of [cwd, projectPath]) {
@@ -354,7 +350,6 @@ module.exports = {
   TAIL_BYTES,
   FRESH_BIRTH_SLACK_MS,
   RESTORED_TITLE_WINDOW_MS,
-  slugForPath,
   dirSpellings,
   unquoteJsonString,
   lastRegexMatch,

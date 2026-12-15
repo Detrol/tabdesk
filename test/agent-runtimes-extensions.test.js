@@ -107,8 +107,9 @@ describe('AgentRuntimes — declarative extensions facets and descriptors', () =
     assert.equal(byId.get('droid').extensions.skills.nativeToggle, true);
     assert.equal(byId.get('droid').extensions.plugins.toggleSupported, true);
 
-    // extensionDrivers includes only the 7 extension-capable runtimes (never aider/cursor)
-    const drivers = h.runtimes.extensionDrivers();
+    // extensionContext().drivers includes only the 7 extension-capable runtimes (never aider/cursor)
+    assert.equal(h.runtimes.extensionDrivers, undefined);
+    const drivers = h.runtimes.extensionContext().drivers;
     assert.deepEqual(
       drivers.map((d) => d.id),
       ['claude', 'codex', 'antigravity', 'opencode', 'kimi', 'grok', 'droid'],
@@ -442,5 +443,184 @@ describe('createExtensions — AgentRuntimes delegation (Seam 3)', () => {
     });
     assert.equal(untrusted.ok, false);
     assert.match(untrusted.error, /explicit plugin trust/);
+  });
+});
+
+describe('createExtensions — polymorphic custom runtime delegation', () => {
+  it('delegates skill native discovery/toggle and plugin list/preview/install/remove/toggle polymorphically to custom runtime definitions', async (t) => {
+    const root = makeTempDir('tabdesk-ext-custom-');
+    const homeDir = path.join(root, 'home');
+    const binDir = path.join(root, 'bin');
+    const projectDir = path.join(root, 'projects', 'demo');
+    const nativeSkillDir = path.join(homeDir, '.acme', 'native-skills', 'custom-native');
+    fs.mkdirSync(nativeSkillDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(projectDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(nativeSkillDir, 'SKILL.md'),
+      '---\nname: custom-native\ndescription: Custom runtime native skill\n---\n\n# Custom\n',
+    );
+    makeExecutable(binDir, 'acme-cli');
+
+    const actions = [];
+    let skillEnabled = true;
+    let pluginEnabled = true;
+    const acmeDefinition = {
+      id: 'acme',
+      label: 'Acme CLI',
+      bin: 'acme-cli',
+      homeDir: (ctx) => path.join(ctx.homeDir, '.acme'),
+      extensions: {
+        envVars: ['ACME_HOME'],
+        skills: {
+          globalRoot: (ctx) => path.join(ctx.homeDir, '.acme', 'skills'),
+          projectRoot: null,
+          sharedScopes: [],
+          sharedLinkScopes: [],
+          nativeToggle: true,
+          toggleDriver: 'rpc',
+          async listNativeSkills() {
+            return [
+              {
+                path: path.join(nativeSkillDir, 'SKILL.md'),
+                name: 'custom-native',
+                description: 'Custom runtime native skill',
+                scope: 'global',
+                enabled: skillEnabled,
+              },
+            ];
+          },
+          async setSkillEnabled(_ctx, { enabled }) {
+            skillEnabled = enabled;
+            actions.push(['skill-toggle', enabled]);
+          },
+        },
+        plugins: {
+          driver: 'cli',
+          scopes: ['global'],
+          installScopes: ['global'],
+          requiresTrust: false,
+          toggleSupported: true,
+          installableWithoutCatalogue: true,
+          manifestFiles: ['plugin.json'],
+          roots: (ctx) => [path.join(ctx.homeDir, '.acme', 'plugins')],
+          isSafeInventorySelector: (selector) => /^acme:[a-z0-9-]+$/.test(selector),
+          validateSelector: (selector) => {
+            if (!/^acme:[a-z0-9-]+$/.test(selector))
+              throw new Error('Invalid Acme plugin selector');
+            return selector;
+          },
+          nameFromSelector: (selector) => selector.replace(/^acme:/, ''),
+          async list(_ctx, helpers) {
+            return [
+              helpers.makeRow(
+                'global',
+                'user',
+                {
+                  pluginId: 'acme:widget',
+                  name: 'widget',
+                  enabled: pluginEnabled,
+                  installed: true,
+                },
+                { selector: 'acme:widget', removable: true },
+              ),
+            ].filter(Boolean);
+          },
+          async preview(_ctx, _helpers, { selector }) {
+            actions.push(['plugin-preview', selector]);
+            return {
+              ok: true,
+              items: [
+                {
+                  name: selector.replace(/^acme:/, ''),
+                  description: 'Acme preview',
+                  selector,
+                  components: [],
+                },
+              ],
+            };
+          },
+          async install(_ctx, _helpers, { selector }) {
+            actions.push(['plugin-install', selector]);
+          },
+          async remove(_ctx, _helpers, { row }) {
+            actions.push(['plugin-remove', row.selector]);
+          },
+          async setEnabled(_ctx, _helpers, { row, enabled }) {
+            pluginEnabled = enabled;
+            actions.push(['plugin-toggle', row.selector, enabled]);
+          },
+        },
+      },
+    };
+
+    const runtimes = createAgentRuntimes({
+      homeDir,
+      env: { PATH: binDir },
+      definitions: [acmeDefinition],
+      isValidProject: (p) => p === projectDir,
+    });
+    t.after(() => {
+      runtimes.dispose();
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    const ext = createExtensions({ runtimes, validProject: (p) => p === projectDir });
+    const listed = await ext.list({ projectPath: projectDir });
+    assert.equal(listed.ok, true);
+    const skillRow = listed.skills.find((s) => s.name === 'custom-native');
+    const pluginRow = listed.plugins.find((p) => p.selector === 'acme:widget');
+    assert.ok(skillRow, 'custom runtime native skill should be discovered');
+    assert.ok(pluginRow, 'custom runtime plugin should be listed');
+    assert.equal(pluginRow.name, 'widget');
+
+    // Toggle custom native skill polymorphically
+    const toggledSkill = await ext.setEnabled({
+      kind: 'skill',
+      id: skillRow.id,
+      agent: 'acme',
+      enabled: false,
+      projectPath: projectDir,
+    });
+    assert.equal(toggledSkill.ok, true);
+    assert.equal(skillEnabled, false);
+
+    // Preview, install, toggle, remove custom plugin polymorphically
+    const prev = await ext.preview({
+      kind: 'plugin',
+      agent: 'acme',
+      scope: 'global',
+      source: 'acme:gadget',
+    });
+    assert.equal(prev.ok, true);
+    assert.equal(prev.items[0].name, 'gadget');
+
+    const inst = await ext.install({
+      kind: 'plugin',
+      agent: 'acme',
+      scope: 'global',
+      source: 'acme:gadget',
+    });
+    assert.equal(inst.ok, true);
+
+    const toggledPlugin = await ext.setEnabled({
+      kind: 'plugin',
+      id: pluginRow.id,
+      agent: 'acme',
+      enabled: false,
+    });
+    assert.equal(toggledPlugin.ok, true);
+    assert.equal(pluginEnabled, false);
+
+    const rem = await ext.remove({ kind: 'plugin', id: pluginRow.id, agent: 'acme' });
+    assert.equal(rem.ok, true);
+
+    assert.deepEqual(actions, [
+      ['skill-toggle', false],
+      ['plugin-preview', 'acme:gadget'],
+      ['plugin-install', 'acme:gadget'],
+      ['plugin-toggle', 'acme:widget', false],
+      ['plugin-remove', 'acme:widget'],
+    ]);
   });
 });

@@ -207,9 +207,12 @@ function shellQuote(value) {
   return `'${String(value).replace(/'/g, "'\\''")}'`;
 }
 
+let cachedTmuxPath = null;
 let cachedTmuxModern = null;
 function tmuxSupportsModernFlags() {
-  if (cachedTmuxModern !== null) return cachedTmuxModern;
+  const currentPath = process.env.PATH || '';
+  if (cachedTmuxModern !== null && cachedTmuxPath === currentPath) return cachedTmuxModern;
+  cachedTmuxPath = currentPath;
   try {
     const out = execFileSync('tmux', ['-V'], { encoding: 'utf8', timeout: 1500 });
     const match = /tmux\s+(?:next-)?(\d+)\.(\d+)/i.exec(out || '');
@@ -309,11 +312,11 @@ function wrapLaunch(launch, cwd) {
     modern && safeEnvPairs.length
       ? ' ' + safeEnvPairs.map((pair) => `-e ${shellQuote(pair)}`).join(' ')
       : '';
-  const baseInner = launch.command || `exec ${shellQuote(shellBin)} -i`;
-  const inner =
-    !modern && safeEnvPairs.length
-      ? `env ${safeEnvPairs.map(shellQuote).join(' ')} ${baseInner}`
-      : baseInner;
+  const envPrefix =
+    !modern && safeEnvPairs.length ? `env ${safeEnvPairs.map(shellQuote).join(' ')} ` : '';
+  const inner = launch.command
+    ? `${envPrefix}${launch.command}`
+    : `exec ${envPrefix}${shellQuote(shellBin)} -i`;
   const paneCommand = shellQuote(`${configureCurrent}; ${inner}`);
   return {
     cmd:
@@ -350,21 +353,18 @@ function runtimeIdForSessionName(sessionName) {
   const rec = openTabs().find((r) => r && r.session === sessionName);
   if (rec) {
     if (rec.runtimeId !== undefined) return rec.runtimeId;
-    if (rec.agent === null || rec.agent === 'shell') return null;
-    if (typeof rec.agent === 'string' && rec.agent) {
-      return rec.agent === 'gemini' ? 'antigravity' : rec.agent;
-    }
+    const normalized = normalizeRuntimeInput(rec.agent);
+    if (normalized !== undefined) return normalized;
   }
   const match = /^td-([a-z0-9]+)-/.exec(sessionName);
-  if (!match || match[1] === 'shell') return null;
-  return match[1] === 'gemini' ? 'antigravity' : match[1];
+  if (!match) return null;
+  return normalizeRuntimeInput(match[1]) ?? null;
 }
 
 function runtimeIdForScrollback({ id, runtimeId, agent }) {
   const explicit = runtimeId !== undefined ? runtimeId : agent;
   if (explicit !== undefined) {
-    if (explicit === null || explicit === 'shell') return null;
-    return explicit === 'gemini' ? 'antigravity' : explicit;
+    return normalizeRuntimeInput(explicit) ?? null;
   }
   const session = tmuxSessions.get(id);
   return runtimeIdForSessionName(session);
@@ -410,6 +410,9 @@ function registerRuntimeBridgeIpc() {
   );
   ipcMain.handle('runtimes:set-option', (_event, args) => runtimeBridge.setLaunchOption(args));
   ipcMain.handle('runtimes:sessions', (_event, args) => runtimeBridge.listSessions(args));
+  ipcMain.handle('runtimes:reconcile-sessions', (_event, args) =>
+    runtimeBridge.reconcileSessions(args),
+  );
   ipcMain.handle('runtimes:quota', (_event, runtimeId) => runtimeBridge.getQuota(runtimeId));
   ipcMain.handle('runtimes:stats', () => runtimeBridge.getStats());
 

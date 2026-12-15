@@ -372,6 +372,66 @@ async function extractOpencodeFileLinks(ctx, { cwd, projectPath, sessionId }) {
   return sessionsKit.mergeLinkMaps(maps);
 }
 
+function openCodeIsSafeInventorySelector(selector) {
+  return /^(?:@[A-Za-z0-9_.-]+\/)?[A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9*^~<>=|./-]+)?$/.test(
+    selector,
+  );
+}
+
+function openCodeNameFromSelector(selector) {
+  if (selector.startsWith('@')) {
+    const slash = selector.indexOf('/');
+    const version = selector.indexOf('@', slash + 1);
+    return selector.slice(0, version < 0 ? selector.length : version);
+  }
+  return selector.split('@')[0];
+}
+
+function openCodePluginValues(config) {
+  const result = [];
+  for (const key of ['plugin', 'plugins']) {
+    const value = config[key];
+    if (Array.isArray(value)) {
+      for (const entry of value) {
+        if (typeof entry === 'string') result.push({ selector: entry, configKey: key });
+        else if (
+          entry &&
+          typeof entry === 'object' &&
+          typeof (entry.name || entry.id || entry.package) === 'string'
+        ) {
+          result.push({
+            selector: entry.name || entry.id || entry.package,
+            configKey: key,
+            entry,
+          });
+        }
+      }
+    }
+  }
+  return result;
+}
+
+function openCodeDirectoryRecords(helpers, scope) {
+  const root = helpers.roots(scope)[0];
+  if (!root) return [];
+  let entries;
+  try {
+    entries = fs.readdirSync(root, { withFileTypes: true });
+  } catch (error) {
+    if (error.code !== 'ENOENT')
+      helpers.warn(`OpenCode plugins could not be read: ${error.message}`);
+    return [];
+  }
+  return entries
+    .filter((entry) => entry.isFile() && /\.(?:[cm]?js|tsx?)$/i.test(entry.name))
+    .map((entry) => ({
+      selector: path.basename(entry.name).replace(/\.[^.]+$/, ''),
+      directory: root,
+      pluginFile: path.join(root, entry.name),
+      installed: true,
+    }));
+}
+
 module.exports = {
   id: 'opencode',
   label: 'opencode',
@@ -530,6 +590,139 @@ module.exports = {
       configSources: openCodeConfigSources,
       configDir,
       inlineEnvVar: 'OPENCODE_CONFIG_CONTENT',
+      isSafeInventorySelector: openCodeIsSafeInventorySelector,
+      nameFromSelector: openCodeNameFromSelector,
+      validateSelector(selector) {
+        if (!openCodeIsSafeInventorySelector(selector)) {
+          throw new Error('Enter an npm plugin package name and optional version');
+        }
+        return selector;
+      },
+      list(ctx, helpers, scope) {
+        const rows = [];
+        let inlineConfig = null;
+        const inlineContent = String(helpers.env?.OPENCODE_CONFIG_CONTENT || '');
+        if (inlineContent) {
+          try {
+            inlineConfig = JSON.parse(inlineContent);
+            if (!inlineConfig || typeof inlineConfig !== 'object' || Array.isArray(inlineConfig)) {
+              throw new Error('Expected a JSON object');
+            }
+          } catch (error) {
+            helpers.warn(`OpenCode inline plugin config could not be read: ${error.message}`);
+            inlineConfig = null;
+          }
+        }
+        const ancestors = helpers.project ? [helpers.project] : [];
+        const sources = openCodeConfigSources(ctx, ancestors).filter(
+          (source) => source.scope === scope,
+        );
+        for (const source of sources) {
+          const configPath = source.path;
+          let config;
+          try {
+            config = helpers.readJson(configPath);
+          } catch (error) {
+            if (error.code !== 'ENOENT') {
+              helpers.warn(
+                `OpenCode plugin config could not be read at ${configPath}: ${error.message}`,
+              );
+            }
+            continue;
+          }
+          for (const item of openCodePluginValues(config).filter(
+            (entry) => !inlineConfig || !Object.hasOwn(inlineConfig, entry.configKey),
+          )) {
+            const record = {
+              pluginId: item.selector,
+              name: openCodeNameFromSelector(item.selector),
+              installed: true,
+              enabled: true,
+            };
+            const row = helpers.makeRow(scope, scope === 'global' ? 'user' : 'project', record, {
+              selector: item.selector,
+              removable: true,
+              identity: configPath,
+              configPath,
+              configKey: item.configKey,
+            });
+            if (row) rows.push(row);
+          }
+        }
+        if (scope === 'global' && inlineConfig) {
+          for (const item of openCodePluginValues(inlineConfig)) {
+            const row = helpers.makeRow(
+              scope,
+              'user',
+              {
+                pluginId: item.selector,
+                name: openCodeNameFromSelector(item.selector),
+                installed: true,
+                enabled: true,
+              },
+              {
+                selector: item.selector,
+                removable: false,
+                toggle: false,
+                toggleReason:
+                  'Configured through OPENCODE_CONFIG_CONTENT and cannot be changed from a file.',
+                identity: 'OPENCODE_CONFIG_CONTENT',
+                skipDirectoryLookup: true,
+              },
+            );
+            if (row) rows.push(row);
+          }
+        }
+        for (const record of openCodeDirectoryRecords(helpers, scope)) {
+          const row = helpers.makeRow(scope, scope === 'global' ? 'user' : 'project', record, {
+            selector: record.selector,
+            directory: null,
+            removable: false,
+            identity: record.pluginFile,
+          });
+          if (row) {
+            row.path = record.pluginFile;
+            row.agents.find((entry) => entry.id === 'opencode').reason =
+              'Local plugin files have no supported removal or toggle command';
+            rows.push(row);
+          }
+        }
+        return rows;
+      },
+      async install(_ctx, helpers, { scope, selector }) {
+        const argv = ['plugin', selector];
+        if (scope === 'global') argv.push('--global');
+        await helpers.run(argv, helpers.cwdFor(scope));
+      },
+      remove(_ctx, helpers, { row }) {
+        const configPath = row.configPath;
+        if (!configPath || !row.configKey) {
+          throw new Error('This local OpenCode plugin has no removable config registration');
+        }
+        helpers.updateJson(configPath, (config) => {
+          const entries = config[row.configKey];
+          if (!Array.isArray(entries)) {
+            throw new Error('The OpenCode plugin registration changed; refresh the list');
+          }
+          const index = entries.findIndex(
+            (entry) =>
+              entry === row.selector ||
+              (entry &&
+                typeof entry === 'object' &&
+                (entry.name || entry.id || entry.package) === row.selector),
+          );
+          if (index < 0) {
+            throw new Error('The OpenCode plugin registration changed; refresh the list');
+          }
+          entries.splice(index, 1);
+          return config;
+        });
+      },
+      setEnabled() {
+        throw new Error(
+          'OpenCode does not provide a supported per-plugin enable or disable setting',
+        );
+      },
     },
   },
 };

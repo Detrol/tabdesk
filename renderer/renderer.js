@@ -3089,7 +3089,12 @@ function renderAgentBtn() {
 
 function renderAgentMenu() {
   const t = tabs.get(activeId);
-  const current = t && t.cwd && !t.internalTask ? runtimeFor(t) : undefined;
+  const current =
+    t && t.cwd && !t.internalTask
+      ? t.materialized || t.session
+        ? projectRuntimeFor(t.cwd)
+        : runtimeFor(t)
+      : undefined;
   agentMenu.innerHTML = '';
   for (const c of runtimeChoices()) {
     const isCurrent = current !== undefined && c.runtimeId === current;
@@ -3142,7 +3147,9 @@ agentMenu.addEventListener('click', async (e) => {
   const t = tabs.get(activeId);
   if (!t || !t.cwd || t.internalTask) return;
   const nextRuntimeId = item.dataset.runtime === '' ? null : item.dataset.runtime;
-  if (nextRuntimeId === runtimeFor(t)) return;
+  const activeIsLive = Boolean(t.materialized || t.session);
+  const currentRuntimeId = activeIsLive ? projectRuntimeFor(t.cwd) : runtimeFor(t);
+  if (nextRuntimeId === currentRuntimeId) return;
   if (!window.runtimes || typeof window.runtimes.selectRuntime !== 'function') return;
 
   const res = await window.runtimes.selectRuntime({ projectPath: t.cwd, runtimeId: nextRuntimeId });
@@ -3150,14 +3157,18 @@ agentMenu.addEventListener('click', async (e) => {
     toast(window.t('toast.agentFailed', { error: (res && res.error) || '' }));
     return;
   }
-  t.runtimeId = res.runtimeId;
-  t.options = optionsForProjectRuntime(t.cwd, res.runtimeId);
   runtimeByProject[t.cwd] = res.runtimeId;
+  for (const tab of tabs.values()) {
+    if (tab.cwd === t.cwd && !tab.internalTask && !tab.materialized && !tab.session) {
+      tab.runtimeId = res.runtimeId;
+      tab.options = optionsForProjectRuntime(tab.cwd, res.runtimeId);
+    }
+  }
   renderAgentBtn();
   renderLaunchOptionsBar();
   if (focusedQuotaRuntime() !== metersRuntime) refreshLimits();
   toast(
-    window.t(t.materialized ? 'toast.agentLater' : 'toast.agentSet', {
+    window.t(activeIsLive ? 'toast.agentLater' : 'toast.agentSet', {
       project: t.name,
       agent: runtimeLabel(res.runtimeId),
     }),
@@ -3684,15 +3695,16 @@ if (window.runtimes && typeof window.runtimes.onChanged === 'function') {
     if (!ev) return;
     if (ev.snapshot) applyRuntimeSnapshot(ev.snapshot);
     optionStateCache.clear();
-    if (
-      ev.kind === 'portable' ||
-      ev.kind === 'option' ||
-      ev.kind === 'selection' ||
-      ev.kind === 'defaultRuntime'
-    ) {
+    if (ev.kind === 'portable' || ev.kind === 'option') {
       for (const tab of tabs.values()) {
         if (!tab.cwd || tab.internalTask) continue;
         tab.options = optionsForProjectRuntime(tab.cwd, runtimeFor(tab));
+      }
+    } else if (ev.kind === 'selection' || ev.kind === 'defaultRuntime') {
+      for (const tab of tabs.values()) {
+        if (!tab.cwd || tab.internalTask || tab.materialized || tab.session) continue;
+        tab.runtimeId = projectRuntimeFor(tab.cwd);
+        tab.options = optionsForProjectRuntime(tab.cwd, tab.runtimeId);
       }
     }
     renderAgentBtn();
@@ -4016,36 +4028,10 @@ setInterval(refreshLimits, 60000); // live Usage Quota poll
 
 // ---- Session names from the runtimes' own stores ----
 // A tab is born under its runtime's label; any runtime declaring
-// capabilities.sessionStore === true can bind live sessions to their underlying
-// conversation id by birth window and lift native titles onto the strip.
-const RESTORED_TITLE_WINDOW_MS = 120_000;
-
-function titleMatchStart(tab) {
-  return tab.tmuxCreatedAt === undefined ? tab.bornAt : tab.tmuxCreatedAt;
-}
-
-// Previously untitled restored sessions carry their original tmux launch time.
-// Only recover a conversation born close to that time with a single plausible owner.
-function inRestoredTitleWindow(tab, born) {
-  return (
-    tab.tmuxCreatedAt > 0 &&
-    born >= tab.tmuxCreatedAt &&
-    born - tab.tmuxCreatedAt <= RESTORED_TITLE_WINDOW_MS
-  );
-}
-
-function recoverTitleRow(tab, candidates, group) {
-  const [match, another] = candidates.filter((r) => inRestoredTitleWindow(tab, r.born));
-  if (!match || another) return null;
-  return group.some(
-    (other) => other !== tab && !other.agentSession && inRestoredTitleWindow(other, match.born),
-  )
-    ? null
-    : match;
-}
-
+// capabilities.sessionStore === true reconciles live sessions to their
+// underlying conversation id and native title via RuntimeBridge.reconcileSessions().
 async function refreshTitles() {
-  if (!window.runtimes || typeof window.runtimes.listSessions !== 'function') return;
+  if (!window.runtimes || typeof window.runtimes.reconcileSessions !== 'function') return;
   const eligible = [...tabs.values()].filter(
     (t) =>
       t.session &&
@@ -4054,44 +4040,38 @@ async function refreshTitles() {
       hasSessionStore(runtimeFor(t)) &&
       (t.materialized || t.tmuxCreatedAt !== undefined),
   );
-  const byCwd = new Map();
+  const groups = new Map();
   for (const t of eligible) {
-    if (!byCwd.has(t.cwd)) byCwd.set(t.cwd, []);
-    byCwd.get(t.cwd).push(t);
+    const rt = runtimeFor(t);
+    const key = `${rt}\0${t.cwd}`;
+    if (!groups.has(key)) groups.set(key, { runtimeId: rt, cwd: t.cwd, tabs: [] });
+    groups.get(key).tabs.push(t);
   }
-  for (const [cwd, group] of byCwd) {
-    let rows;
+  for (const { runtimeId, cwd, tabs: group } of groups.values()) {
+    const claimedIds = [...tabs.values()].map((x) => x.agentSession).filter(Boolean);
+    const sessions = group.map((t) => ({
+      id: t.id,
+      session: t.session,
+      agentSession: t.agentSession || null,
+      bornAt: t.bornAt,
+      ...(t.tmuxCreatedAt !== undefined ? { tmuxCreatedAt: t.tmuxCreatedAt } : {}),
+    }));
+    let res;
     try {
-      rows = await window.runtimes.listSessions({ cwd });
+      res = await window.runtimes.reconcileSessions({ runtimeId, cwd, sessions, claimedIds });
     } catch (_) {
       continue;
     }
-    if (!Array.isArray(rows) || !rows.length) continue;
-    const claimed = new Set([...tabs.values()].map((x) => x.agentSession).filter(Boolean));
-    for (const tab of group.sort((a, b) => (titleMatchStart(a) || 0) - (titleMatchStart(b) || 0))) {
-      if (tabs.get(tab.id) !== tab) continue;
-      const rt = runtimeFor(tab);
-      const rowRt = (r) => r.runtimeId ?? r.agent;
-      let row = tab.agentSession
-        ? rows.find((r) => rowRt(r) === rt && r.id === tab.agentSession)
-        : null;
-      const started = titleMatchStart(tab);
-      if (!tab.agentSession && started) {
-        const candidates = rows.filter(
-          (r) => rowRt(r) === rt && !claimed.has(r.id) && r.born && r.born >= started - 5000,
-        );
-        row =
-          tab.tmuxCreatedAt === undefined
-            ? candidates.sort((a, b) => a.born - b.born)[0]
-            : recoverTitleRow(tab, candidates, group);
-        if (row) {
-          tab.agentSession = row.id;
-          claimed.add(row.id);
-          // Persist the match now: the title can arrive after a restart.
-          if (tab.session) window.api.renameTab(tab.session, tab.name, row.id);
-        }
+    if (!res || !res.ok || !Array.isArray(res.matches)) continue;
+    for (const match of res.matches) {
+      const tab = tabs.get(match.id);
+      if (!tab || tab.session !== match.session) continue;
+      if (match.newlyBound && !tab.agentSession && match.agentSession) {
+        tab.agentSession = match.agentSession;
+        // Persist the match now: the title can arrive after a restart.
+        if (tab.session) window.api.renameTab(tab.session, tab.name, match.agentSession);
       }
-      if (row && row.title) renameTab(tab.id, titledName(row.title, tab.cwd, tab.projectCwd));
+      if (match.title) renameTab(tab.id, titledName(match.title, tab.cwd, tab.projectCwd));
     }
   }
 }

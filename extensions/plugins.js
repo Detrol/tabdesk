@@ -1,11 +1,12 @@
 const fs = require('fs');
-const crypto = require('crypto');
 const os = require('os');
 const path = require('path');
 const common = require('./common');
 
 const { idFor, inside, readJson, updateJson, resolveExtensionContext } = common;
 const MAX_MANIFEST_BYTES = 1024 * 1024;
+const DEFAULT_INVENTORY_SELECTOR =
+  /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}(?:@[A-Za-z0-9][A-Za-z0-9._-]{0,127})?$/;
 
 function extOf(ctx) {
   return resolveExtensionContext(ctx);
@@ -20,6 +21,7 @@ function home(ctx) {
   const ext = extOf(ctx);
   return path.resolve(ext.homeDir || ctx.home || os.homedir());
 }
+
 function project(ctx) {
   return ctx.projectPath ? path.resolve(ctx.projectPath) : null;
 }
@@ -49,19 +51,23 @@ function warn(ctx, message) {
 function agent(ctx, id) {
   return (ctx.agents || []).find((item) => item.id === id);
 }
+
 function checkAgent(ctx, id) {
   const driver = pluginDriver(ctx, id);
   if (!driver || !agent(ctx, id)) throw new Error('This runtime has no supported plugin manager');
   return driver;
 }
+
 function checkScope(ctx, runtime, scope) {
   if (!['global', 'project'].includes(scope)) throw new Error('Choose a global or project scope');
   if (scope === 'project' && !project(ctx)) throw new Error('Choose an admitted project first');
-  if (!runtime.scopes.includes(scope))
+  if (!runtime.scopes.includes(scope)) {
     throw new Error(
       `${scope === 'global' ? 'Global' : 'Project'} plugins are not supported by this runtime`,
     );
+  }
 }
+
 function cwdFor(ctx, scope) {
   return scope === 'project' ? project(ctx) : home(ctx);
 }
@@ -72,11 +78,11 @@ async function run(ctx, runtimeId, argv, cwd) {
   return ctx.run(driver.plugins.bin, argv, { cwd: cwd || home(ctx), timeout: 30000 });
 }
 
-function parseJson(text, runtimeId) {
+function parseJson(text, label) {
   try {
     return JSON.parse(String(text || '').trim() || '[]');
   } catch (_) {
-    throw new Error(`${runtimeId} returned invalid plugin data`);
+    throw new Error(`${label} returned invalid plugin data`);
   }
 }
 
@@ -111,8 +117,9 @@ function flattenPluginRecords(value, inheritedId = '') {
   const output = [];
   for (const [key, entry] of Object.entries(value)) {
     if (key === 'available' || key === 'marketplaces' || key === 'warnings') continue;
-    if (Array.isArray(entry) || (entry && typeof entry === 'object'))
+    if (Array.isArray(entry) || (entry && typeof entry === 'object')) {
       output.push(...flattenPluginRecords(entry, key));
+    }
   }
   return output;
 }
@@ -132,12 +139,14 @@ function selectedRecords(parsed, mode = 'installed') {
   }
   if (Array.isArray(parsed.installed)) return flattenPluginRecords(parsed.installed);
   if (Array.isArray(parsed.installedPlugins)) return flattenPluginRecords(parsed.installedPlugins);
-  if (Array.isArray(parsed.plugins))
+  if (Array.isArray(parsed.plugins)) {
     return flattenPluginRecords(parsed.plugins).filter(
       (item) => item.installed !== false && item.isInstalled !== false,
     );
-  if (parsed.installedPlugins && typeof parsed.installedPlugins === 'object')
+  }
+  if (parsed.installedPlugins && typeof parsed.installedPlugins === 'object') {
     return flattenPluginRecords(parsed.installedPlugins);
+  }
   return flattenPluginRecords(parsed).filter(
     (item) => item.installed !== false && item.isInstalled !== false && item.available !== true,
   );
@@ -159,25 +168,15 @@ function normalizeScope(record, fallback) {
   const native = String(
     record.scope || record.installScope || record.pluginScope || '',
   ).toLowerCase();
-  if (['user', 'global'].includes(native))
+  if (['user', 'global'].includes(native)) {
     return { scope: 'global', nativeScope: native || 'user' };
+  }
   if (['project', 'local', 'repo', 'repository', 'workspace'].includes(native)) {
     return { scope: 'project', nativeScope: native || 'project' };
   }
   if (native === 'cli') return { scope: 'global', nativeScope: native };
   if (native === 'config') return { scope: fallback, nativeScope: native };
   return { scope: fallback, nativeScope: fallback === 'global' ? 'user' : 'project' };
-}
-
-function grokInventoryScope(record) {
-  const native = String(
-    record.scope || record.installScope || record.pluginScope || '',
-  ).toLowerCase();
-  if (['project', 'local', 'repo', 'repository', 'workspace'].includes(native))
-    return { scope: 'project', nativeScope: native };
-  if (['user', 'global', 'cli', 'config'].includes(native))
-    return { scope: 'global', nativeScope: native === 'global' ? 'user' : native };
-  return null;
 }
 
 function stateFor(record) {
@@ -197,8 +196,9 @@ function policyLocked(record) {
     record.managed === true ||
     record.locked === true ||
     record.removable === false
-  )
+  ) {
     return true;
+  }
   if (typeof policy === 'string') return /required|managed|locked|read.only/i.test(policy);
   if (policy && typeof policy === 'object') {
     return (
@@ -220,150 +220,18 @@ function policyRequired(record) {
   );
 }
 
-function safeInventorySelector(runtimeId, selector) {
-  if (runtimeId === 'grok') {
-    return (
-      /^(?:cli|config|project|user)\/[a-f0-9]{8}\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(
-        selector,
-      ) || /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}(?:@[A-Za-z0-9][A-Za-z0-9._-]{0,127})?$/.test(selector)
-    );
+function safeInventorySelector(driver, selector) {
+  if (driver?.plugins && typeof driver.plugins.isSafeInventorySelector === 'function') {
+    return Boolean(driver.plugins.isSafeInventorySelector(selector));
   }
-  if (runtimeId === 'droid')
-    return /^(?:@[A-Za-z0-9_.-]+\/)?[A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9][A-Za-z0-9._-]*(?:@(?:v?\d+(?:\.\d+){0,2}|[a-fA-F0-9]{8}))?)?$/.test(
-      selector,
-    );
-  if (runtimeId === 'opencode')
-    return /^(?:@[A-Za-z0-9_.-]+\/)?[A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9*^~<>=|./-]+)?$/.test(
-      selector,
-    );
-  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}(?:@[A-Za-z0-9][A-Za-z0-9._-]{0,127})?$/.test(selector);
+  return DEFAULT_INVENTORY_SELECTOR.test(selector);
 }
 
-function grokDirectSource(selector) {
-  if (path.isAbsolute(selector)) return true;
-  if (
-    /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9._/-]+)?(?:#[A-Za-z0-9._/-]+)?$/.test(
-      selector,
-    )
-  )
-    return !selector.includes('..');
-  if (!/^https:\/\//i.test(selector)) return false;
-  try {
-    const url = new URL(selector);
-    return (
-      url.protocol === 'https:' &&
-      !!url.hostname &&
-      !url.username &&
-      !url.password &&
-      !url.search &&
-      (!url.port || url.port === '443') &&
-      url.pathname !== '/'
-    );
-  } catch (_) {
-    return false;
-  }
-}
-
-function grokSourceLabel(selector) {
-  if (path.isAbsolute(selector)) return path.basename(selector) || selector;
-  if (/^https:\/\//i.test(selector)) {
-    try {
-      return path.basename(new URL(selector).pathname).replace(/\.git$/i, '') || selector;
-    } catch (_) {
-      return selector;
-    }
-  }
-  return selector.split('#')[0].split('@')[0].split('/').pop() || selector;
-}
-
-function grokPluginId(record, nativeScope) {
-  const reported = String(record.pluginId || record.id || '');
-  if (/^(?:cli|config|project|user)\/[a-f0-9]{8}\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(reported))
-    return reported;
-  const name = String(record.name || '');
-  const pluginPath = record.path || record.installPath || record.directory;
-  if (!name || !pluginPath || !path.isAbsolute(pluginPath)) return '';
-  try {
-    const canonical = fs.realpathSync(pluginPath);
-    if (!fs.statSync(canonical).isDirectory()) return '';
-    const digest = crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 8);
-    const scope = ['cli', 'config', 'project', 'user'].includes(nativeScope) ? nativeScope : 'user';
-    return `${scope}/${digest}/${name}`;
-  } catch (_) {
-    return '';
-  }
-}
-
-function canonicalDirectory(value) {
-  if (typeof value !== 'string' || !path.isAbsolute(value)) return null;
-  try {
-    const canonical = fs.realpathSync(value);
-    return fs.statSync(canonical).isDirectory() ? canonical : null;
-  } catch (_) {
-    return null;
-  }
-}
-
-function codexSelector(record) {
-  return selectorFor(record) || String(record.name || '');
-}
-
-function nameFromSelector(selector, runtimeId) {
-  if (runtimeId === 'grok' && /^(?:cli|config|project|user)\/[a-f0-9]{8}\//.test(selector))
-    return selector.split('/')[2];
-  if (runtimeId === 'droid' && selector.startsWith('@')) {
-    const slash = selector.indexOf('/');
-    const marketplace = selector.indexOf('@', slash + 1);
-    return selector.slice(0, marketplace < 0 ? selector.length : marketplace);
-  }
-  if (runtimeId === 'opencode' && selector.startsWith('@')) {
-    const slash = selector.indexOf('/');
-    const version = selector.indexOf('@', slash + 1);
-    return selector.slice(0, version < 0 ? selector.length : version);
+function nameFromSelector(driver, selector) {
+  if (driver?.plugins && typeof driver.plugins.nameFromSelector === 'function') {
+    return driver.plugins.nameFromSelector(selector);
   }
   return selector.split('@')[0];
-}
-
-function parseAntigravity(text) {
-  const lines = String(text || '').split(/\r?\n/);
-  const records = [];
-  for (const raw of lines) {
-    const line = raw.trim().replace(/^[-*]\s*/, '');
-    if (
-      !line ||
-      /^(no imported plugins?\.?|imported plugins:?|plugins?:?|name\s+version|[-=─]+)$/i.test(line)
-    )
-      continue;
-    if (
-      /^(error|warning|usage|plugin|installed|source|status|description|skills?|agents?|rules?|mcp|hooks?|marketplace|path|version)\s*:/i.test(
-        line,
-      )
-    )
-      continue;
-    const tagged = line.match(/^\[(enabled|disabled)\]\s+([^\s|]+)(?:\s+(.*))?$/i);
-    const match = tagged ? null : line.match(/^([^\s|]+)(?:\s+([^|]*))?/);
-    if (!tagged && !match) continue;
-    const name = (tagged ? tagged[2] : match[1]).replace(/[,;:]$/, '');
-    if (!/^[A-Za-z0-9][A-Za-z0-9._@/-]{0,255}$/.test(name)) continue;
-    const details = (
-      tagged ? `[${tagged[1]}] ${tagged[3] || ''}` : line.slice(match[1].length)
-    ).toLowerCase();
-    const enabled = tagged
-      ? tagged[1].toLowerCase() === 'enabled'
-      : /\b(enabled|active)\b|✓|✔/.test(details)
-        ? true
-        : /\b(disabled|inactive)\b|✗|✘/.test(details)
-          ? false
-          : null;
-    records.push({
-      pluginId: name,
-      name: name.split('@')[0],
-      description: tagged?.[3] || '',
-      enabled,
-      installed: true,
-    });
-  }
-  return records;
 }
 
 function selectorKey(runtimeId, scope, nativeScope, selector, extra = '') {
@@ -376,8 +244,8 @@ function pluginRoots(ctx, runtimeId, scope) {
   return driver.plugins.roots(scope, project(ctx));
 }
 
-function trustedPluginDir(ctx, runtimeId, scope, rawPath, selector) {
-  const roots = pluginRoots(ctx, runtimeId, scope).map((value) => path.resolve(value));
+function trustedPluginDir(ctx, driver, scope, rawPath, selector) {
+  const roots = pluginRoots(ctx, driver.id, scope).map((value) => path.resolve(value));
   if (rawPath && typeof rawPath === 'string') {
     const candidate = path.resolve(scope === 'project' ? project(ctx) : home(ctx), rawPath);
     for (const root of roots) {
@@ -385,16 +253,15 @@ function trustedPluginDir(ctx, runtimeId, scope, rawPath, selector) {
       try {
         const realRoot = fs.realpathSync(root);
         const realCandidate = fs.realpathSync(candidate);
-        if (inside(realRoot, realCandidate) && fs.statSync(realCandidate).isDirectory())
+        if (inside(realRoot, realCandidate) && fs.statSync(realCandidate).isDirectory()) {
           return realCandidate;
+        }
       } catch (_) {
         /* The native record can outlive its files; retain inventory without a path. */
       }
     }
   }
-  const baseName = ['grok', 'droid'].includes(runtimeId)
-    ? nameFromSelector(selector, runtimeId)
-    : selector.split('@')[0];
+  const baseName = nameFromSelector(driver, selector);
   const exactName = selector.replace(/[^A-Za-z0-9._-]/g, '-');
   const matches = new Set();
   const exactMatches = new Set();
@@ -430,21 +297,12 @@ function trustedPluginDir(ctx, runtimeId, scope, rawPath, selector) {
   return matches.size === 1 ? [...matches][0] : null;
 }
 
-function readManifest(ctx, directory, runtimeId) {
+function readManifest(driver, directory) {
   if (!directory) return null;
-  const driver = pluginDriver(ctx, runtimeId);
   const declared = (driver && driver.plugins && driver.plugins.manifestFiles) || [];
-  const files = [
-    ...declared,
-    '.claude-plugin/plugin.json',
-    '.codex-plugin/plugin.json',
-    '.factory-plugin/plugin.json',
-    '.grok-plugin/plugin.json',
-    'plugin.json',
-    'gemini-extension.json',
-    'manifest.json',
-    'package.json',
-  ].filter((file, index, all) => all.indexOf(file) === index);
+  const files = [...declared, 'plugin.json', 'manifest.json', 'package.json'].filter(
+    (file, index, all) => all.indexOf(file) === index,
+  );
   for (const relative of files) {
     const candidate = path.join(directory, relative);
     try {
@@ -500,11 +358,13 @@ function skillMetadata(file) {
 function bundledSkills(directory, manifest) {
   if (!directory) return [];
   const candidates = [path.join(directory, 'skills')];
-  if (typeof manifest?.skills === 'string')
+  if (typeof manifest?.skills === 'string') {
     candidates.push(path.resolve(directory, manifest.skills));
+  }
   if (Array.isArray(manifest?.skills)) {
-    for (const entry of manifest.skills)
+    for (const entry of manifest.skills) {
       if (typeof entry === 'string') candidates.push(path.resolve(directory, entry));
+    }
   }
   const roots = [...new Set(candidates)].filter((candidate) => safeChild(directory, candidate));
   const found = new Map();
@@ -524,8 +384,9 @@ function bundledSkills(directory, manifest) {
       return;
     }
     for (const entry of entries) {
-      if (entry.isDirectory() && !entry.isSymbolicLink())
+      if (entry.isDirectory() && !entry.isSymbolicLink()) {
         scan(path.join(folder, entry.name), depth + 1);
+      }
     }
   }
   for (const root of roots) scan(root, 0);
@@ -542,13 +403,15 @@ function componentGroups(manifest, directory, skills) {
     rules: [],
   };
   const add = (field, value) => {
-    if (Array.isArray(value))
+    if (Array.isArray(value)) {
       result[field].push(
         ...value
           .map((item) => (typeof item === 'string' ? path.basename(item) : item?.name))
           .filter(Boolean),
       );
-    else if (value && typeof value === 'object') result[field].push(...Object.keys(value));
+    } else if (value && typeof value === 'object') {
+      result[field].push(...Object.keys(value));
+    }
   };
   add('agents', manifest?.agents || manifest?.droids);
   add('commands', manifest?.commands);
@@ -580,9 +443,11 @@ function componentGroups(manifest, directory, skills) {
       if (!candidate) continue;
       try {
         const value = readJson(candidate);
-        if (file === 'mcp_config.json')
+        if (file === 'mcp_config.json') {
           add('mcpServers', value.mcpServers || value.mcp_servers || value);
-        else add('hooks', value.hooks || value);
+        } else {
+          add('hooks', value.hooks || value);
+        }
       } catch (_) {
         /* Optional native component manifest. */
       }
@@ -596,29 +461,29 @@ function componentList(groups) {
   return Object.entries(groups).flatMap(([type, names]) => names.map((name) => ({ type, name })));
 }
 
-function makeRow(ctx, runtimeId, scope, nativeScope, record, extra = {}) {
+function makeRow(ctx, driver, scope, nativeScope, record, extra = {}) {
+  const runtimeId = driver.id;
   const selector = extra.selector || selectorFor(record);
-  if (!selector || !safeInventorySelector(runtimeId, selector)) return null;
+  if (!selector || !safeInventorySelector(driver, selector)) return null;
   const key = selectorKey(runtimeId, scope, nativeScope, selector, extra.identity || '');
   const directory = extra.skipDirectoryLookup
     ? null
     : extra.directory ||
       trustedPluginDir(
         ctx,
-        runtimeId,
+        driver,
         scope,
         record.installPath || record.path || record.directory,
         selector,
       );
-  const manifestRecord = readManifest(ctx, directory, runtimeId);
+  const manifestRecord = readManifest(driver, directory);
   const manifest = manifestRecord?.value || {};
   const skills = bundledSkills(directory, manifest);
   const groups = componentGroups(manifest, directory, skills);
   const components = componentList(groups);
   const locked = policyLocked(record);
   const enabled = extra.enabled !== undefined ? extra.enabled : stateFor(record);
-  const driver = pluginDriver(ctx, runtimeId);
-  const toggleSupported = Boolean(driver && driver.plugins && driver.plugins.toggleSupported);
+  const toggleSupported = Boolean(driver.plugins && driver.plugins.toggleSupported);
   const toggle = toggleSupported && !locked && enabled !== null && extra.toggle !== false;
   const agents = pluginAgents(ctx).map(({ id, label }) =>
     id === runtimeId
@@ -641,7 +506,7 @@ function makeRow(ctx, runtimeId, scope, nativeScope, record, extra = {}) {
       : { id, label: label || id, enabled: null, toggle: false, reason: 'not-installed' },
   );
   const rawPolicy = record.policy;
-  const name = record.name || manifest.name || nameFromSelector(selector, runtimeId);
+  const name = record.name || manifest.name || nameFromSelector(driver, selector);
   const description =
     record.description || manifest.description || manifest.metadata?.description || '';
   const pluginPath = directory || record.installPath || record.path || extra.configPath || null;
@@ -661,7 +526,7 @@ function makeRow(ctx, runtimeId, scope, nativeScope, record, extra = {}) {
     pluginId: record.pluginId || record.id || selector,
     agents,
     editable: false,
-    removable: !!extra.removable && !locked,
+    removable: Boolean(extra.removable) && !locked,
     ...(extra.removalReason ? { removalReason: extra.removalReason } : {}),
     ...(policyRequired(record) ? { required: true } : {}),
     ...(extra.projectOverride ? { projectOverride: true } : {}),
@@ -683,462 +548,33 @@ async function jsonInventory(ctx, runtimeId, scope, argv, mode = 'installed') {
   return selectedRecords(parseJson(output.stdout, runtimeId), mode);
 }
 
-async function listCodex(ctx) {
-  const installed = await jsonInventory(ctx, 'codex', 'global', ['plugin', 'list', '--json']);
-  let projectStatus = new Map();
-  if (project(ctx)) {
-    try {
-      const effective = await jsonInventory(ctx, 'codex', 'project', ['plugin', 'list', '--json']);
-      projectStatus = new Map(effective.map((record) => [codexSelector(record), stateFor(record)]));
-    } catch (error) {
-      warn(ctx, `Codex project plugin status could not be read: ${error.message}`);
-    }
-  }
-  const rows = [];
-  for (const record of installed) {
-    if (record.installed === false || record.isInstalled === false) continue;
-    const selector = codexSelector(record);
-    if (!selector) continue;
-    const globalEnabled = stateFor(record);
-    const projectEnabled = projectStatus.get(selector);
-    const changed =
-      projectEnabled !== undefined &&
-      projectEnabled !== null &&
-      globalEnabled !== null &&
-      projectEnabled !== globalEnabled;
-    const row = makeRow(ctx, 'codex', 'global', 'user', record, {
-      selector,
-      enabled:
-        project(ctx) && projectEnabled !== undefined && projectEnabled !== null
-          ? projectEnabled
-          : globalEnabled,
-      identity: changed ? `effective:${projectEnabled}` : '',
-      removable: true,
-      toggle: !changed,
-    });
-    if (row) {
-      if (changed) {
-        const codexAgent = row.agents.find((entry) => entry.id === 'codex');
-        codexAgent.toggle = false;
-        codexAgent.reason =
-          'This project reports a different effective state; Codex plugin changes are user-scoped.';
-        row.projectOverride = true;
-      }
-      row.globalEnabled = globalEnabled;
-      rows.push(row);
-    }
-  }
-  return rows;
-}
-
-async function listClaude(ctx, scope) {
-  const records = await jsonInventory(ctx, 'claude', scope, ['plugin', 'list', '--json']);
-  const rows = [];
-  for (const record of records) {
-    const normalized = normalizeScope(record, scope);
-    if (normalized.scope !== scope || record.installed === false || record.isInstalled === false)
-      continue;
-    const selector = selectorFor(record);
-    const removable = record.installed !== false && record.isInstalled !== false;
-    const row = makeRow(ctx, 'claude', scope, normalized.nativeScope, record, {
-      selector,
-      removable,
-    });
-    if (row) rows.push(row);
-  }
-  return rows;
-}
-
-async function listGrok(ctx, scope) {
-  const inspectScope = scope === 'project' ? 'project' : 'global';
-  const records = await jsonInventory(ctx, 'grok', inspectScope, ['inspect', '--json']);
-  const installed = await jsonInventory(ctx, 'grok', scope, ['plugin', 'list', '--json']);
-  const projectRecords =
-    scope === 'global' && project(ctx)
-      ? await jsonInventory(ctx, 'grok', 'project', ['inspect', '--json'])
-      : [];
-  const projectNames = new Set(
-    projectRecords
-      .filter((record) => grokInventoryScope(record)?.scope === 'project')
-      .map((record) => record.name)
-      .filter((name) => typeof name === 'string'),
-  );
-  const installedByName = new Map();
-  const installedByRepo = new Map();
-  for (const entry of installed) {
-    if (typeof entry.name === 'string') {
-      installedByName.set(entry.name, (installedByName.get(entry.name) || 0) + 1);
-    }
-    if (typeof entry.repo_key === 'string') {
-      installedByRepo.set(entry.repo_key, (installedByRepo.get(entry.repo_key) || 0) + 1);
-    }
-  }
-  const rows = [];
-  for (const record of records) {
-    const normalized = grokInventoryScope(record);
-    if (!normalized) {
-      warn(ctx, `Grok reported an unsupported plugin scope: ${record.scope || 'missing'}`);
-      continue;
-    }
-    if (normalized.scope !== scope || record.installed === false || record.isInstalled === false)
-      continue;
-    const selector = String(record.name || '');
-    const fullId = grokPluginId(record, normalized.nativeScope);
-    if (!safeInventorySelector('grok', selector) || !fullId) continue;
-    const pluginPath = canonicalDirectory(record.path || record.installPath || record.directory);
-    const matchingInstalls = installed.filter((entry) => {
-      if (entry.name !== selector) return false;
-      const repoPath = canonicalDirectory(entry.path);
-      return !!pluginPath && !!repoPath && inside(repoPath, pluginPath);
-    });
-    const install = matchingInstalls.length === 1 ? matchingInstalls[0] : null;
-    const removable =
-      scope === 'global' &&
-      normalized.nativeScope === 'user' &&
-      !!install &&
-      installedByName.get(selector) === 1 &&
-      typeof install.repo_key === 'string' &&
-      installedByRepo.get(install.repo_key) === 1;
-    const removalReason =
-      scope === 'project'
-        ? 'Grok does not expose native uninstall for project-local plugins.'
-        : !install
-          ? 'This Grok plugin is not uniquely registered in the native user install registry.'
-          : installedByName.get(selector) !== 1
-            ? 'Grok uninstall accepts plugin names, and the native registry has ambiguous matches.'
-            : installedByRepo.get(install.repo_key) !== 1
-              ? 'Grok uninstall removes every plugin from a source repository; selective removal is unavailable.'
-              : undefined;
-    const row = makeRow(
-      ctx,
-      'grok',
-      scope,
-      normalized.nativeScope,
-      {
-        ...record,
-        pluginId: fullId,
-      },
-      {
-        selector: fullId,
-        identity: fullId,
-        enabled: null,
-        toggle: false,
-        toggleReason:
-          'Grok inspect reports plugin trust, not effective enablement; the native CLI inventory omits enablement.',
-        ...(scope === 'global' && projectNames.has(selector) ? { projectOverride: true } : {}),
-        removable,
-        removalReason,
-      },
-    );
-    if (row) rows.push(row);
-  }
-  return rows;
-}
-
-function readDroidSettings(ctx, scope) {
-  const driver = pluginDriver(ctx, 'droid');
-  const directory =
-    scope === 'global'
-      ? (driver && driver.homeDir) || path.join(home(ctx), '.factory')
-      : path.join(project(ctx), '.factory');
-  const baseFile = path.join(directory, 'settings.json');
-  const localFile = path.join(directory, 'settings.local.json');
-  let valid = true;
-  const read = (file) => {
-    try {
-      return readJson(file);
-    } catch (error) {
-      warn(ctx, `Droid plugin settings could not be read at ${file}: ${error.message}`);
-      valid = false;
-      return {};
-    }
+function createPluginHelpers(ctx, driver) {
+  const runtimeId = driver.id;
+  const rpc = typeof ctx.rpcFor === 'function' ? ctx.rpcFor(driver) : ctx.rpc;
+  return {
+    home: home(ctx),
+    project: project(ctx),
+    env: extOf(ctx).env || {},
+    homeDir: driver.homeDir,
+    label: driver.label,
+    cwdFor: (scope) => cwdFor(ctx, scope),
+    roots: (scope) => pluginRoots(ctx, runtimeId, scope),
+    run: (argv, cwd) => run(ctx, runtimeId, argv, cwd),
+    rpc,
+    jsonInventory: (scope, argv, mode = 'installed') =>
+      jsonInventory(ctx, runtimeId, scope, argv, mode),
+    parseJson: (text, label = runtimeId) => parseJson(text, label),
+    selectedRecords,
+    selectorFor,
+    normalizeScope,
+    stateFor,
+    makeRow: (scope, nativeScope, record, extra = {}) =>
+      makeRow(ctx, driver, scope, nativeScope, record, extra),
+    warn: (message) => warn(ctx, message),
+    inside,
+    readJson,
+    updateJson,
   };
-  const base = read(baseFile);
-  const local = read(localFile);
-  const values = Object.create(null);
-  const localValues = Object.create(null);
-  for (const [file, config, destination] of [
-    [baseFile, base, values],
-    [localFile, local, localValues],
-  ]) {
-    const entries = config.enabledPlugins;
-    if (entries === undefined) continue;
-    if (!entries || typeof entries !== 'object' || Array.isArray(entries)) {
-      warn(ctx, `Droid plugin settings are invalid at ${file}: enabledPlugins must be an object`);
-      valid = false;
-      continue;
-    }
-    for (const [selector, enabled] of Object.entries(entries)) {
-      if (typeof enabled !== 'boolean') {
-        warn(ctx, `Droid plugin settings are invalid at ${file}: ${selector} must be a boolean`);
-        valid = false;
-      } else destination[selector] = enabled;
-    }
-  }
-  Object.assign(values, localValues);
-  return { baseFile, localFile, baseValues: values, localValues, valid };
-}
-
-function droidPluginState(scope, selector, record, user, projectSettings) {
-  if (scope === 'global' && projectSettings && !projectSettings.valid)
-    return {
-      enabled: null,
-      toggle: false,
-      reason: 'Project Droid plugin settings are invalid; repair them before changing this plugin.',
-    };
-  if (scope === 'global' && projectSettings && Object.hasOwn(projectSettings.baseValues, selector))
-    return {
-      enabled: projectSettings.baseValues[selector],
-      toggle: false,
-      reason: 'A project Droid setting overrides this user plugin.',
-    };
-  if (scope === 'global') {
-    if (!user.valid)
-      return {
-        enabled: null,
-        toggle: false,
-        reason: 'Droid plugin settings are invalid; repair them before changing this plugin.',
-      };
-    const enabled = Object.hasOwn(user.baseValues, selector)
-      ? user.baseValues[selector]
-      : (stateFor(record) ?? true);
-    return { enabled, toggle: true };
-  }
-  if (!projectSettings.valid)
-    return {
-      enabled: null,
-      toggle: false,
-      reason: 'Project Droid plugin settings are invalid; repair them before changing this plugin.',
-    };
-  if (Object.hasOwn(projectSettings.baseValues, selector))
-    return { enabled: projectSettings.baseValues[selector], toggle: true };
-  if (!user.valid)
-    return {
-      enabled: null,
-      toggle: false,
-      reason: 'User Droid plugin settings are invalid; repair them before changing this plugin.',
-    };
-  if (Object.hasOwn(user.baseValues, selector))
-    return { enabled: user.baseValues[selector], toggle: true };
-  return { enabled: stateFor(record) ?? true, toggle: true };
-}
-
-async function listDroid(ctx, scope) {
-  const nativeScope = scope === 'global' ? 'user' : 'project';
-  const output = await run(
-    ctx,
-    'droid',
-    ['plugin', 'list', '--scope', nativeScope],
-    cwdFor(ctx, scope),
-  );
-  const text = String(output.stdout || '').trim();
-  if (/^no plugins installed/i.test(text)) return [];
-  let records;
-  try {
-    records = selectedRecords(parseJson(text, 'Droid'));
-  } catch (_) {
-    records = parseTextList(text);
-  }
-  const user = readDroidSettings(ctx, 'global');
-  const projectSettings = project(ctx) ? readDroidSettings(ctx, 'project') : null;
-  return records
-    .map((record) => {
-      if (record.installed === false || record.isInstalled === false) return null;
-      const selector = selectorFor(record);
-      const status = droidPluginState(scope, selector, record, user, projectSettings);
-      return makeRow(ctx, 'droid', scope, nativeScope, record, {
-        selector,
-        enabled: status.enabled,
-        toggle: status.toggle,
-        toggleReason: status.reason,
-        removable: true,
-      });
-    })
-    .filter(Boolean);
-}
-
-function parseTextList(text) {
-  const rows = [];
-  for (const raw of String(text || '').split(/\r?\n/)) {
-    const line = raw.trim().replace(/^[-*]\s*/, '');
-    if (
-      !line ||
-      /^(no plugins|plugins?:?|name\s+version|[-=─]+|installed plugins?)/i.test(line) ||
-      /^(description|skills?|agents?|rules?|mcp|hooks?|marketplace|path|version)\s*:/i.test(line)
-    )
-      continue;
-    const match = line.match(/^([^\s|]+)(.*)$/);
-    if (!match || !/^[A-Za-z0-9][A-Za-z0-9._@/-]{0,255}$/.test(match[1])) continue;
-    const status = match[2].toLowerCase();
-    rows.push({
-      pluginId: match[1],
-      name: match[1].split('@')[0],
-      enabled: /\b(enabled|active)\b/.test(status)
-        ? true
-        : /\b(disabled|inactive)\b/.test(status)
-          ? false
-          : null,
-      installed: true,
-    });
-  }
-  return rows;
-}
-
-async function listAntigravity(ctx) {
-  const output = await run(ctx, 'antigravity', ['plugin', 'list'], home(ctx));
-  let records;
-  try {
-    records = selectedRecords(parseJson(output.stdout, 'Antigravity'));
-  } catch (_) {
-    records = parseAntigravity(output.stdout);
-  }
-  return records
-    .map((record) => makeRow(ctx, 'antigravity', 'global', 'user', record, { removable: true }))
-    .filter(Boolean);
-}
-
-function openCodeConfigFiles(ctx, scope) {
-  const driver = pluginDriver(ctx, 'opencode');
-  if (!driver || typeof driver.plugins.configSources !== 'function') return [];
-  const ancestors = project(ctx) ? [project(ctx)] : [];
-  return driver.plugins.configSources(ancestors).filter((source) => source.scope === scope);
-}
-
-function openCodePluginValues(config) {
-  const result = [];
-  for (const key of ['plugin', 'plugins']) {
-    const value = config[key];
-    if (Array.isArray(value))
-      for (const entry of value) {
-        if (typeof entry === 'string') result.push({ selector: entry, configKey: key });
-        else if (
-          entry &&
-          typeof entry === 'object' &&
-          typeof (entry.name || entry.id || entry.package) === 'string'
-        ) {
-          result.push({ selector: entry.name || entry.id || entry.package, configKey: key, entry });
-        }
-      }
-  }
-  return result;
-}
-
-function opencodeDirectoryRecords(ctx, scope) {
-  const root = pluginRoots(ctx, 'opencode', scope)[0];
-  let entries;
-  try {
-    entries = fs.readdirSync(root, { withFileTypes: true });
-  } catch (error) {
-    if (error.code !== 'ENOENT') warn(ctx, `OpenCode plugins could not be read: ${error.message}`);
-    return [];
-  }
-  return entries
-    .filter((entry) => entry.isFile() && /\.(?:[cm]?js|tsx?)$/i.test(entry.name))
-    .map((entry) => ({
-      selector: path.basename(entry.name).replace(/\.[^.]+$/, ''),
-      directory: root,
-      pluginFile: path.join(root, entry.name),
-      installed: true,
-    }));
-}
-
-function listOpenCode(ctx, scope) {
-  const rows = [];
-  let inlineConfig = null;
-  const driver = pluginDriver(ctx, 'opencode');
-  const inlineKey =
-    (driver && driver.plugins && driver.plugins.inlineEnvVar) || 'OPENCODE_CONFIG_CONTENT';
-  const inlineContent = String(extOf(ctx).env?.[inlineKey] || '');
-  if (inlineContent) {
-    try {
-      inlineConfig = JSON.parse(inlineContent);
-      if (!inlineConfig || typeof inlineConfig !== 'object' || Array.isArray(inlineConfig))
-        throw new Error('Expected a JSON object');
-    } catch (error) {
-      warn(ctx, `OpenCode inline plugin config could not be read: ${error.message}`);
-      inlineConfig = null;
-    }
-  }
-  for (const source of openCodeConfigFiles(ctx, scope)) {
-    const configPath = source.path;
-    let config;
-    try {
-      config = readJson(configPath);
-    } catch (error) {
-      if (error.code !== 'ENOENT')
-        warn(ctx, `OpenCode plugin config could not be read at ${configPath}: ${error.message}`);
-      continue;
-    }
-    for (const item of openCodePluginValues(config).filter(
-      (entry) => !inlineConfig || !Object.hasOwn(inlineConfig, entry.configKey),
-    )) {
-      const record = {
-        pluginId: item.selector,
-        name: nameFromSelector(item.selector, 'opencode'),
-        installed: true,
-        enabled: true,
-      };
-      const row = makeRow(ctx, 'opencode', scope, scope === 'global' ? 'user' : 'project', record, {
-        selector: item.selector,
-        removable: true,
-        identity: configPath,
-        configPath,
-        configKey: item.configKey,
-      });
-      if (row) rows.push(row);
-    }
-  }
-  if (scope === 'global' && inlineConfig) {
-    for (const item of openCodePluginValues(inlineConfig)) {
-      const row = makeRow(
-        ctx,
-        'opencode',
-        scope,
-        'user',
-        {
-          pluginId: item.selector,
-          name: nameFromSelector(item.selector, 'opencode'),
-          installed: true,
-          enabled: true,
-        },
-        {
-          selector: item.selector,
-          removable: false,
-          toggle: false,
-          toggleReason:
-            'Configured through OPENCODE_CONFIG_CONTENT and cannot be changed from a file.',
-          identity: 'OPENCODE_CONFIG_CONTENT',
-          skipDirectoryLookup: true,
-        },
-      );
-      if (row) rows.push(row);
-    }
-  }
-  for (const record of opencodeDirectoryRecords(ctx, scope)) {
-    const row = makeRow(ctx, 'opencode', scope, scope === 'global' ? 'user' : 'project', record, {
-      selector: record.selector,
-      directory: null,
-      removable: false,
-      identity: record.pluginFile,
-    });
-    if (row) {
-      row.path = record.pluginFile;
-      row.agents.find((entry) => entry.id === 'opencode').reason =
-        'Local plugin files have no supported removal or toggle command';
-      rows.push(row);
-    }
-  }
-  return rows;
-}
-
-async function listRuntimeScope(ctx, runtimeId, scope) {
-  if (runtimeId === 'codex') return listCodex(ctx);
-  if (runtimeId === 'antigravity') return listAntigravity(ctx);
-  if (runtimeId === 'opencode') return listOpenCode(ctx, scope);
-  if (runtimeId === 'claude') return listClaude(ctx, scope);
-  if (runtimeId === 'grok') return listGrok(ctx, scope);
-  if (runtimeId === 'droid') return listDroid(ctx, scope);
-  return [];
 }
 
 async function list(rawCtx) {
@@ -1152,12 +588,13 @@ async function list(rawCtx) {
       if (driver.pluginUnavailableWarning) warn(ctx, driver.pluginUnavailableWarning);
       continue;
     }
+    if (typeof driver.plugins.list !== 'function') continue;
     for (const scope of driver.plugins.scopes) {
       if (scope === 'project' && !project(ctx)) continue;
       jobs.push(
         (async () => {
           try {
-            return await listRuntimeScope(ctx, driver.id, scope);
+            return await driver.plugins.list(createPluginHelpers(ctx, driver), scope);
           } catch (error) {
             const label =
               driver.plugins.scopes.length === 1
@@ -1189,46 +626,27 @@ async function list(rawCtx) {
     );
 }
 
-function validateSelector(source, runtimeId) {
+function validateSelector(driver, source) {
   if (
     typeof source !== 'string' ||
     !source.trim() ||
     source.length > 512 ||
     /[\0\r\n]/.test(source)
-  )
+  ) {
     throw new Error('Choose a native plugin selector');
+  }
   const selector = source.trim();
   if (selector.startsWith('-')) throw new Error('Plugin selectors cannot start with an option');
-  if (runtimeId === 'opencode') {
-    if (
-      !/^(?:@[A-Za-z0-9_.-]+\/)?[A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9*^~<>=|./-]+)?$/.test(
-        selector,
-      )
-    )
-      throw new Error('Enter an npm plugin package name and optional version');
-    return selector;
+  const defaultValidate = (candidate) => {
+    if (!safeInventorySelector(driver, candidate) || candidate.includes('..')) {
+      throw new Error('Enter a valid native plugin selector');
+    }
+    return candidate;
+  };
+  if (driver.plugins && typeof driver.plugins.validateSelector === 'function') {
+    return driver.plugins.validateSelector(selector, defaultValidate);
   }
-  if (runtimeId === 'antigravity' && path.isAbsolute(selector)) return selector;
-  if (runtimeId === 'antigravity' && /^https:\/\//i.test(selector)) {
-    const url = new URL(selector);
-    if (
-      url.hostname !== 'github.com' ||
-      url.username ||
-      url.password ||
-      url.search ||
-      url.hash ||
-      (url.port && url.port !== '443') ||
-      !/^\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\.git)?\/?$/.test(url.pathname)
-    )
-      throw new Error('Use a public GitHub HTTPS plugin source without credentials');
-    return selector;
-  }
-  if (runtimeId === 'grok' && grokDirectSource(selector)) return selector;
-  if (runtimeId === 'grok' && /^(?:cli|config|project|user)\/[a-f0-9]{8}\//.test(selector))
-    throw new Error('Choose a Grok plugin source, not a scoped inventory ID');
-  if (!safeInventorySelector(runtimeId, selector) || selector.includes('..'))
-    throw new Error('Enter a valid native plugin selector');
-  return selector;
+  return defaultValidate(selector);
 }
 
 function checkInstallScope(driver, scope) {
@@ -1248,33 +666,20 @@ async function preview(rawCtx, args = {}) {
   const scope = args.scope;
   checkScope(ctx, runtime, scope);
   checkInstallScope(driver, scope);
-  const selector = validateSelector(args.source, runtimeId);
+  const selector = validateSelector(driver, args.source);
+  if (typeof runtime.preview === 'function') {
+    return runtime.preview(createPluginHelpers(ctx, driver), { scope, selector });
+  }
   const argv = runtime.previewArgs;
   if (argv) {
-    let records;
-    if (runtime.driver === 'codexRpc') {
-      const output = await run(ctx, runtimeId, argv, cwdFor(ctx, scope));
-      records = selectedRecords(parseJson(output.stdout, runtimeId), 'available');
-    } else records = await jsonInventory(ctx, runtimeId, scope, argv, 'available');
+    const records = await jsonInventory(ctx, runtimeId, scope, argv, 'available');
     const item = records.find((record) => selectorFor(record) === selector);
-    if (!item && runtimeId === 'grok' && grokDirectSource(selector))
-      return {
-        ok: true,
-        items: [
-          {
-            name: grokSourceLabel(selector),
-            description:
-              'The native runtime will resolve this source; package metadata is not available until installation.',
-            selector,
-            components: { metadataAvailable: false },
-          },
-        ],
-      };
-    if (!item)
+    if (!item) {
       throw new Error(
         `The native ${runtimeId} catalogue did not return that plugin; check the selector and marketplace`,
       );
-    const row = makeRow(ctx, runtimeId, scope, scope === 'global' ? 'user' : 'project', item, {
+    }
+    const row = makeRow(ctx, driver, scope, scope === 'global' ? 'user' : 'project', item, {
       selector,
       removable: false,
     });
@@ -1297,7 +702,7 @@ async function preview(rawCtx, args = {}) {
     ok: true,
     items: [
       {
-        name: nameFromSelector(selector, runtimeId),
+        name: nameFromSelector(driver, selector),
         description:
           'The native runtime does not expose preview metadata; installation will use its own plugin manager.',
         selector,
@@ -1308,13 +713,15 @@ async function preview(rawCtx, args = {}) {
 }
 
 async function resolve(ctx, id, runtimeId) {
-  if (typeof id !== 'string' || !/^plugin-[a-f0-9]{32}$/.test(id))
+  if (typeof id !== 'string' || !/^plugin-[a-f0-9]{32}$/.test(id)) {
     throw new Error('A plugin selection is required');
+  }
   const rows = await list(ctx);
   const row = rows.find((entry) => entry.id === id);
   if (!row) throw new Error('This plugin is no longer installed; refresh the list');
-  if (runtimeId && row.runtimeId !== runtimeId)
+  if (runtimeId && row.runtimeId !== runtimeId) {
     throw new Error('The selected plugin belongs to another runtime');
+  }
   return row;
 }
 
@@ -1330,10 +737,6 @@ async function read(rawCtx, args = {}) {
   };
 }
 
-function scopeOf(row) {
-  return row.scope;
-}
-
 async function install(rawCtx, args = {}) {
   const ctx = withExt(rawCtx);
   const runtimeId = args.agent;
@@ -1342,36 +745,14 @@ async function install(rawCtx, args = {}) {
   const scope = args.scope;
   checkScope(ctx, runtime, scope);
   checkInstallScope(driver, scope);
-  const selector = validateSelector(args.source, runtimeId);
-  if (runtime.requiresTrust && args.trust !== true)
+  const selector = validateSelector(driver, args.source);
+  if (runtime.requiresTrust && args.trust !== true) {
     throw new Error(`${driver.label} requires explicit plugin trust before installation`);
-  if (runtimeId === 'claude')
-    return run(
-      ctx,
-      runtimeId,
-      ['plugin', 'install', selector, '--scope', scope === 'global' ? 'user' : 'project'],
-      cwdFor(ctx, scope),
-    ).then(() => ({ ok: true }));
-  if (runtimeId === 'codex')
-    return run(ctx, runtimeId, ['plugin', 'add', selector], home(ctx)).then(() => ({ ok: true }));
-  if (runtimeId === 'grok')
-    return run(ctx, runtimeId, ['plugin', 'install', selector, '--trust'], cwdFor(ctx, scope)).then(
-      () => ({ ok: true }),
-    );
-  if (runtimeId === 'droid')
-    return run(
-      ctx,
-      runtimeId,
-      ['plugin', 'install', selector, '--scope', scope === 'global' ? 'user' : 'project'],
-      cwdFor(ctx, scope),
-    ).then(() => ({ ok: true }));
-  if (runtimeId === 'antigravity')
-    return run(ctx, runtimeId, ['plugin', 'install', selector], home(ctx)).then(() => ({
-      ok: true,
-    }));
-  const argv = ['plugin', selector];
-  if (scope === 'global') argv.push('--global');
-  await run(ctx, runtimeId, argv, cwdFor(ctx, scope));
+  }
+  if (typeof runtime.install !== 'function') {
+    throw new Error(`${driver.label} has no supported plugin installation action`);
+  }
+  await runtime.install(createPluginHelpers(ctx, driver), { scope, selector });
   return { ok: true };
 }
 
@@ -1381,82 +762,23 @@ async function remove(rawCtx, args = {}) {
   const runtimeId = row.runtimeId;
   const driver = checkAgent(ctx, runtimeId);
   const runtime = driver.plugins;
-  const scope = scopeOf(row);
-  if (args.scope !== undefined && args.scope !== scope)
+  const scope = row.scope;
+  if (args.scope !== undefined && args.scope !== scope) {
     throw new Error('The selected plugin is in a different scope');
+  }
   checkScope(ctx, runtime, scope);
-  if (!row.removable)
+  if (!row.removable) {
     throw new Error(
       row.policyControlled
         ? 'This plugin is managed by runtime policy'
         : row.removalReason || 'This plugin has no supported removal action',
     );
-  if (runtimeId === 'codex')
-    await run(ctx, runtimeId, ['plugin', 'remove', row.selector], home(ctx));
-  else if (runtimeId === 'claude')
-    await run(
-      ctx,
-      runtimeId,
-      ['plugin', 'uninstall', row.selector, '--scope', row.nativeScope, '--keep-data'],
-      cwdFor(ctx, scope),
-    );
-  else if (runtimeId === 'antigravity')
-    await run(ctx, runtimeId, ['plugin', 'uninstall', row.selector], home(ctx));
-  else if (runtimeId === 'grok')
-    await run(
-      ctx,
-      runtimeId,
-      ['plugin', 'uninstall', nameFromSelector(row.selector, 'grok'), '--confirm'],
-      cwdFor(ctx, scope),
-    );
-  else if (runtimeId === 'droid')
-    await run(
-      ctx,
-      runtimeId,
-      ['plugin', 'uninstall', row.selector, '--scope', row.nativeScope],
-      cwdFor(ctx, scope),
-    );
-  else if (runtimeId === 'opencode') {
-    const configPath = row.configPath;
-    if (!configPath || !row.configKey)
-      throw new Error('This local OpenCode plugin has no removable config registration');
-    updateJson(configPath, (config) => {
-      const entries = config[row.configKey];
-      if (!Array.isArray(entries))
-        throw new Error('The OpenCode plugin registration changed; refresh the list');
-      const index = entries.findIndex(
-        (entry) =>
-          entry === row.selector ||
-          (entry &&
-            typeof entry === 'object' &&
-            (entry.name || entry.id || entry.package) === row.selector),
-      );
-      if (index < 0) throw new Error('The OpenCode plugin registration changed; refresh the list');
-      entries.splice(index, 1);
-      return config;
-    });
   }
+  if (typeof runtime.remove !== 'function') {
+    throw new Error(`${driver.label} has no supported plugin removal action`);
+  }
+  await runtime.remove(createPluginHelpers(ctx, driver), { row, scope });
   return { ok: true };
-}
-
-async function codexProjectOverride(ctx, row) {
-  if (!project(ctx)) return false;
-  try {
-    const global = await jsonInventory(ctx, 'codex', 'global', ['plugin', 'list', '--json']);
-    const effective = await jsonInventory(ctx, 'codex', 'project', ['plugin', 'list', '--json']);
-    const globalRecord = global.find((item) => codexSelector(item) === row.selector);
-    const projectRecord = effective.find((item) => codexSelector(item) === row.selector);
-    return (
-      !!globalRecord &&
-      !!projectRecord &&
-      stateFor(globalRecord) !== null &&
-      stateFor(projectRecord) !== null &&
-      stateFor(globalRecord) !== stateFor(projectRecord)
-    );
-  } catch (error) {
-    warn(ctx, `Codex project plugin status could not be checked: ${error.message}`);
-    return false;
-  }
 }
 
 async function setEnabled(rawCtx, args = {}) {
@@ -1465,93 +787,22 @@ async function setEnabled(rawCtx, args = {}) {
   const row = await resolve(ctx, args.id, args.agent);
   const runtimeId = row.runtimeId;
   const driver = checkAgent(ctx, runtimeId);
-  const scope = scopeOf(row);
-  if (args.scope !== undefined && args.scope !== scope)
+  const scope = row.scope;
+  if (args.scope !== undefined && args.scope !== scope) {
     throw new Error('The selected plugin is in a different scope');
+  }
   checkScope(ctx, driver.plugins, scope);
   if (row.policyControlled) throw new Error('This plugin is managed by runtime policy');
-  if (runtimeId === 'codex') {
-    if (scope !== 'global')
-      throw new Error(
-        'Codex plugin enable state is user-scoped; project changes are not supported',
-      );
-    if (await codexProjectOverride(ctx, row))
-      throw new Error(
-        'Codex reports a different project-effective state; project plugin configuration cannot be changed here',
-      );
-    const key = row.pluginId || row.selector;
-    if (!/^[A-Za-z0-9@._/-]+$/.test(key))
-      throw new Error('Codex returned an unsafe plugin identifier');
-    const quoted = key.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-    if (typeof ctx.rpc !== 'function') throw new Error('Codex configuration API is unavailable');
-    const result = await ctx.rpc(
-      'config/value/write',
-      {
-        keyPath: `plugins."${quoted}".enabled`,
-        value: args.enabled,
-        mergeStrategy: 'upsert',
-      },
-      { cwd: home(ctx) },
+  if (typeof driver.plugins.setEnabled !== 'function') {
+    throw new Error(
+      `${driver.label} does not provide a supported per-plugin enable or disable setting`,
     );
-    const status = String(result?.status || '');
-    if (status === 'okOverridden')
-      throw new Error(
-        result.overriddenMetadata?.message ||
-          'Codex saved the user setting, but a higher-priority configuration overrides the effective plugin state',
-      );
-    if (status !== 'ok')
-      throw new Error(result?.message || 'Codex did not confirm the plugin setting change');
-  } else if (runtimeId === 'claude') {
-    await run(
-      ctx,
-      runtimeId,
-      ['plugin', args.enabled ? 'enable' : 'disable', row.selector, '--scope', row.nativeScope],
-      cwdFor(ctx, scope),
-    );
-  } else if (runtimeId === 'antigravity') {
-    await run(
-      ctx,
-      runtimeId,
-      ['plugin', args.enabled ? 'enable' : 'disable', row.selector],
-      home(ctx),
-    );
-  } else if (runtimeId === 'grok') {
-    const status = row.agents.find((entry) => entry.id === runtimeId);
-    if (!status?.toggle)
-      throw new Error(status?.reason || 'Grok has no verified effective plugin toggle here');
-    await run(
-      ctx,
-      runtimeId,
-      ['plugin', args.enabled ? 'enable' : 'disable', nameFromSelector(row.selector, 'grok')],
-      cwdFor(ctx, scope),
-    );
-  } else if (runtimeId === 'droid') {
-    const runtimeStatus = row.agents.find((entry) => entry.id === runtimeId);
-    if (!runtimeStatus?.toggle)
-      throw new Error(
-        runtimeStatus?.reason || 'This plugin has no supported toggle in the current scope',
-      );
-    const settings = readDroidSettings(ctx, scope);
-    if (!settings.valid)
-      throw new Error('Droid plugin settings are invalid; repair them before changing this plugin');
-    const file = Object.hasOwn(settings.localValues, row.selector)
-      ? settings.localFile
-      : settings.baseFile;
-    updateJson(file, (config) => {
-      if (
-        config.enabledPlugins !== undefined &&
-        (!config.enabledPlugins ||
-          typeof config.enabledPlugins !== 'object' ||
-          Array.isArray(config.enabledPlugins))
-      )
-        throw new Error('Droid enabledPlugins must be an object; no change was made');
-      if (!config.enabledPlugins) config.enabledPlugins = {};
-      config.enabledPlugins[row.selector] = args.enabled;
-      return config;
-    });
-  } else {
-    throw new Error('OpenCode does not provide a supported per-plugin enable or disable setting');
   }
+  await driver.plugins.setEnabled(createPluginHelpers(ctx, driver), {
+    row,
+    scope,
+    enabled: args.enabled,
+  });
   return { ok: true };
 }
 

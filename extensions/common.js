@@ -239,12 +239,15 @@ function runner(home, ext = null) {
   };
 }
 
-function codexRpc(home, ext = null) {
+function stdioRpc(home, bin, args = [], ext = null, label = bin) {
+  if (typeof bin !== 'string' || !bin || !Array.isArray(args)) {
+    throw new Error('Invalid stdio RPC configuration');
+  }
   const envVars = (ext && ext.isolatedEnvVars) || DEFAULT_ISOLATED_ENV_VARS;
   const baseEnv = ext && ext.env ? ext.env : null;
   return (method, params, { cwd, timeout = 20000 } = {}) =>
     new Promise((resolve, reject) => {
-      const child = spawn('codex', ['app-server', '--stdio'], {
+      const child = spawn(bin, args, {
         cwd,
         env: environment(home, envVars, baseEnv),
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -254,7 +257,7 @@ function codexRpc(home, ext = null) {
         bytes = 0,
         done = false;
       const timer = setTimeout(
-        () => finish(new Error('Codex configuration request timed out')),
+        () => finish(new Error(`${label} configuration request timed out`)),
         timeout,
       );
       function finish(error, result) {
@@ -280,16 +283,16 @@ function codexRpc(home, ext = null) {
       child.stdin.on('error', (err) => finish(err));
       child.on('error', (err) => finish(err));
       child.on('close', () => {
-        if (!done) finish(new Error('Codex app-server closed before replying'));
+        if (!done) finish(new Error(`${label} app-server closed before replying`));
       });
       child.stderr.on('data', (data) => {
         bytes += data.length;
-        if (bytes > MAX_BYTES) finish(new Error('Codex output exceeded the limit'));
+        if (bytes > MAX_BYTES) finish(new Error(`${label} output exceeded the limit`));
       });
       child.stdout.on('data', (data) => {
         bytes += data.length;
         if (bytes > MAX_BYTES) {
-          finish(new Error('Codex output exceeded the limit'));
+          finish(new Error(`${label} output exceeded the limit`));
           return;
         }
         buffer += data.toString();
@@ -338,5 +341,5 @@ module.exports = {
   environment,
   resolveExtensionContext,
   runner,
-  codexRpc,
+  stdioRpc,
 };

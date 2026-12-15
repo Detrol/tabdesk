@@ -5,8 +5,9 @@
 <h1 align="center">TabDesk</h1>
 
 <p align="center">
-  A minimal Electron desktop shell for driving <a href="https://claude.com/claude-code">Claude Code</a>
-  across many projects — a left tab rail of terminals, a grid view, and a live project preview.
+  A minimal Electron desktop workspace for driving local coding agents (Claude Code, Codex,
+  Antigravity CLI, opencode, Kimi Code, Grok, Droid, Aider, Cursor Agent) and login shells across
+  many projects — a left tab rail of terminals, a grid view, and a live project preview.
 </p>
 
 ---
@@ -28,10 +29,13 @@ ends it too. No tmux command is ever required.
 
 - **Every project's first tab is its overview** — what it is running now, what
   it can start, and the conversations it has had before. That last list is read
-  from Claude Code's, Codex's, opencode's, Kimi Code's, Grok's and Droid's own session stores, so
-  picking one resumes it (`claude --resume`, `codex resume`, `opencode --session`,
-  `kimi --session`, `grok --resume`, `droid -r`) in a session of its own. Sessions the SDK started — code
-  reviews, subagents — are left out; they are jobs, not conversations.
+  from Claude Code's, Codex's, Antigravity CLI's, opencode's, Kimi Code's, Grok's
+  and Droid's own session stores, so picking one resumes it (`claude --resume`,
+  `codex resume`, `agy --conversation`, `opencode --session`, `kimi --session`,
+  `grok --resume`, `droid -r`) in a session of its own — and the Output overlay
+  reads full plain-text transcripts directly from those same stores. Sessions the
+  SDK started — code reviews, subagents — are left out; they are jobs, not
+  conversations.
 - **The projects folder itself is the rail's home row** (`⌂`, pinned on top) —
   work that spans projects runs in the root, and its sessions and earlier
   conversations live there like any project's.
@@ -47,11 +51,12 @@ ends it too. No tmux command is ever required.
   session is born with, and sessions already open keep what they are running.
 - **Antigravity CLI replaces Gemini CLI.** Install `agy` and sign in once from
   a terminal. Saved Gemini project choices select Antigravity; old Gemini model
-  overrides stay separate. Continue a conversation with the overview's ↺ chip
-  (`agy --continue`), or choose one inside the CLI with `/resume`. Use `/model`
-  inside Antigravity to select a model; TabDesk's Default leaves that choice to
-  the CLI. The effort bar passes `--effort low|medium|high`. Quota meters stay
-  hidden; use `/usage` inside Antigravity.
+  overrides stay separate. Earlier conversations and transcript scrollback come
+  straight from Antigravity's local session store (`agy --conversation <id>`, or
+  `agy --continue` via the overview's ↺ chip). The model bar discovers models via
+  `agy models` and follows Antigravity's settings file for Default, the effort
+  bar passes `--effort none|low|medium|high|xhigh|max`, and the status bar's live
+  5-hour and weekly quota meters read `agy usage --json`.
 - **The model bar follows the session's agent.** Claude Code gets the alias
   list, opencode and Kimi Code are asked for their providers, Grok is asked for
   its models, and a CLI that
