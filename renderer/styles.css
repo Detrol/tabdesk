@@ -191,7 +191,7 @@ body {
 }
 
 /* Quiet because it asked you something. Silence alone can't tell "finished"
-   from "waiting for an answer" — the screen can, and does (see asking.js). */
+   from "waiting for an answer" — the screen can, and does (see AgentRuntimes.classifyScreen). */
 .tab.asking .dot {
   background: var(--warn);
   box-shadow: var(--glow-warn);

@@ -378,13 +378,13 @@ test('extractUnderlinedSpans finds wrapped underlined titles and ignores rules a
   assert.deepEqual(extractUnderlinedSpans(ruleLogical), []);
 });
 
-test('createTerminalLinks resolves underlined Codex and Claude titled links from session transcripts', async () => {
+test('createTerminalLinks resolves underlined Codex and Claude titled links via AgentRuntimes', async () => {
   const root = makeTempDir();
+  const homeDir = path.join(root, 'home');
   const projectDir = path.join(root, 'atdev');
   const wtDir = path.join(projectDir, '.worktrees', 'blue-glass');
-  const codexSessionsDir = path.join(root, 'codex-sessions');
-  const codexDayDir = path.join(codexSessionsDir, '2026', '12', '14');
-  const claudeProjectsDir = path.join(root, 'claude-projects');
+  const codexDayDir = path.join(homeDir, '.codex', 'sessions', '2026', '12', '14');
+  const claudeProjectsDir = path.join(homeDir, '.claude', 'projects');
   fs.mkdirSync(path.join(wtDir, 'docs'), { recursive: true });
   fs.mkdirSync(codexDayDir, { recursive: true });
 
@@ -422,8 +422,7 @@ test('createTerminalLinks resolves underlined Codex and Claude titled links from
     ].join('\n') + '\n',
   );
 
-  const history = require('../history');
-  const claudeDir = path.join(claudeProjectsDir, history.claudeDirFor(projectDir));
+  const claudeDir = path.join(claudeProjectsDir, projectDir.replace(/[^A-Za-z0-9]/g, '-'));
   fs.mkdirSync(claudeDir, { recursive: true });
   fs.writeFileSync(
     path.join(claudeDir, 'sess-123.jsonl'),
@@ -437,10 +436,13 @@ test('createTerminalLinks resolves underlined Codex and Claude titled links from
     }) + '\n',
   );
 
+  const runtimes = createAgentRuntimes({
+    homeDir,
+    userDataDir: path.join(root, 'userData'),
+    env: { PATH: '' },
+  });
   const terminalLinks = createTerminalLinks({
-    codexDb: path.join(root, 'missing.sqlite'),
-    codexSessionsDir,
-    claudeProjectsDir,
+    runtimes,
     shell: { openPath: async () => '' },
   });
 
@@ -448,7 +450,7 @@ test('createTerminalLinks resolves underlined Codex and Claude titled links from
     const codexRes = await terminalLinks.resolvePaths({
       cwd: projectDir,
       projectPath: projectDir,
-      agent: 'codex',
+      runtimeId: 'codex',
       labels: [
         { text: 'Läs överlämningen' },
         { text: 'Hämta hela paketet som ZIP' },
@@ -464,7 +466,7 @@ test('createTerminalLinks resolves underlined Codex and Claude titled links from
     const claudeRes = await terminalLinks.resolvePaths({
       cwd: projectDir,
       projectPath: projectDir,
-      agent: 'claude',
+      runtimeId: 'claude',
       agentSession: 'sess-123',
       labels: [{ text: 'Överlämning' }],
     });
@@ -472,6 +474,7 @@ test('createTerminalLinks resolves underlined Codex and Claude titled links from
     assert.equal(claudeRes.labelResults[0].resolvedPath, readmeFile);
     assert.equal(claudeRes.labelResults[0].line, 1);
   } finally {
+    runtimes.dispose();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

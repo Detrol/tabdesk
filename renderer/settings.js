@@ -874,7 +874,7 @@ async function loadStats() {
   const u =
     window.runtimes && typeof window.runtimes.getStats === 'function'
       ? await window.runtimes.getStats()
-      : await window.api.getUsageStats();
+      : null;
   if (!u || !u.total) return;
   const totalTokens = Number(u.total.tokens) || 0;
   const totalMsgs = Number(u.total.msgs) || 0;

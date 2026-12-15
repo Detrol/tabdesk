@@ -889,6 +889,52 @@ async function runRuntimeCapabilitiesScenario() {
       && document.getElementById('m-session').title.includes('Kimi Code')
       && document.getElementById('m-session').title.includes('bar.reason.no-token');
 
+    // 5b. Credit readout hides while switching, drops late out-of-order replies, and formats unlimited/stale/currency balances
+    const origGetQuota = window.runtimes.getQuota;
+    const deferredQuota = [];
+    window.runtimes.getQuota = (runtimeId) => new Promise((resolve) => {
+      deferredQuota.push({ runtimeId, resolve });
+    });
+    const creditsEl = document.getElementById('m-credits');
+    const creditsVal = creditsEl.querySelector('.m-val');
+
+    setActive(id);
+    while (deferredQuota.length > 0) {
+      deferredQuota.shift().resolve({ ok: true, credits: { balance: 1234.5 } });
+    }
+    await waitTick();
+    const creditFormattedNumber = !creditsEl.classList.contains('hidden')
+      && creditsVal.textContent === '1,235'
+      && creditsEl.title.includes('Antigravity');
+
+    const pLateAgy = refreshLimits();
+    const lateAgyReq = deferredQuota.pop();
+    setActive(droidId);
+    const hiddenWhileSwitching = creditsEl.classList.contains('hidden');
+    // Resolve the newer Droid request before the earlier Antigravity reply
+    while (deferredQuota.length > 0) {
+      deferredQuota.shift().resolve({ ok: true, stale: true, credits: { balance: 0, currency: 'USD' } });
+    }
+    await waitTick();
+    const droidStaleZero = !creditsEl.classList.contains('hidden')
+      && creditsVal.textContent === 'USD\u00a00'
+      && creditsEl.title.includes('Droid')
+      && creditsEl.title.includes('bar.creditsTitleStale');
+    lateAgyReq.resolve({ ok: true, credits: { balance: 9999 } });
+    await pLateAgy;
+    const droppedLateReply = creditsVal.textContent === 'USD\u00a00';
+
+    const pUnlimited = refreshLimits();
+    deferredQuota.pop().resolve({ ok: true, credits: { unlimited: true } });
+    await pUnlimited;
+    const creditUnlimited = !creditsEl.classList.contains('hidden') && creditsVal.textContent === '∞';
+
+    const pFailed = refreshLimits();
+    deferredQuota.pop().resolve({ ok: false, reason: 'no-token' });
+    await pFailed;
+    const creditHiddenOnFail = creditsEl.classList.contains('hidden') && creditsVal.textContent === '';
+    window.runtimes.getQuota = origGetQuota;
+
     // 6. Overview with no focused session follows active Project's selected runtime
     state.runtimeSnapshot.byProject['/fixture'] = 'antigravity';
     window.__emitRuntimeChanged({ kind: 'selection', projectPath: '/fixture', runtimeId: 'antigravity' });
@@ -968,6 +1014,12 @@ async function runRuntimeCapabilitiesScenario() {
       shellQuotaHidden,
       agyQuotaLive,
       kimiUnavailable,
+      creditFormattedNumber,
+      hiddenWhileSwitching,
+      droidStaleZero,
+      droppedLateReply,
+      creditUnlimited,
+      creditHiddenOnFail,
       overviewFollowsAgy,
       overviewHidesForShellProject,
       nativeMouse,
@@ -1573,6 +1625,23 @@ app.whenReady().then(async () => {
         ocQuotaHidden: caps.ocQuotaHidden,
         agyQuotaLive: caps.agyQuotaLive,
         kimiUnavailable: caps.kimiUnavailable,
+      }),
+    );
+    ok(
+      'credit readout hides while switching, drops late out-of-order replies, and formats numbers/currencies/unlimited/stale',
+      caps.creditFormattedNumber &&
+        caps.hiddenWhileSwitching &&
+        caps.droidStaleZero &&
+        caps.droppedLateReply &&
+        caps.creditUnlimited &&
+        caps.creditHiddenOnFail,
+      JSON.stringify({
+        creditFormattedNumber: caps.creditFormattedNumber,
+        hiddenWhileSwitching: caps.hiddenWhileSwitching,
+        droidStaleZero: caps.droidStaleZero,
+        droppedLateReply: caps.droppedLateReply,
+        creditUnlimited: caps.creditUnlimited,
+        creditHiddenOnFail: caps.creditHiddenOnFail,
       }),
     );
     ok(

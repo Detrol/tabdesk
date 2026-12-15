@@ -61,8 +61,7 @@ contextBridge.exposeInMainWorld('api', {
   testSync: () => ipcRenderer.invoke('sync:test'),
   pickKeyFile: () => ipcRenderer.invoke('sync:pick-key'),
 
-  // ---- statistics & about ----
-  getUsageStats: () => ipcRenderer.invoke('runtimes:stats'),
+  // ---- about ----
   appVersion: () => ipcRenderer.invoke('app:version'),
   openExternal: (url) => ipcRenderer.invoke('site:open-external', url),
 

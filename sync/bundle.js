@@ -2,7 +2,7 @@
 //
 // The payload is exactly what ⇄ Sync already writes to a file — same bytes,
 // same format, same validation on the way in. Nothing here understands what a
-// memory file is; it moves an opaque blob and lets portable.js decide what it
+// memory file is; it moves an opaque blob and lets runtimes/portable.js decide what it
 // means. That is deliberate: the review step before anything is written is the
 // safety property, and duplicating the format here would be a second place for
 // it to drift.
@@ -20,7 +20,7 @@
 // it is the newest state of each machine, and the receiving side diffs it.
 
 const path = require('path');
-let portable = require('../portable');
+let portable = require('../runtimes/portable');
 const config = require('./config');
 
 function setPortable(impl) {
@@ -143,6 +143,9 @@ async function withConnection(fn) {
 
 // Export this machine's setup and put it on the server.
 async function push(slugs) {
+  if (typeof portable.buildBundle !== 'function') {
+    throw Object.assign(new Error('portable not configured'), { code: 'not-configured' });
+  }
   const { deviceId, deviceName } = config.identity();
   const bundle = portable.buildBundle({ slugs: Array.isArray(slugs) ? slugs : null });
   const blob = portable.packBundle(bundle);

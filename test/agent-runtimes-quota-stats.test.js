@@ -1230,3 +1230,155 @@ describe('AgentRuntimes — Multi-runtime local usage statistics worker & cachin
     h.runtimes.dispose();
   });
 });
+
+describe('AgentRuntimes — Usage Quota credit balance edge cases across runtimes', () => {
+  it('validates Codex credit balances including zero, malformed strings, and null resets', async () => {
+    const nowMs = Date.parse('2026-12-14T12:00:00.000Z');
+    const codexHome = path.join(makeTempDir('codex-credits-'), 'codex');
+    const h = createHarness({ startTime: nowMs, env: { CODEX_HOME: codexHome } });
+    const dayDir = path.join(codexHome, 'sessions', '2026', '12', '14');
+    let seq = 0;
+
+    const readSnapshot = async (lines) => {
+      seq += 1;
+      const file = path.join(dayDir, `rollout-edge-${String(seq).padStart(2, '0')}.jsonl`);
+      writeText(file, `${lines.join('\n')}\n`);
+      const mtime = new Date(h.clock.now() + seq * 1000);
+      fs.utimesSync(file, mtime, mtime);
+      h.clock.advance(61 * 1000);
+      return h.bridge.getQuota('codex');
+    };
+
+    const zero = await readSnapshot([
+      JSON.stringify({ rate_limits: { credits: { balance: '0', has_credits: false } } }),
+    ]);
+    assert.equal(zero.ok, true);
+    assert.deepEqual(zero.credits, { balance: 0 });
+
+    const fractional = await readSnapshot([
+      JSON.stringify({ rate_limits: { credits: { balance: '1234.5678', has_credits: true } } }),
+    ]);
+    assert.equal(fractional.ok, true);
+    assert.deepEqual(fractional.credits, { balance: 1234.5678 });
+
+    for (const balance of [null, '', ' ', false, {}, 'oops', 'Infinity', '-1', '0x10']) {
+      const res = await readSnapshot([JSON.stringify({ rate_limits: { credits: { balance } } })]);
+      assert.deepEqual(
+        res,
+        { ok: false, reason: 'no-data' },
+        `expected rejection for ${String(balance)}`,
+      );
+    }
+
+    const detached = await readSnapshot([
+      JSON.stringify({ rate_limits: null }),
+      JSON.stringify({ credits: { balance: '12' } }),
+    ]);
+    assert.deepEqual(detached, { ok: false, reason: 'no-data' });
+
+    const cleared = await readSnapshot([
+      JSON.stringify({ rate_limits: { credits: { balance: '42' } } }),
+      JSON.stringify({ rate_limits: { credits: null } }),
+    ]);
+    assert.deepEqual(cleared, { ok: false, reason: 'no-data' });
+
+    h.runtimes.dispose();
+  });
+
+  it('rejects malformed Factory extraUsageBalanceCents, Kimi booster wallet fields, and Claude prepaid wallet payloads', async () => {
+    const nowMs = Date.parse('2026-12-14T12:00:00.000Z');
+    const nowS = Math.floor(nowMs / 1000);
+    const keyBuf = crypto.randomBytes(32);
+    const keyB64 = keyBuf.toString('base64');
+    const orgUuid = '01234567-89ab-cdef-0123-456789abcdef';
+
+    let droidPayload = {};
+    let kimiPayload = {};
+    let claudeUsagePayload = {};
+    let claudeWalletPayload = { amount: 0, currency: 'USD' };
+
+    const h = createHarness({
+      startTime: nowMs,
+      env: {
+        CLAUDE_CODE_OAUTH_TOKEN: 'claude-edge-token',
+        KIMI_CODE_OAUTH_TOKEN: 'kimi-edge-token',
+        KIMI_CODE_BASE_URL: 'https://kimi.edge.test/v1',
+        FACTORY_API_BASE_URL: 'https://factory.edge.test',
+      },
+      ports: {
+        readKeyring: async () => ({ ok: true, secret: keyB64 }),
+        fetchJson: async (url) => {
+          if (url === 'https://factory.edge.test/api/billing/limits') {
+            return { ok: true, status: 200, data: droidPayload };
+          }
+          if (url === 'https://kimi.edge.test/v1/usages') {
+            return { ok: true, status: 200, data: kimiPayload };
+          }
+          if (url.endsWith('/usage')) {
+            return { ok: true, status: 200, data: claudeUsagePayload };
+          }
+          if (url.endsWith('/profile')) {
+            return { ok: true, status: 200, data: { organization: { uuid: orgUuid } } };
+          }
+          if (url.endsWith(`/organizations/${orgUuid}/prepaid/credits`)) {
+            return { ok: true, status: 200, data: claudeWalletPayload };
+          }
+          throw new Error(`Unexpected URL: ${url}`);
+        },
+      },
+    });
+
+    writeText(
+      path.join(h.homeDir, '.factory', 'auth.v2.keyring'),
+      encryptKeyringPayload(keyBuf, { access_token: makeFakeJwt(nowS + 36000, 'edge') }),
+    );
+
+    // Droid: invalid extraUsageBalanceCents with no valid limits returns shape error
+    for (const extraUsageBalanceCents of [null, '', '1234', false, -1]) {
+      droidPayload = { extraUsageBalanceCents };
+      h.clock.advance(61 * 1000);
+      assert.deepEqual(await h.bridge.getQuota('droid'), { ok: false, reason: 'shape' });
+    }
+
+    // Kimi: invalid amountLeft or currency yields shape error when no limits exist
+    for (const amountLeft of [null, '', ' ', false, -1, 'oops']) {
+      kimiPayload = { boosterWallet: { balance: { type: 'BOOSTER', amountLeft } } };
+      h.clock.advance(61 * 1000);
+      assert.deepEqual(await h.bridge.getQuota('kimi'), { ok: false, reason: 'shape' });
+    }
+    kimiPayload = {
+      boosterWallet: {
+        balance: { type: 'BOOSTER', amountLeft: '1234000000' },
+        monthlyUsed: { currency: 'invalid' },
+      },
+    };
+    h.clock.advance(61 * 1000);
+    assert.deepEqual(await h.bridge.getQuota('kimi'), { ok: false, reason: 'shape' });
+
+    // Claude: wallet-only zero balance succeeds
+    claudeUsagePayload = {};
+    claudeWalletPayload = { amount: 0, currency: 'USD' };
+    const zeroWallet = await h.bridge.getQuota('claude');
+    assert.equal(zeroWallet.ok, true);
+    assert.deepEqual(zeroWallet.credits, { balance: 0, currency: 'USD' });
+
+    // Claude: invalid wallet amount or currency yields shape error once stale window expires
+    h.clock.advance(16 * 60_000);
+    for (const amount of [null, '', '1234', false, -1]) {
+      claudeWalletPayload = { amount, currency: 'EUR' };
+      h.clock.advance(61 * 1000);
+      const res = await h.bridge.getQuota('claude');
+      assert.equal(res.ok, false);
+      assert.equal(res.reason, 'shape');
+    }
+    for (const currency of [null, '', 'eur', 'invalid']) {
+      claudeWalletPayload = { amount: 1234, currency };
+      h.clock.advance(61 * 1000);
+      const res = await h.bridge.getQuota('claude');
+      assert.equal(res.ok, false);
+      assert.equal(res.reason, 'shape');
+    }
+
+    h.runtimes.dispose();
+  });
+});

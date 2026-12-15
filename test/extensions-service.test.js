@@ -369,9 +369,9 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
   assert.fail('The exact fixture app-server was not reaped');
 });
 
-test('packaged builds include extension modules, instructions and their runtime parsers', () => {
+test('packaged builds include extension modules, runtimes and their runtime parsers', () => {
   const manifest = require('../package.json');
   assert(manifest.build.files.includes('extensions/**'));
-  assert(manifest.build.files.includes('instructions.js'));
+  assert(manifest.build.files.includes('runtimes/**'));
   for (const name of ['jsonc-parser', 'smol-toml']) assert(manifest.dependencies[name]);
 });
