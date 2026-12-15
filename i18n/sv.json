@@ -255,7 +255,7 @@
   "toast.optionSet": "{project}: {option} satt till {value}",
   "toast.optionLater": "{project}: {option} {value} gäller från nästa session",
   "toast.optionFailed": "Kunde inte spara {option}: {error}",
-  "agent.shell.label": "Skal",
+  "agent.shell.label": "Terminal",
   "agent.hint.claude": "claude --dangerously-skip-permissions",
   "agent.hint.codex": "OpenAI Codex CLI",
   "agent.hint.antigravity": "Google Antigravity CLI",
