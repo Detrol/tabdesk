@@ -5,11 +5,67 @@
 <h1 align="center">TabDesk</h1>
 
 <p align="center">
-  Run local coding agents and shells across projects and Git worktrees in one Electron window.
-  Pin terminals side by side, edit files and preview the app you're working on.
+  <strong>A heavily modified fork of <a href="https://github.com/TheJonaz/tabdesk">TabDesk</a></strong><br />
+  Rebuilt by Andreas Thun to run multiple coding agents and shells side by side
+  across local projects and Git worktrees.
 </p>
 
-This is Andreas Thun's fork of [TabDesk](https://github.com/TheJonaz/tabdesk) by Jonaz Thern.
+[Getting started](#getting-started) · [Projects and sessions](#projects-and-sessions) ·
+[Agent runtimes](#agent-runtimes) · [Development](#development)
+
+## Fork notes
+
+This fork started from Jonaz Thern's TabDesk just after **v0.1.12**. In that
+version, opening a project a second time brought you back to its one terminal.
+This fork separates the project from the terminal so you can run **multiple
+independent sessions per project**.
+
+For example, you can have Codex fixing a bug in one worktree, Claude Code
+reviewing a change in another and a shell running tests in the main checkout.
+All three live under one project in the rail. Pin the test output beside either
+agent, follow a failing test's file link into the editor and switch projects
+while the tests keep running.
+
+| Area           | Upstream v0.1.12                                                  | This fork                                                                                 |
+| -------------- | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Navigation     | One terminal tab per project in the rail                          | A project rail with Overview, Files and a separate strip of session tabs                  |
+| Terminals      | Native X11 `xterm` windows by default                             | In-app xterm.js terminals backed by `node-pty`, with tmux for persistence                 |
+| Grid           | Cycle through grid sizes to show the most recent tabs             | Pin specific sessions across projects and keep them visible as you work                   |
+| Agents         | Six agent choices, with one selection per project                 | Nine runtimes, with a choice per session and launch options saved per project and runtime |
+| Usage          | Claude Code plan limits and local usage                           | Live quotas for five runtimes and separate local statistics for seven                     |
+| Portable setup | App preferences and Claude Code settings, instructions and memory | Version 2 bundles also carry runtime choices, launch options and files for other agents   |
+| Updates        | Packages from upstream's apt repository                           | Git checkouts follow this fork's release tags                                             |
+
+### What happens to your work when you quit
+
+When tmux is available, TabDesk gives each agent or shell in a project its own
+named tmux session, such as `td-codex-shop` for Codex in a project called `shop`.
+If you quit TabDesk during a test run, the tests keep running. On startup,
+TabDesk checks its saved tabs against the live tmux sessions and puts them
+back under the right projects and worktrees. Select a restored tab to
+**reattach to the same process** with its terminal history.
+
+Closing a session tab or exiting the agent ends the process. You can still
+**resume a saved conversation** in a new session from the project's Overview.
+TabDesk reads the local conversation stores of seven agents, so the list can
+include work you started outside TabDesk.
+
+### How the agent integrations were rebuilt
+
+In v0.1.12, `agents.js` picked the command for a project. Only Claude Code
+received the selected model. This fork gives each runtime its own
+[adapter](runtimes/definitions/). The adapter describes how to launch the agent,
+where it saves conversations and which controls it supports. Electron's main
+process builds the command and environment. The interface uses the same
+definitions to show the right controls, from Codex reasoning effort to Droid
+autonomy. The [runtime architecture](docs/adr/0001-vertical-agent-runtime-adapters.md)
+also determines which skills and plugins you can manage and which agent files
+project sync leaves alone.
+
+The [comparison from the fork point through the runtime rebuild](https://github.com/Detrol/tabdesk/compare/84703df...6b8ff7f)
+spans **215 commits and 192 changed files**. That includes the new
+[project file editor](renderer/files/), [terminal file links](terminal-links.js)
+and [skills and plugin manager](extensions/).
 
 ## Getting started
 
@@ -64,27 +120,25 @@ profile for the installed app and sets up Electron's sandbox during installation
 
 ## Projects and sessions
 
-The rail lists the projects folder itself at the top, then its visible subdirectories,
-including symlinks to directories. At startup, TabDesk sorts projects by the more
-recent of your last visit and the directory's modification time. The **+** at the
-top of the rail lets you reopen a hidden project.
+The home row at the top of the rail opens the projects folder itself. Use it for
+work that spans several projects. It has its own sessions and conversation history.
+The rows below it list visible subdirectories, including symlinks to directories.
+At startup, TabDesk sorts projects by the more recent of your last visit and the
+directory's modification time. The **+** at the top of the rail lets you reopen
+a hidden project.
 
 - In **Overview**, select the project, a worktree or a nested repository under
   **Workspaces**. You can see its sessions, start another one or pick a conversation
   under **Earlier**. The ↺ button resumes the most recent conversation for that agent.
-- Drag session tabs to reorder them within a project. You can run several sessions
-  with the same agent or mix agents and shells. Worktree sessions stay under their
-  parent project.
+- Drag session tabs to reorder them within a project. TabDesk numbers extra sessions
+  per runtime (`Codex ·2`) and shows conversation titles when available. Worktree
+  sessions stay under their parent project.
 - Use ▦ to pin up to six panels in the grid. The **× on a panel** removes it from
   the grid and leaves the session running. The **× on a session tab** ends the
-  session, including its tmux session.
+  session, including its tmux session. Exiting the agent or shell ends it too.
 - When a background session goes quiet or asks for input, its project moves up
   under the home row. Each session shows its own wait time. The project row
   shows the time since the most recent use or activity across its sessions.
-
-With tmux installed, quitting TabDesk leaves project sessions running. On the next
-launch, select a restored tab to reattach. Exiting the agent or shell ends that
-tmux session. You can still resume conversations the agent saved to disk.
 
 ## Agent runtimes
 
