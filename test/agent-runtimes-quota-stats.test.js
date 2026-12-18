@@ -1229,6 +1229,60 @@ describe('AgentRuntimes — Multi-runtime local usage statistics worker & cachin
     assert.equal(stats.byRuntime.opencode.msgs, 1);
     h.runtimes.dispose();
   });
+
+  it('reads opencode local usage from session_v2 and session_message when present, ignoring non-chat messages and stale v1 tables', async () => {
+    const todayTs = Date.parse('2026-12-14T12:00:00.000Z');
+    const h = createHarness({ startTime: todayTs });
+
+    createSqliteDb(
+      path.join(h.homeDir, '.local', 'share', 'opencode', 'opencode.db'),
+      `
+      CREATE TABLE session (
+        id TEXT PRIMARY KEY,
+        time_created INTEGER,
+        time_updated INTEGER,
+        tokens_input INTEGER,
+        tokens_output INTEGER
+      );
+      CREATE TABLE message (
+        id TEXT PRIMARY KEY,
+        session_id TEXT,
+        time_created INTEGER
+      );
+      INSERT INTO session VALUES ('stale-1', ${todayTs}, ${todayTs}, 999999, 0);
+      INSERT INTO message VALUES ('stale-m1', 'stale-1', ${todayTs});
+
+      CREATE TABLE session_v2 (
+        id TEXT PRIMARY KEY,
+        time_created INTEGER,
+        time_updated INTEGER,
+        tokens_input INTEGER,
+        tokens_output INTEGER,
+        tokens_reasoning INTEGER,
+        tokens_cache_read INTEGER,
+        tokens_cache_write INTEGER
+      );
+      CREATE TABLE session_message (
+        id TEXT PRIMARY KEY,
+        session_id TEXT,
+        type TEXT,
+        time_created INTEGER
+      );
+      INSERT INTO session_v2 VALUES ('v2-1', ${todayTs}, ${todayTs}, 400, 100, 0, 0, 0);
+      INSERT INTO session_message VALUES
+        ('m-usr', 'v2-1', 'user', ${todayTs}),
+        ('m-ast', 'v2-1', 'assistant', ${todayTs}),
+        ('m-idle', 'v2-1', 'idle', ${todayTs}),
+        ('m-mod', 'v2-1', 'model-switched', ${todayTs});
+      `,
+    );
+
+    const stats = await h.bridge.getStats();
+    assert.equal(stats.byRuntime.opencode.tokens, 500);
+    assert.equal(stats.byRuntime.opencode.sessions, 1);
+    assert.equal(stats.byRuntime.opencode.msgs, 2);
+    h.runtimes.dispose();
+  });
 });
 
 describe('AgentRuntimes — Usage Quota credit balance edge cases across runtimes', () => {

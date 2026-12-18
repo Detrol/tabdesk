@@ -139,6 +139,53 @@ async function discoverModels(ctx) {
   return ctx.choiceCache.set(cacheKey, choices, ctx.clock);
 }
 
+const OPENCODE_V2_SCHEMA = {
+  version: 2,
+  session: 'session_v2',
+  message: 'session_message',
+  part: 'session_part',
+};
+const OPENCODE_V1_SCHEMA = {
+  version: 1,
+  session: 'session',
+  message: 'message',
+  part: 'part',
+};
+
+function parseJsonValue(value) {
+  if (typeof value === 'string') {
+    try {
+      return JSON.parse(value);
+    } catch (_) {
+      return null;
+    }
+  }
+  return value && typeof value === 'object' ? value : null;
+}
+
+function opencodeDbPath(ctx) {
+  return path.join(dataDir(ctx), 'opencode.db');
+}
+
+function queryOpencode(ctx, sql) {
+  return kit.sqliteQuery(ctx, sql, opencodeDbPath(ctx), {
+    bin: 'opencode',
+    args: ['db', '--format', 'json', sql],
+    timeout: 15000,
+  });
+}
+
+async function resolveOpencodeSchema(ctx, dbFile = opencodeDbPath(ctx), useFallback = false) {
+  const sql =
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_v2' LIMIT 1;";
+  const rows = useFallback
+    ? await queryOpencode(ctx, sql)
+    : await kit.sqliteQuery(ctx, sql, dbFile);
+  return Array.isArray(rows) && rows.some((r) => r && r.name === 'session_v2')
+    ? OPENCODE_V2_SCHEMA
+    : OPENCODE_V1_SCHEMA;
+}
+
 async function collectOpencodeLocalUsage(ctx, fileCache) {
   const dbFile = path.join(dataDir(ctx), 'opencode.db');
   let st = null;
@@ -156,7 +203,8 @@ async function collectOpencodeLocalUsage(ctx, fileCache) {
     { mtimeMs: `${st.mtimeMs}|${walSig}`, size: st.size },
     async () => {
       const days = {};
-      const sessCols = await kit.sqliteQuery(ctx, 'PRAGMA table_info(session);', dbFile);
+      const schema = await resolveOpencodeSchema(ctx, dbFile);
+      const sessCols = await kit.sqliteQuery(ctx, `PRAGMA table_info(${schema.session});`, dbFile);
       if (!Array.isArray(sessCols) || sessCols.length === 0) return days;
       const colNames = new Set(sessCols.map((c) => c && c.name).filter(Boolean));
       const tokenCols = [
@@ -173,22 +221,26 @@ async function collectOpencodeLocalUsage(ctx, fileCache) {
 
       const sessions = await kit.sqliteQuery(
         ctx,
-        `SELECT ${selectCols.join(', ')} FROM session;`,
+        `SELECT ${selectCols.join(', ')} FROM ${schema.session};`,
         dbFile,
       );
       if (!Array.isArray(sessions) || sessions.length === 0) return days;
 
       // Check optional message table for exact message counts
-      const msgCols = await kit.sqliteQuery(ctx, 'PRAGMA table_info(message);', dbFile);
+      const msgCols = await kit.sqliteQuery(ctx, `PRAGMA table_info(${schema.message});`, dbFile);
       const msgColNames = new Set(
         Array.isArray(msgCols) ? msgCols.map((c) => c && c.name).filter(Boolean) : [],
       );
       let msgRows = null;
       if (msgColNames.has('id')) {
         const msgSelect = ['id', 'time_created'].filter((c) => msgColNames.has(c));
+        const typeFilter =
+          schema.version === 2 && msgColNames.has('type')
+            ? " WHERE type IN ('user', 'assistant')"
+            : '';
         msgRows = await kit.sqliteQuery(
           ctx,
-          `SELECT ${msgSelect.join(', ')} FROM message;`,
+          `SELECT ${msgSelect.join(', ')} FROM ${schema.message}${typeFilter};`,
           dbFile,
         );
       }
@@ -222,24 +274,13 @@ async function collectOpencodeLocalUsage(ctx, fileCache) {
   );
 }
 
-function opencodeDbPath(ctx) {
-  return path.join(dataDir(ctx), 'opencode.db');
-}
-
-function queryOpencode(ctx, sql) {
-  return kit.sqliteQuery(ctx, sql, opencodeDbPath(ctx), {
-    bin: 'opencode',
-    args: ['db', '--format', 'json', sql],
-    timeout: 15000,
-  });
-}
-
 async function listOpencodeSessions(ctx, cwd) {
   const spellings = kit.spellingsOf(cwd);
   if (!spellings.length) return [];
+  const schema = await resolveOpencodeSchema(ctx, opencodeDbPath(ctx), true);
   const dirs = spellings.map(kit.sqlString).join(', ');
   const sql =
-    'SELECT id, title, time_created, time_updated FROM session ' +
+    `SELECT id, title, time_created, time_updated FROM ${schema.session} ` +
     `WHERE directory IN (${dirs}) ` +
     'AND parent_id IS NULL ' +
     'AND time_archived IS NULL ' +
@@ -262,24 +303,63 @@ async function listOpencodeSessions(ctx, cwd) {
   return out;
 }
 
-async function opencodeSessionParts(ctx, spellings, sessionId) {
+async function opencodeSessionParts(ctx, spellings, sessionId, existingSchema = null) {
+  const schema = existingSchema || (await resolveOpencodeSchema(ctx, opencodeDbPath(ctx), true));
   const idSql = kit.sqlString(sessionId);
   const meta = await queryOpencode(
     ctx,
-    `SELECT directory FROM session WHERE id = ${idSql} LIMIT 1`,
+    `SELECT directory FROM ${schema.session} WHERE id = ${idSql} LIMIT 1`,
   );
   if (!meta || !meta.length) return null;
   const directory = meta[0].directory;
   if (directory && spellings.length && !spellings.includes(directory)) return null;
 
+  if (schema.version === 2) {
+    return queryOpencode(
+      ctx,
+      'SELECT m.id AS message_id, m.type AS message_type, m.data AS message, p.data AS part ' +
+        `FROM ${schema.message} m ` +
+        `LEFT JOIN ${schema.part} p ON p.message_id = m.id ` +
+        `WHERE m.session_id = ${idSql} ` +
+        "AND m.type IN ('user', 'assistant') " +
+        'ORDER BY m.seq ASC, m.time_created ASC, p.ordinal ASC',
+    );
+  }
+
   return queryOpencode(
     ctx,
     'SELECT m.data AS message, p.data AS part ' +
-      'FROM message m ' +
-      'JOIN part p ON p.message_id = m.id ' +
+      `FROM ${schema.message} m ` +
+      `JOIN ${schema.part} p ON p.message_id = m.id ` +
       `WHERE m.session_id = ${idSql} ` +
       'ORDER BY m.time_created ASC, p.time_created ASC, p.id ASC',
   );
+}
+
+function appendV2UserRow(out, row, message, part, lastUserKey) {
+  const key = `${row.message_id || (message && message.id)}|user`;
+  const msgText = typeof (message && message.text) === 'string' ? message.text.trim() : '';
+  if (key !== lastUserKey) {
+    if (msgText) {
+      out.push(`\n› ${msgText}\n`);
+      return key;
+    }
+    if (part && part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
+      out.push(`\n› ${part.text.trim()}\n`);
+      return key;
+    }
+    return lastUserKey;
+  }
+  if (
+    !msgText &&
+    part &&
+    part.type === 'text' &&
+    typeof part.text === 'string' &&
+    part.text.trim()
+  ) {
+    out.push(part.text.trim());
+  }
+  return lastUserKey;
 }
 
 async function readOpencodeTranscript(ctx, { cwd, sessionId }) {
@@ -292,15 +372,14 @@ async function readOpencodeTranscript(ctx, { cwd, sessionId }) {
   const out = [];
   let lastUserKey = null;
   for (const row of rows) {
-    let message;
-    let part;
-    try {
-      message = typeof row.message === 'string' ? JSON.parse(row.message) : row.message;
-      part = typeof row.part === 'string' ? JSON.parse(row.part) : row.part;
-    } catch (_) {
+    const message = parseJsonValue(row.message);
+    const part = parseJsonValue(row.part);
+
+    if (row.message_type === 'user') {
+      lastUserKey = appendV2UserRow(out, row, message, part, lastUserKey);
       continue;
     }
-    if (!part || typeof part !== 'object') continue;
+    if (!part) continue;
 
     if (part.type === 'tool') {
       const name = part.tool || part.name || 'tool';
@@ -311,9 +390,9 @@ async function readOpencodeTranscript(ctx, { cwd, sessionId }) {
     const body = part.text.trim();
     if (!body) continue;
 
-    const role = message && message.role === 'user' ? 'user' : 'assistant';
-    if (role === 'user') {
-      const key = `${message && message.id}|user`;
+    const isV1User = row.message_type === undefined && message && message.role === 'user';
+    if (isV1User) {
+      const key = `${message.id}|user`;
       if (key !== lastUserKey) {
         out.push(`\n› ${body}\n`);
         lastUserKey = key;
@@ -330,6 +409,7 @@ async function readOpencodeTranscript(ctx, { cwd, sessionId }) {
 async function extractOpencodeFileLinks(ctx, { cwd, projectPath, sessionId }) {
   const spellings = sessionsKit.dirSpellings(cwd, projectPath);
   if (!spellings.length) return [];
+  const schema = await resolveOpencodeSchema(ctx, opencodeDbPath(ctx), true);
 
   const sessionIds = [];
   if (sessionId) {
@@ -338,7 +418,7 @@ async function extractOpencodeFileLinks(ctx, { cwd, projectPath, sessionId }) {
     const dirs = spellings.map(kit.sqlString).join(', ');
     const rows = await queryOpencode(
       ctx,
-      'SELECT id FROM session ' +
+      `SELECT id FROM ${schema.session} ` +
         `WHERE directory IN (${dirs}) ` +
         'AND parent_id IS NULL AND time_archived IS NULL ' +
         'ORDER BY time_updated DESC LIMIT 2',
@@ -351,18 +431,13 @@ async function extractOpencodeFileLinks(ctx, { cwd, projectPath, sessionId }) {
 
   const maps = [];
   for (const id of sessionIds) {
-    const rows = await opencodeSessionParts(ctx, spellings, id);
+    const rows = await opencodeSessionParts(ctx, spellings, id, schema);
     if (!rows || !rows.length) continue;
     const map = new Map();
     for (const row of rows) {
-      let message;
-      let part;
-      try {
-        message = typeof row.message === 'string' ? JSON.parse(row.message) : row.message;
-        part = typeof row.part === 'string' ? JSON.parse(row.part) : row.part;
-      } catch (_) {
-        continue;
-      }
+      if (row.message_type === 'user') continue;
+      const message = parseJsonValue(row.message);
+      const part = parseJsonValue(row.part);
       if (!part || part.type !== 'text' || typeof part.text !== 'string') continue;
       if (message && message.role === 'user') continue;
       sessionsKit.extractMarkdownFileLinks(part.text, map);

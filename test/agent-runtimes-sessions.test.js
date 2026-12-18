@@ -901,6 +901,158 @@ describe('AgentRuntimes sessions — opencode SQLite store, transcript, and link
 
     h.runtimes.dispose();
   });
+
+  it('prefers opencode v2 schema tables (session_v2, session_message, session_part) over stale legacy v1 tables', async () => {
+    const xdgData = makeTempDir('tabdesk-oc-v2-data-');
+    const h = createHarness({ env: { XDG_DATA_HOME: xdgData } });
+
+    const phys = path.join(h.root, 'real-oc-v2');
+    const link = path.join(h.root, 'link-oc-v2');
+    fs.mkdirSync(phys, { recursive: true });
+    fs.symlinkSync(phys, link);
+    const realPhys = fs.realpathSync(phys);
+
+    const dbFile = path.join(xdgData, 'opencode', 'opencode.db');
+    runSqlite(
+      dbFile,
+      `
+      CREATE TABLE session (
+        id TEXT PRIMARY KEY,
+        parent_id TEXT,
+        directory TEXT NOT NULL,
+        title TEXT NOT NULL,
+        time_created INTEGER NOT NULL,
+        time_updated INTEGER NOT NULL,
+        time_archived INTEGER
+      );
+      CREATE TABLE message (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        time_created INTEGER NOT NULL,
+        data TEXT NOT NULL
+      );
+      CREATE TABLE part (
+        id TEXT PRIMARY KEY,
+        message_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        time_created INTEGER NOT NULL,
+        data TEXT NOT NULL
+      );
+      INSERT INTO session VALUES
+        ('ses_stale', NULL, '${realPhys}', 'Stale v1 title', 500000, 600000, NULL);
+
+      CREATE TABLE session_v2 (
+        id TEXT PRIMARY KEY,
+        parent_id TEXT,
+        directory TEXT NOT NULL,
+        title TEXT,
+        time_created INTEGER NOT NULL,
+        time_updated INTEGER NOT NULL,
+        time_archived INTEGER
+      );
+      CREATE TABLE session_message (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        time_created INTEGER NOT NULL,
+        time_updated INTEGER NOT NULL,
+        data TEXT NOT NULL
+      );
+      CREATE TABLE session_part (
+        message_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        ordinal INTEGER NOT NULL,
+        type TEXT NOT NULL,
+        time_created INTEGER NOT NULL,
+        time_updated INTEGER NOT NULL,
+        data TEXT NOT NULL
+      );
+      INSERT INTO session_v2 VALUES
+        ('ses_v2_1', NULL, '${realPhys}', 'Spec 33 implementation', 2000000, 3500000, NULL),
+        ('ses_v2_untitled', NULL, '${realPhys}', NULL, 1500000, 1600000, NULL),
+        ('ses_v2_child', 'ses_v2_1', '${realPhys}', 'Subagent', 2100000, 3600000, NULL),
+        ('ses_v2_arch', NULL, '${realPhys}', 'Archived', 2200000, 3700000, 3800000),
+        ('ses_v2_other', NULL, '/other/dir', 'Other proj', 2300000, 3900000, NULL);
+      INSERT INTO session_message VALUES
+        ('m_sys', 'ses_v2_1', 'system', 1, 2000001, 2000001, '{"text":"ignored system"}'),
+        ('m_usr', 'ses_v2_1', 'user', 2, 2000002, 2000002, '{"text":"Inspect [user](user.md)"}'),
+        ('m_ast', 'ses_v2_1', 'assistant', 3, 2000003, 2000003, '{"agent":"build"}'),
+        ('m_idle', 'ses_v2_1', 'idle', 4, 2000004, 2000004, '{"outcome":"succeeded"}');
+      INSERT INTO session_part VALUES
+        ('m_ast', 'ses_v2_1', 0, 'reasoning', 2000003, 2000003, '{"type":"reasoning","text":"hidden reasoning"}'),
+        ('m_ast', 'ses_v2_1', 1, 'tool', 2000003, 2000003, '{"type":"tool","name":"shell"}'),
+        ('m_ast', 'ses_v2_1', 2, 'text', 2000003, 2000003, '{"type":"text","text":"See [Guide](docs/guide.md:12)"}');
+      `,
+    );
+
+    const listed = await h.bridge.listSessions({ cwd: link, runtimeIds: ['opencode'] });
+    assert.deepEqual(
+      listed.map((r) => ({ runtimeId: r.runtimeId, id: r.id, title: r.title })),
+      [
+        { runtimeId: 'opencode', id: 'ses_v2_1', title: 'Spec 33 implementation' },
+        { runtimeId: 'opencode', id: 'ses_v2_untitled', title: null },
+      ],
+    );
+
+    const rec = await h.runtimes.reconcileSessions({
+      runtimeId: 'opencode',
+      cwd: link,
+      sessions: [{ id: 't1', session: 'td-opencode-p', bornAt: 1999000 }],
+      claimedIds: [],
+    });
+    assert.equal(rec.ok, true);
+    assert.equal(rec.matches.length, 1);
+    assert.equal(rec.matches[0].agentSession, 'ses_v2_1');
+    assert.equal(rec.matches[0].title, 'Spec 33 implementation');
+
+    const text = await h.runtimes.readTranscript({
+      runtimeId: 'opencode',
+      cwd: link,
+      sessionId: 'ses_v2_1',
+    });
+    assert.ok(text && text.includes('› Inspect [user](user.md)'));
+    assert.ok(text.includes('[shell]'));
+    assert.ok(text.includes('See [Guide](docs/guide.md:12)'));
+    assert.equal(text.includes('hidden reasoning'), false);
+    assert.equal(text.includes('ignored system'), false);
+
+    assert.equal(
+      await h.runtimes.readTranscript({
+        runtimeId: 'opencode',
+        cwd: '/other/dir',
+        sessionId: 'ses_v2_1',
+      }),
+      null,
+    );
+
+    const links = await h.runtimes.extractTranscriptLinks({
+      runtimeId: 'opencode',
+      cwd: link,
+      projectPath: link,
+      sessionId: 'ses_v2_1',
+    });
+    assert.deepEqual(links, [
+      {
+        label: 'Guide',
+        path: 'docs/guide.md',
+        uri: null,
+        line: 12,
+        column: null,
+        endLine: null,
+      },
+    ]);
+
+    const unbound = await h.runtimes.extractTranscriptLinks({
+      runtimeId: 'opencode',
+      cwd: link,
+      projectPath: link,
+    });
+    assert.equal(unbound.length, 1);
+    assert.equal(unbound[0].label, 'Guide');
+
+    h.runtimes.dispose();
+  });
 });
 
 describe('AgentRuntimes sessions — Kimi Code store, wire.jsonl transcript, and links', () => {
