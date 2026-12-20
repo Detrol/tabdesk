@@ -42,6 +42,7 @@ const syncPull = require('./sync/pullwatch');
 const syncKeys = require('./sync/keys');
 const syncInvite = require('./sync/invite');
 const tabOrder = require('./renderer/tab-order');
+const { buildUpdateSummary } = require('./renderer/update-chip');
 const { createProjectFiles } = require('./project-files');
 const { createTerminalLinks } = require('./terminal-links');
 const {
@@ -415,9 +416,14 @@ function registerRuntimeBridgeIpc() {
   );
   ipcMain.handle('runtimes:quota', (_event, runtimeId) => runtimeBridge.getQuota(runtimeId));
   ipcMain.handle('runtimes:stats', () => runtimeBridge.getStats());
+  ipcMain.handle('runtimes:updates-state', () => runtimeBridge.getUpdateState());
+  ipcMain.handle('runtimes:updates-check', () => checkRuntimeUpdates());
 
   const offChanged = runtimeBridge.onChanged((event) => {
     broadcast('runtimes:changed', { ...(event || {}), snapshot: runtimeBridge.bootSnapshot() });
+    if (event && event.type === 'updates' && !event.updates.checking) {
+      broadcastUpdateSummary();
+    }
   });
   app.on('will-quit', offChanged);
 }
@@ -1048,12 +1054,11 @@ function openUpdateWindow(parent) {
   const win = new BrowserWindow({
     parent,
     modal: false, // unlike the picker: an update can download while you work
-    width: 560,
-    // Snug for the resting state; the progress bar, status line and dpkg output
-    // all appear inside this, pushing the pinned footer down as they arrive.
-    height: 360,
-    minWidth: 460,
-    minHeight: 320,
+    width: 620,
+    // Holds TabDesk's update flow on top and installed Agent Runtimes below.
+    height: 580,
+    minWidth: 500,
+    minHeight: 420,
     show: false,
     minimizable: false,
     maximizable: false,
@@ -1077,16 +1082,32 @@ function openUpdateWindow(parent) {
   return win;
 }
 
-// Ask apt what's published, remember it, and let the main window know.
-async function checkForUpdate(win, options) {
+function broadcastUpdateSummary() {
+  const summary = buildUpdateSummary(updateState, runtimeBridge.getUpdateState());
+  broadcast('update:available', summary);
+  return summary;
+}
+
+// Check TabDesk's release tags, remember the result, and broadcast the
+// combined TabDesk + Agent Runtime summary to all open windows.
+async function checkForUpdate(_win, options) {
   try {
     updateState = await updater.check(options);
   } catch (err) {
     log.warn('update check failed', { error: err });
     return { ok: false, error: String(err.message || err) };
   }
-  if (win && !win.isDestroyed()) win.webContents.send('update:available', updateState);
+  broadcastUpdateSummary();
   return { ok: true, state: updateState };
+}
+
+async function checkRuntimeUpdates() {
+  try {
+    return await runtimeBridge.checkUpdates();
+  } catch (err) {
+    log.warn('runtime update check failed', { error: err });
+    return runtimeBridge.getUpdateState();
+  }
 }
 
 // ---- Theme + language plumbing --------------------------------------------
@@ -2532,8 +2553,12 @@ app.whenReady().then(async () => {
   );
 
   // First check once the window has settled, then on a slow timer.
-  const firstCheck = setTimeout(() => checkForUpdate(win), 8000);
-  const recheck = setInterval(() => checkForUpdate(win), updater.CHECK_INTERVAL_MS);
+  const runScheduledUpdateChecks = () => {
+    checkForUpdate(win);
+    checkRuntimeUpdates();
+  };
+  const firstCheck = setTimeout(runScheduledUpdateChecks, 8000);
+  const recheck = setInterval(runScheduledUpdateChecks, updater.CHECK_INTERVAL_MS);
   app.on('will-quit', () => {
     clearTimeout(firstCheck);
     clearInterval(recheck);

@@ -1,14 +1,27 @@
-// Preload for the update window.
+// Preload for the unified Updates window.
 //
-// Narrow like the picker's and the sync window's: this window may read what the
-// last check found, start a download, watch its progress and ask for the
-// install. The download and the privileged install both run in main — the
-// renderer never sees a file path it could act on beyond displaying it.
+// Narrow like the picker's and the sync window's: exposes serializable
+// RuntimeBridge update checks alongside TabDesk's own update IPC. The
+// renderer never supplies shell commands or file paths for main to execute.
 
 const { contextBridge, ipcRenderer } = require('electron');
 
 let boot = { theme: null, i18n: null, settings: {} };
-try { boot = ipcRenderer.sendSync('app:boot') || boot; } catch (_) { /* main not ready */ }
+try {
+  boot = ipcRenderer.sendSync('app:boot') || boot;
+} catch (_) {
+  /* main not ready */
+}
+
+contextBridge.exposeInMainWorld('runtimes', {
+  getUpdateState: () => ipcRenderer.invoke('runtimes:updates-state'),
+  checkUpdates: () => ipcRenderer.invoke('runtimes:updates-check'),
+  onChanged: (cb) => {
+    const listener = (_event, data) => cb(data);
+    ipcRenderer.on('runtimes:changed', listener);
+    return () => ipcRenderer.removeListener('runtimes:changed', listener);
+  },
+});
 
 contextBridge.exposeInMainWorld('api', {
   boot,
@@ -24,16 +37,21 @@ contextBridge.exposeInMainWorld('api', {
     return () => ipcRenderer.removeListener('i18n:changed', listener);
   },
 
-  // The last check's result, or null before the first one has landed.
+  // The last TabDesk update check result, or null before the first check lands.
   getUpdateState: () => ipcRenderer.invoke('update:state'),
-  // refresh:true runs `apt-get update` first — a password prompt, so only ever
-  // for an explicit "check again", never the background timer.
+  // Fetches release tags and re-checks the current checkout.
   checkForUpdate: (refresh) => ipcRenderer.invoke('update:check', { refresh: Boolean(refresh) }),
-  // Downloads, verifies and installs; resolves with what happened.
+  // Fast-forwards to the release tag and runs npm install when deps changed.
   runUpdate: () => ipcRenderer.invoke('update:run'),
-  // Hands the fallback command to a fresh TabDesk terminal tab.
-  openInTerminal: (command) => ipcRenderer.invoke('update:terminal', command),
+  // Requests the main-validated update-install task in a TabDesk terminal tab.
+  openInTerminal: () => ipcRenderer.invoke('update:terminal'),
   restartApp: () => ipcRenderer.invoke('update:restart'),
+
+  onUpdateAvailable: (cb) => {
+    const listener = (_event, data) => cb(data);
+    ipcRenderer.on('update:available', listener);
+    return () => ipcRenderer.removeListener('update:available', listener);
+  },
 
   onProgress: (cb) => {
     const listener = (_event, data) => cb(data);

@@ -140,6 +140,8 @@ function capabilitiesOf(def) {
     pluginTrust: Boolean(
       def.extensions && def.extensions.plugins && def.extensions.plugins.requiresTrust,
     ),
+    updates: Boolean(def.updates),
+    updateCheck: Boolean(def.updates && def.updates.check),
     nativeSelection: Boolean(def.tui && def.tui.nativeSelection),
     dedupeRedraws: Boolean(def.tui && def.tui.dedupeRedraws),
   };
@@ -273,6 +275,208 @@ function emptyStatsPayload() {
     peakDay: 0,
     peakWeek: 0,
     byRuntime: {},
+  };
+}
+
+function createUpdateTracker({ ctx, clock, installedDefinitions, emit }) {
+  let checking = false;
+  let checkedAt = null;
+  let inFlight = null;
+  const itemsById = new Map();
+
+  function buildSnapshot() {
+    const installed = installedDefinitions();
+    const items = installed.map((def) => {
+      const existing = itemsById.get(def.id);
+      if (existing) return { ...existing };
+      const checkable = Boolean(def.updates && def.updates.check);
+      return {
+        id: def.id,
+        label: def.label,
+        installed: true,
+        installedVersion: null,
+        latestVersion: null,
+        checkable,
+        available: false,
+        status: checking ? 'checking' : checkable ? 'idle' : 'uncheckable',
+        error: null,
+        installer: null,
+        checkedAt: null,
+      };
+    });
+    return {
+      checkedAt,
+      checking,
+      availableCount: items.filter((item) => item.checkable && item.available).length,
+      items,
+    };
+  }
+
+  async function readInstalledVersion(def) {
+    const spec = def.updates;
+    const args = (spec && Array.isArray(spec.versionArgs) && spec.versionArgs) || ['--version'];
+    try {
+      const res = await ctx.execCli(def.bin, args, { timeout: 10000 });
+      if (!res || !res.ok) {
+        return {
+          version: null,
+          error: (res && (res.stderr || (res.error && res.error.message))) || null,
+        };
+      }
+      const combined = [res.stdout, res.stderr].filter(Boolean).join('\n');
+      const version = kit.normalizeVersion(combined);
+      return { version, error: version ? null : 'Could not parse installed version' };
+    } catch (err) {
+      return { version: null, error: String((err && err.message) || err) };
+    }
+  }
+
+  async function checkSingle(def, checkedAtIso) {
+    const spec = def.updates || {};
+    const checkable = typeof spec.check === 'function';
+    const prev = itemsById.get(def.id) || null;
+    const installer = typeof spec.detectInstaller === 'function' ? spec.detectInstaller(ctx) : null;
+    const verRes = await readInstalledVersion(def);
+    let installedVersion = verRes.version || (prev ? prev.installedVersion : null);
+
+    if (!checkable) {
+      return {
+        id: def.id,
+        label: def.label,
+        installed: true,
+        installedVersion,
+        latestVersion: null,
+        checkable: false,
+        available: false,
+        status: 'uncheckable',
+        error: null,
+        installer,
+        checkedAt: checkedAtIso,
+      };
+    }
+
+    let checkRes;
+    try {
+      checkRes = await spec.check(ctx);
+    } catch (err) {
+      checkRes = { ok: false, error: String((err && err.message) || err) };
+    }
+
+    if (!checkRes || !checkRes.ok) {
+      return {
+        id: def.id,
+        label: def.label,
+        installed: true,
+        installedVersion,
+        latestVersion: null,
+        checkable: true,
+        available: false,
+        status: 'error',
+        error: String((checkRes && checkRes.error) || 'Update check failed').trim(),
+        installer,
+        checkedAt: checkedAtIso,
+      };
+    }
+
+    if (!installedVersion && checkRes.current) installedVersion = checkRes.current;
+    const latestVersion = checkRes.latest || null;
+    if (!installedVersion && typeof checkRes.available !== 'boolean') {
+      return {
+        id: def.id,
+        label: def.label,
+        installed: true,
+        installedVersion: null,
+        latestVersion,
+        checkable: true,
+        available: false,
+        status: 'error',
+        error: String(verRes.error || 'Could not determine installed version').trim(),
+        installer,
+        checkedAt: checkedAtIso,
+      };
+    }
+
+    const available =
+      typeof checkRes.available === 'boolean'
+        ? checkRes.available
+        : Boolean(
+            installedVersion && latestVersion && kit.isNewer(latestVersion, installedVersion),
+          );
+
+    return {
+      id: def.id,
+      label: def.label,
+      installed: true,
+      installedVersion,
+      latestVersion,
+      checkable: true,
+      available,
+      status: available ? 'available' : 'current',
+      error: null,
+      installer,
+      checkedAt: checkedAtIso,
+    };
+  }
+
+  function checkUpdates() {
+    if (inFlight) return inFlight;
+    checking = true;
+    emit({ type: 'updates', updates: buildSnapshot() });
+
+    const run = async () => {
+      try {
+        const checkedAtIso = new Date(kit.nowOf(clock)).toISOString();
+        const installed = installedDefinitions();
+        const settled = await Promise.allSettled(
+          installed.map((def) => checkSingle(def, checkedAtIso)),
+        );
+        const presentIds = new Set(installed.map((d) => d.id));
+        for (const id of [...itemsById.keys()]) {
+          if (!presentIds.has(id)) itemsById.delete(id);
+        }
+        for (let i = 0; i < settled.length; i++) {
+          const def = installed[i];
+          const outcome = settled[i];
+          if (outcome.status === 'fulfilled') {
+            itemsById.set(def.id, outcome.value);
+          } else {
+            const prev = itemsById.get(def.id) || null;
+            itemsById.set(def.id, {
+              id: def.id,
+              label: def.label,
+              installed: true,
+              installedVersion: prev ? prev.installedVersion : null,
+              latestVersion: null,
+              checkable: Boolean(def.updates && def.updates.check),
+              available: false,
+              status: 'error',
+              error: String((outcome.reason && outcome.reason.message) || outcome.reason),
+              installer: null,
+              checkedAt: checkedAtIso,
+            });
+          }
+        }
+        checkedAt = checkedAtIso;
+        checking = false;
+        const snapshot = buildSnapshot();
+        emit({ type: 'updates', updates: snapshot });
+        return snapshot;
+      } finally {
+        const wasChecking = checking;
+        checking = false;
+        inFlight = null;
+        if (wasChecking) emit({ type: 'updates', updates: buildSnapshot() });
+      }
+    };
+
+    inFlight = run();
+    return inFlight;
+  }
+
+  return {
+    getState: buildSnapshot,
+    checkUpdates,
+    clear: () => itemsById.clear(),
   };
 }
 
@@ -1376,6 +1580,13 @@ function createAgentRuntimes(options = {}) {
     };
   }
 
+  const updateTracker = createUpdateTracker({
+    ctx,
+    clock,
+    installedDefinitions,
+    emit,
+  });
+
   function rendererBridge() {
     return {
       bootSnapshot,
@@ -1387,6 +1598,8 @@ function createAgentRuntimes(options = {}) {
       reconcileSessions,
       getQuota,
       getStats,
+      getUpdateState: updateTracker.getState,
+      checkUpdates: updateTracker.checkUpdates,
       onChanged(listener) {
         listeners.add(listener);
         reconcileConfigWatchers();
@@ -1401,6 +1614,7 @@ function createAgentRuntimes(options = {}) {
     listeners.clear();
     choiceCache.clear();
     quotaCache.clear();
+    updateTracker.clear();
   }
 
   return {
@@ -1418,6 +1632,8 @@ function createAgentRuntimes(options = {}) {
     extractTranscriptLinks,
     getQuota,
     getStats,
+    getUpdateState: updateTracker.getState,
+    checkUpdates: updateTracker.checkUpdates,
     portable,
     extensionContext,
     onPath: (bin) => kit.onPath(bin, env.PATH),

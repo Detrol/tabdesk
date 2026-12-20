@@ -23,6 +23,8 @@ contextBridge.exposeInMainWorld('runtimes', {
   reconcileSessions: (args) => ipcRenderer.invoke('runtimes:reconcile-sessions', args),
   getQuota: (runtimeId) => ipcRenderer.invoke('runtimes:quota', runtimeId),
   getStats: () => ipcRenderer.invoke('runtimes:stats'),
+  getUpdateState: () => ipcRenderer.invoke('runtimes:updates-state'),
+  checkUpdates: () => ipcRenderer.invoke('runtimes:updates-check'),
   onChanged: (cb) => {
     const listener = (_event, data) => cb(data);
     ipcRenderer.on('runtimes:changed', listener);

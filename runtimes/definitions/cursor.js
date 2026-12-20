@@ -8,4 +8,7 @@ module.exports = {
   instructions: { project: 'AGENTS.md', global: '.cursor/AGENTS.md' },
   syncProtected: ['AGENTS.md', '.cursor', '.cursorrules'],
   tui: { nativeSelection: false, dedupeRedraws: false },
+  updates: {
+    versionArgs: ['--version'],
+  },
 };

@@ -536,6 +536,42 @@ function droidPluginState(helpers, scope, selector, record, user, projectSetting
   return { enabled: helpers.stateFor(record) ?? true, toggle: true };
 }
 
+const DROID_UP_TO_DATE_RE =
+  /\b(?:already on (?:the )?latest|up[- ]to[- ]date|no update available)\b/i;
+const DROID_UPDATE_AVAIL_RE = /\b(?:update available|new version available|newer version)\b/i;
+const DROID_ARROW_VER_RE = /->\s*v?(\d+\.\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]+)?)/;
+
+function parseDroidCheckOutput(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return null;
+  if (DROID_UP_TO_DATE_RE.test(clean)) {
+    return { ok: true, latest: kit.normalizeVersion(clean), available: false };
+  }
+  if (DROID_UPDATE_AVAIL_RE.test(clean)) {
+    const arrow = DROID_ARROW_VER_RE.exec(clean);
+    const latest = arrow ? arrow[1] : kit.normalizeVersion(clean);
+    return { ok: true, latest, available: true };
+  }
+  return null;
+}
+
+async function checkDroidUpdate(ctx) {
+  const res = await ctx.execCli('droid', ['update', '--check'], { timeout: 15000 });
+  const combined = [res && res.stdout, res && res.stderr].filter(Boolean).join('\n').trim();
+  const parsed = parseDroidCheckOutput(combined);
+  if (parsed) return parsed;
+  if (!res || !res.ok) {
+    const detail = (
+      (res && (res.stderr || res.stdout || (res.error && res.error.message))) ||
+      ''
+    ).trim();
+    return { ok: false, error: detail || 'droid update check failed' };
+  }
+  const latest = kit.normalizeVersion(combined);
+  if (!latest) return { ok: false, error: 'Could not parse droid update check output' };
+  return { ok: true, latest };
+}
+
 module.exports = {
   id: 'droid',
   label: 'Droid',
@@ -555,6 +591,10 @@ module.exports = {
   tui: {
     nativeSelection: true,
     dedupeRedraws: false,
+  },
+  updates: {
+    versionArgs: ['--version'],
+    check: checkDroidUpdate,
   },
   sessions: {
     list: listDroidSessions,
