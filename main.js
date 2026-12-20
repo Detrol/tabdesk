@@ -59,6 +59,7 @@ const {
   createShutdownLifecycle,
   createWindowLeaveGuard,
   findDisappearedSessions,
+  resolveInternalTerminalTask,
   rollbackRootTransition,
 } = require('./main-lifecycle');
 
@@ -259,20 +260,12 @@ function normalizeRuntimeInput(raw) {
 
 function resolveTerminalLaunch(intent = {}) {
   const pathEnv = process.env.PATH || '';
-  if (intent.internalTask === 'update-install') {
-    return {
-      ok: true,
-      isInternal: true,
-      runtimeId: null,
-      command: updater.installCommand(),
-      env: { PATH: pathEnv },
-      session: null,
-      sessionPrefix: null,
-    };
-  }
-  if (intent.internalTask) {
-    return { ok: false, error: 'unknown internal task' };
-  }
+  const internalLaunch = resolveInternalTerminalTask(intent, {
+    pathEnv,
+    updateInstallCommand: () => updater.installCommand(),
+    resolveRuntimeUpgrade: (runtimeId) => runtimes.resolveUpgradeTerminalCommand(runtimeId),
+  });
+  if (internalLaunch) return internalLaunch;
   if (!intent.cwd) {
     return {
       ok: true,
@@ -2596,6 +2589,35 @@ app.whenReady().then(async () => {
       win.webContents.send('update:open-terminal', { task: 'update-install' });
       win.focus();
     }
+    return { ok: true };
+  });
+
+  // Fallback for failed or unrecognized-installer Agent Runtime updates:
+  // accepts only runtimeId, validates against installed runtime definitions,
+  // and never accepts shell command strings from the renderer.
+  ipcMain.handle('update:runtime-terminal', (_event, payload) => {
+    const runtimeId =
+      typeof payload === 'string'
+        ? payload
+        : payload && typeof payload.runtimeId === 'string'
+          ? payload.runtimeId
+          : '';
+    const task = resolveInternalTerminalTask(
+      { internalTask: 'runtime-update', runtimeId },
+      {
+        pathEnv: process.env.PATH || '',
+        updateInstallCommand: () => updater.installCommand(),
+        resolveRuntimeUpgrade: (id) => runtimes.resolveUpgradeTerminalCommand(id),
+      },
+    );
+    if (!task || !task.ok) {
+      return { ok: false, error: (task && task.error) || 'runtime-update-unavailable' };
+    }
+    if (win.isDestroyed()) {
+      return { ok: false, error: 'window-unavailable' };
+    }
+    win.webContents.send('update:open-terminal', { task: 'runtime-update', runtimeId });
+    win.focus();
     return { ok: true };
   });
 

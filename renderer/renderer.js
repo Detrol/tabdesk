@@ -1030,7 +1030,16 @@ strip.addEventListener('drop', (e) => {
 // `projectCwd` is the rail row this session belongs under: its own directory
 // for a project session, the parent project for a worktree, the project you
 // were in for a loose terminal.
-function buildTab({ name, cwd, projectCwd, options, runtimeId, internalTask, resume }) {
+function buildTab({
+  name,
+  cwd,
+  projectCwd,
+  options,
+  runtimeId,
+  internalTask,
+  internalRuntimeId,
+  resume,
+}) {
   const id = `t${++seq}`;
   const tabEl = document.createElement('div');
   tabEl.className = 'stab';
@@ -1120,6 +1129,12 @@ function buildTab({ name, cwd, projectCwd, options, runtimeId, internalTask, res
     options: null,
     runningOptions: null,
     internalTask: internalTask || null,
+    internalRuntimeId:
+      internalTask === 'runtime-update' &&
+      typeof internalRuntimeId === 'string' &&
+      internalRuntimeId
+        ? internalRuntimeId
+        : null,
     resume: resume || null,
     tabEl,
     materialized: false,
@@ -1390,7 +1405,7 @@ function materialize(t) {
         id,
         cwd: t.cwd || null,
         projectPath: t.projectCwd || t.cwd || null,
-        runtimeId: t.internalTask ? null : runningRuntimeId,
+        runtimeId: t.internalTask ? t.internalRuntimeId || null : runningRuntimeId,
         session: t.session || null,
         name: t.name,
         resume: t.resume || null,
@@ -1483,7 +1498,7 @@ function materialize(t) {
       rows: term.rows,
       cwd: t.cwd || null,
       projectPath: t.projectCwd || t.cwd || null,
-      runtimeId: t.internalTask ? null : runningRuntimeId,
+      runtimeId: t.internalTask ? t.internalRuntimeId || null : runningRuntimeId,
       session: t.session || null,
       name: t.name,
       resume: t.resume || null,
@@ -2365,16 +2380,24 @@ window.api.onUpdateAvailable((state) => {
   }
 });
 
-// The update window's fast-forward was blocked by local work, so main asks for
-// a real terminal bound to the main-validated update-install task.
-window.api.onUpdateTerminal(({ task } = {}) => {
+// The update window's fast-forward was blocked by local work, or a runtime
+// update needs a real terminal bound to a main-validated internal task.
+window.api.onUpdateTerminal(({ task, runtimeId } = {}) => {
+  const internalTask = task || 'update-install';
+  const targetRuntimeId =
+    internalTask === 'runtime-update' && typeof runtimeId === 'string' && runtimeId
+      ? runtimeId
+      : null;
   setActive(
     buildTab({
-      name: window.t('update.tabName'),
+      name: targetRuntimeId
+        ? window.t('update.runtimes.tabName', { runtime: runtimeLabel(targetRuntimeId) })
+        : window.t('update.tabName'),
       cwd: null,
       projectCwd: activeCwd,
       runtimeId: null,
-      internalTask: task || 'update-install',
+      internalTask,
+      internalRuntimeId: targetRuntimeId,
     }),
   );
 });

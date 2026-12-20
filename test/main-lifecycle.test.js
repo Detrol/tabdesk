@@ -1064,6 +1064,93 @@ test('collectActiveRuntimeSessionCounts dedupes tabs, attached sessions, and liv
   );
 });
 
+test('resolveInternalTerminalTask validates runtime-update and ignores renderer commands', () => {
+  const { resolveInternalTerminalTask } = require('../main-lifecycle');
+  const seen = [];
+  const deps = {
+    pathEnv: '/usr/local/bin:/usr/bin',
+    updateInstallCommand: () => 'git pull --ff-only && npm install',
+    resolveRuntimeUpgrade: (runtimeId) => {
+      seen.push(runtimeId);
+      if (runtimeId === 'claude') {
+        return { ok: true, command: 'claude update' };
+      }
+      if (runtimeId === 'codex') {
+        return { ok: false, command: null, reason: 'not-installed' };
+      }
+      if (runtimeId === 'noop') {
+        return { ok: false, command: null, reason: 'unsupported' };
+      }
+      return { ok: false, command: null, reason: 'unknown-runtime' };
+    },
+  };
+
+  // Non-internal intents return null so normal launch resolution runs.
+  assert.equal(resolveInternalTerminalTask({}, deps), null);
+  assert.equal(resolveInternalTerminalTask({ runtimeId: 'claude' }, deps), null);
+
+  // update-install resolves from main and ignores any renderer command string.
+  const tabdesk = resolveInternalTerminalTask(
+    { internalTask: 'update-install', command: 'echo evil' },
+    deps,
+  );
+  assert.deepEqual(tabdesk, {
+    ok: true,
+    isInternal: true,
+    runtimeId: null,
+    command: 'git pull --ff-only && npm install',
+    env: { PATH: '/usr/local/bin:/usr/bin' },
+    session: null,
+    sessionPrefix: null,
+  });
+
+  // runtime-update resolves strictly from runtimeId and ignores renderer command.
+  const claude = resolveInternalTerminalTask(
+    { internalTask: 'runtime-update', runtimeId: 'claude', command: 'rm -rf /' },
+    deps,
+  );
+  assert.deepEqual(claude, {
+    ok: true,
+    isInternal: true,
+    runtimeId: null,
+    command: 'claude update',
+    env: { PATH: '/usr/local/bin:/usr/bin' },
+    session: null,
+    sessionPrefix: null,
+  });
+
+  // Missing, non-string, or malformed runtimeId values are rejected before lookup.
+  for (const badId of ['', null, undefined, 123, 'claude; whoami', '../claude', '__proto__']) {
+    const res = resolveInternalTerminalTask(
+      { internalTask: 'runtime-update', runtimeId: badId, command: 'echo injected' },
+      deps,
+    );
+    assert.equal(res.ok, false, String(badId));
+    assert.equal(res.error, 'invalid-runtime-id');
+  }
+  assert.deepEqual(seen, ['claude']);
+
+  // Uninstalled, unsupported, and unknown runtimes are rejected cleanly.
+  assert.deepEqual(
+    resolveInternalTerminalTask({ internalTask: 'runtime-update', runtimeId: 'codex' }, deps),
+    { ok: false, error: 'not-installed' },
+  );
+  assert.deepEqual(
+    resolveInternalTerminalTask({ internalTask: 'runtime-update', runtimeId: 'noop' }, deps),
+    { ok: false, error: 'unsupported' },
+  );
+  assert.deepEqual(
+    resolveInternalTerminalTask({ internalTask: 'runtime-update', runtimeId: 'missing' }, deps),
+    { ok: false, error: 'unknown-runtime' },
+  );
+
+  // Unknown internal tasks are rejected.
+  assert.deepEqual(
+    resolveInternalTerminalTask({ internalTask: 'shell-exec', command: 'id' }, deps),
+    { ok: false, error: 'unknown internal task' },
+  );
+});
+
 test('findDisappearedSessions reports tmux session names present before and missing after', () => {
   const { findDisappearedSessions } = require('../main-lifecycle');
   assert.equal(typeof findDisappearedSessions, 'function');

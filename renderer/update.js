@@ -121,6 +121,11 @@
     const buttonDisabled = !upgradable || isBusy;
     const buttonPrimary =
       Boolean(item.checkable && item.available) && updateStatus === 'idle' && !buttonDisabled;
+    const showTerminalButton =
+      (updateStatus === 'error' &&
+        (upgradable || item.upgradeReason === 'unrecognized-installer')) ||
+      item.upgradeReason === 'unrecognized-installer';
+    const terminalButtonText = showTerminalButton ? t('update.runtimes.runInTerminal') : '';
 
     return {
       id: item.id,
@@ -137,6 +142,8 @@
       buttonText,
       buttonDisabled,
       buttonPrimary,
+      showTerminalButton,
+      terminalButtonText,
     };
   }
 
@@ -195,6 +202,16 @@
       if (res && res.needsConfirmation) {
         showConfirm(res.busy, () => runUpdateAll(true));
       }
+    }
+
+    async function openRuntimeInTerminal(runtimeId) {
+      if (!win.api || typeof win.api.openRuntimeInTerminal !== 'function') return;
+      const res = await win.api.openRuntimeInTerminal(runtimeId);
+      if (res && res.ok === false) {
+        setStatus(t('update.runtimes.terminalError', { error: res.error || '' }).trim(), 'bad');
+        return;
+      }
+      win.api.close();
     }
 
     function renderTabDesk() {
@@ -318,11 +335,23 @@
           row.appendChild(note);
         }
 
-        if (model.errorText) {
-          const err = doc.createElement('p');
-          err.className = 'up-rt-error';
-          err.textContent = model.errorText;
-          row.appendChild(err);
+        if (model.errorText || model.showTerminalButton) {
+          const detailRow = doc.createElement('div');
+          detailRow.className = 'up-rt-detail';
+          if (model.errorText) {
+            const err = doc.createElement('p');
+            err.className = 'up-rt-error';
+            err.textContent = model.errorText;
+            detailRow.appendChild(err);
+          }
+          if (model.showTerminalButton) {
+            const termBtn = doc.createElement('button');
+            termBtn.className = 'up-rt-btn up-rt-term-btn';
+            termBtn.textContent = model.terminalButtonText;
+            termBtn.addEventListener('click', () => openRuntimeInTerminal(model.id));
+            detailRow.appendChild(termBtn);
+          }
+          row.appendChild(detailRow);
         }
 
         if (model.outputText) {
