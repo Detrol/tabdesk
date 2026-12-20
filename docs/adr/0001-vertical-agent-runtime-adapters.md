@@ -12,4 +12,4 @@ TabDesk grew from a single-runtime shell by slicing features horizontally (`mode
 
 - Adding or changing an **Agent Runtime** happens in one vertical definition file; `sync` protected paths, **Portable Bundle** v2 coverage, **Launch Option** controls, session/transcript/**Terminal File Link** parity, and renderer capabilities derive from that definition.
 - Live **Usage Quota** meters never fall back to local historical token counts, and plain shell **Sessions** (`runtimeId: null`) never inherit Claude or any other **Agent Runtime**'s **Usage Quota**; local token and message history is aggregated separately across runtimes for statistics.
-- Tests exercise `AgentRuntimes` and `RuntimeBridge` against real temporary `homeDir`/`userDataDir` filesystems and SQLite stores, mocking only five external ports (`execCli`, `fetchJson`, `readKeyring`, `watchFile`, `clock`).
+- Tests exercise `AgentRuntimes` and `RuntimeBridge` against real temporary `homeDir`/`userDataDir` filesystems and SQLite stores, mocking only seven external ports (`execCli`, `execUpgrade`, `fetchJson`, `readKeyring`, `watchFile`, `clock`, `getActiveSessionCounts`).

@@ -43,7 +43,6 @@ function detectAiderInstaller(ctx) {
   if (!shebang) return null;
   const fromShebang = classifyAiderLocation(shebang);
   if (fromShebang) return fromShebang;
-  if (/\bpython[0-9.]*\b/i.test(shebang)) return 'pip';
   return null;
 }
 

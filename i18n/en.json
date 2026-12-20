@@ -151,7 +151,6 @@
   "update.runtimes.uncheckable": "Cannot pre-check",
   "update.runtimes.checkFailed": "Check failed: {error}",
   "update.runtimes.installer": "Installed via {installer}",
-  "update.runtimes.installerUnknown": "Installer not recognized",
   "update.runtimes.installerUnknownNote": "Installer not recognized. Update this runtime manually.",
   "update.runtimes.update": "Update",
   "update.runtimes.updateAll": "Update all",

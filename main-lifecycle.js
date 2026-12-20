@@ -511,19 +511,20 @@ function collectActiveRuntimeSessionCounts({
   runtimeForSession,
 } = {}) {
   const seen = new Set();
-  if (Array.isArray(tabs)) {
-    for (const rec of tabs) {
-      if (rec && typeof rec.session === 'string' && rec.session) seen.add(rec.session);
-    }
-  }
-  if (attachedSessions && typeof attachedSessions[Symbol.iterator] === 'function') {
-    for (const name of attachedSessions) {
-      if (typeof name === 'string' && name) seen.add(name);
-    }
-  }
   if (liveSessions && typeof liveSessions === 'object') {
     for (const name of Object.keys(liveSessions)) {
       if (name) seen.add(name);
+    }
+  } else {
+    if (Array.isArray(tabs)) {
+      for (const rec of tabs) {
+        if (rec && typeof rec.session === 'string' && rec.session) seen.add(rec.session);
+      }
+    }
+    if (attachedSessions && typeof attachedSessions[Symbol.iterator] === 'function') {
+      for (const name of attachedSessions) {
+        if (typeof name === 'string' && name) seen.add(name);
+      }
     }
   }
   const counts = {};
@@ -559,7 +560,7 @@ function resolveInternalTerminalTask(
     };
   }
   if (intent.internalTask === 'runtime-update') {
-    const runtimeId = intent.runtimeId;
+    const runtimeId = intent.internalRuntimeId ?? intent.runtimeId;
     if (typeof runtimeId !== 'string' || !SAFE_RUNTIME_ID.test(runtimeId)) {
       return { ok: false, error: 'invalid-runtime-id' };
     }

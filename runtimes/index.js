@@ -344,30 +344,29 @@ function emptyStatsPayload() {
   };
 }
 
+function failedUpgradeResolution(reason, installer = null) {
+  return {
+    ok: false,
+    bin: null,
+    args: null,
+    command: null,
+    upgradeCommand: null,
+    installer,
+    reason,
+  };
+}
+
 function resolveUpgradeFor(def, ctx) {
   const spec = def && def.updates;
   if (!spec || typeof spec.upgrade !== 'function') {
-    return {
-      ok: false,
-      bin: null,
-      args: null,
-      command: null,
-      upgradeCommand: null,
-      installer: null,
-      reason: 'unsupported',
-    };
+    return failedUpgradeResolution('unsupported');
   }
   const res = spec.upgrade(ctx);
   if (!res || !res.ok || !res.bin || !Array.isArray(res.args)) {
-    return {
-      ok: false,
-      bin: null,
-      args: null,
-      command: null,
-      upgradeCommand: null,
-      installer: (res && res.installer) || null,
-      reason: (res && res.reason) || 'unrecognized-installer',
-    };
+    return failedUpgradeResolution(
+      (res && res.reason) || 'unrecognized-installer',
+      (res && res.installer) || null,
+    );
   }
   const command = res.command || res.upgradeCommand || kit.formatCommand([res.bin, ...res.args]);
   return {
@@ -383,27 +382,11 @@ function resolveUpgradeFor(def, ctx) {
 
 function resolveUpgradeCommandFor(runtimeId, { byId, isInstalled, ctx }) {
   if (typeof runtimeId !== 'string' || !runtimeId || !byId.has(runtimeId)) {
-    return {
-      ok: false,
-      bin: null,
-      args: null,
-      command: null,
-      upgradeCommand: null,
-      installer: null,
-      reason: 'unknown-runtime',
-    };
+    return failedUpgradeResolution('unknown-runtime');
   }
   const def = byId.get(runtimeId);
   if (!isInstalled(def)) {
-    return {
-      ok: false,
-      bin: null,
-      args: null,
-      command: null,
-      upgradeCommand: null,
-      installer: null,
-      reason: 'not-installed',
-    };
+    return failedUpgradeResolution('not-installed');
   }
   return resolveUpgradeFor(def, ctx);
 }
@@ -652,9 +635,23 @@ function createUpdateTracker({
       checkedAt: checkedAtIso,
     };
 
+    const preservedError =
+      activeRuntimeId !== def.id &&
+      !queuedSet.has(def.id) &&
+      prev &&
+      prev.updateStatus === 'error'
+        ? {
+            updateStatus: 'error',
+            updateError: prev.updateError || null,
+            updateOutput: prev.updateOutput || null,
+            updating: false,
+          }
+        : null;
+
     if (!checkable) {
       return {
         ...common,
+        ...(preservedError || {}),
         latestVersion: null,
         checkable: false,
         available: false,
@@ -704,6 +701,7 @@ function createUpdateTracker({
 
     return {
       ...common,
+      ...(available && preservedError ? preservedError : {}),
       installedVersion,
       latestVersion,
       checkable: true,
@@ -749,29 +747,39 @@ function createUpdateTracker({
     return changed;
   }
 
+  function pruneStaleDeferrals(installed = installedDefinitions()) {
+    const byInstalledId = new Map(installed.map((def) => [def.id, def]));
+    let changed = false;
+    for (const id of [...deferredSet]) {
+      const def = byInstalledId.get(id);
+      const item = def ? itemsById.get(id) : null;
+      if (!def || !isAutoUpdateEligible(def, item)) {
+        if (resetDeferredItem(id)) changed = true;
+        else if (deferredSet.delete(id)) changed = true;
+      }
+    }
+    for (const [id, item] of itemsById.entries()) {
+      if (item && item.updateStatus === 'deferred') {
+        const def = byInstalledId.get(id);
+        if (!def || !isAutoUpdateEligible(def, item)) {
+          if (resetDeferredItem(id)) changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
   function applyAutoUpdatePolicy() {
     if (disposed) return false;
     if (!isAutoUpdateEnabled()) {
       return clearAllDeferrals();
     }
     const installed = installedDefinitions();
-    const presentIds = new Set(installed.map((d) => d.id));
-    let changed = false;
-    for (const id of [...deferredSet]) {
-      if (!presentIds.has(id)) {
-        deferredSet.delete(id);
-        changed = true;
-      }
-    }
+    let changed = pruneStaleDeferrals(installed);
     const toQueue = [];
     for (const def of installed) {
       const item = itemsById.get(def.id);
-      if (!isAutoUpdateEligible(def, item)) {
-        if (deferredSet.has(def.id) || (item && item.updateStatus === 'deferred')) {
-          if (resetDeferredItem(def.id)) changed = true;
-        }
-        continue;
-      }
+      if (!isAutoUpdateEligible(def, item)) continue;
       if (queuedSet.has(def.id) || activeRuntimeId === def.id) continue;
       if ((activeCounts[def.id] || 0) === 0) {
         deferredSet.delete(def.id);
@@ -816,14 +824,10 @@ function createUpdateTracker({
       if (changed) emitSnapshot();
       return buildSnapshot();
     }
+    const installed = installedDefinitions();
+    if (pruneStaleDeferrals(installed)) changed = true;
     const toQueue = [];
     for (const id of [...deferredSet]) {
-      const def = installedDefinitions().find((d) => d.id === id);
-      const item = def ? itemsById.get(id) : null;
-      if (!def || !isAutoUpdateEligible(def, item)) {
-        if (resetDeferredItem(id)) changed = true;
-        continue;
-      }
       if (queuedSet.has(id) || activeRuntimeId === id) {
         deferredSet.delete(id);
         continue;
@@ -841,7 +845,7 @@ function createUpdateTracker({
     return buildSnapshot();
   }
 
-  function checkUpdates() {
+  function checkUpdates({ trigger = 'background' } = {}) {
     if (inFlight) return inFlight;
     checking = true;
     emitSnapshot();
@@ -880,7 +884,11 @@ function createUpdateTracker({
         }
         checkedAt = checkedAtIso;
         checking = false;
-        applyAutoUpdatePolicy();
+        if (trigger === 'background') {
+          applyAutoUpdatePolicy();
+        } else {
+          pruneStaleDeferrals(installed);
+        }
         const snapshot = buildSnapshot();
         emitSnapshot();
         return snapshot;
@@ -961,20 +969,20 @@ function createUpdateTracker({
         (upgradeRes.error && upgradeRes.error.message) || 'Update failed',
       ).trim();
       updateOutput = outputTail;
-    } else if (checkable && latestVersion) {
+    } else if (checkable) {
       if (!verRes.version) {
         updateStatus = 'error';
         updateError = String(
           verRes.error || 'Could not verify installed version after update',
         ).trim();
         updateOutput = outputTail;
-      } else if (kit.isNewer(latestVersion, verRes.version)) {
+      } else if (latestVersion && kit.isNewer(latestVersion, verRes.version)) {
         available = true;
         status = 'available';
         updateStatus = 'error';
         updateError = `Still at ${verRes.version} after update (expected ${latestVersion})`;
         updateOutput = outputTail;
-      } else {
+      } else if (latestVersion) {
         available = false;
         status = 'current';
       }

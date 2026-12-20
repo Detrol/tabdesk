@@ -561,11 +561,7 @@ async function checkDroidUpdate(ctx) {
   const parsed = parseDroidCheckOutput(combined);
   if (parsed) return parsed;
   if (!res || !res.ok) {
-    const detail = (
-      (res && (res.stderr || res.stdout || (res.error && res.error.message))) ||
-      ''
-    ).trim();
-    return { ok: false, error: detail || 'droid update check failed' };
+    return { ok: false, error: kit.cliErrorDetail(res, 'droid update check failed') };
   }
   const latest = kit.normalizeVersion(combined);
   if (!latest) return { ok: false, error: 'Could not parse droid update check output' };

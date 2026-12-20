@@ -97,12 +97,7 @@ function splitSemverParts(v) {
 }
 
 function parseVersion(v) {
-  return String(v || '')
-    .replace(/^v/, '')
-    .split('+')[0]
-    .split('-')[0]
-    .split('.')
-    .map((n) => parseInt(n, 10) || 0);
+  return splitSemverParts(v).core;
 }
 
 function comparePrerelease(a, b) {
@@ -140,16 +135,26 @@ function isNewer(candidate, baseline) {
   return compareVersions(candidate, baseline) > 0;
 }
 
+function cliErrorDetail(res, fallback) {
+  const detail = (
+    (res && (res.stderr || res.stdout || (res.error && res.error.message))) ||
+    ''
+  ).trim();
+  return detail || fallback;
+}
+
+function fetchErrorResult(res) {
+  return {
+    ok: false,
+    error: (res && res.error && res.error.message) || `HTTP ${res && res.status}`,
+  };
+}
+
 function npmLatestCheck(pkgName) {
   const url = `https://registry.npmjs.org/${pkgName}/latest`;
   return async (ctx) => {
     const res = await ctx.fetchJson(url);
-    if (!res || !res.ok) {
-      return {
-        ok: false,
-        error: (res && res.error && res.error.message) || `HTTP ${res && res.status}`,
-      };
-    }
+    if (!res || !res.ok) return fetchErrorResult(res);
     const latest = normalizeVersion(res.data && res.data.version);
     if (!latest) return { ok: false, error: 'Missing version in npm response' };
     return { ok: true, latest };
@@ -165,12 +170,7 @@ function githubReleaseLatestCheck(repo) {
         'User-Agent': 'TabDesk',
       },
     });
-    if (!res || !res.ok) {
-      return {
-        ok: false,
-        error: (res && res.error && res.error.message) || `HTTP ${res && res.status}`,
-      };
-    }
+    if (!res || !res.ok) return fetchErrorResult(res);
     const latest = normalizeVersion(res.data && (res.data.tag_name || res.data.name));
     if (!latest) return { ok: false, error: 'Missing tag_name in GitHub release response' };
     return { ok: true, latest };
@@ -181,12 +181,7 @@ function pypiLatestCheck(pkgName) {
   const url = `https://pypi.org/pypi/${pkgName}/json`;
   return async (ctx) => {
     const res = await ctx.fetchJson(url);
-    if (!res || !res.ok) {
-      return {
-        ok: false,
-        error: (res && res.error && res.error.message) || `HTTP ${res && res.status}`,
-      };
-    }
+    if (!res || !res.ok) return fetchErrorResult(res);
     const latest = normalizeVersion(res.data && res.data.info && res.data.info.version);
     if (!latest) return { ok: false, error: 'Missing version in PyPI response' };
     return { ok: true, latest };
@@ -688,6 +683,7 @@ module.exports = {
   parseVersion,
   compareVersions,
   isNewer,
+  cliErrorDetail,
   npmLatestCheck,
   githubReleaseLatestCheck,
   pypiLatestCheck,
