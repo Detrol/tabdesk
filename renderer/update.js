@@ -55,6 +55,7 @@
     let badgeKind = item.status || 'idle';
     let errorText = '';
     let outputText = '';
+    let deferredNote = '';
 
     if (item.checkable && item.status === 'available' && item.latestVersion) {
       versionText = `${installed} → ${item.latestVersion}`;
@@ -74,6 +75,10 @@
       badgeKind = 'error';
       errorText = t('update.runtimes.updateError', { error: item.updateError || '' }).trim();
       outputText = item.updateOutput ? String(item.updateOutput) : '';
+    } else if (updateStatus === 'deferred' || item.deferred) {
+      badgeText = t('update.runtimes.deferred');
+      badgeKind = 'deferred';
+      deferredNote = t('update.runtimes.deferredNote');
     } else if (item.status === 'available' && item.latestVersion) {
       badgeText = t('update.runtimes.available');
       badgeKind = 'available';
@@ -126,6 +131,7 @@
       sessionsText,
       errorText,
       outputText,
+      deferredNote,
       installerText,
       upgradable,
       buttonText,
@@ -297,6 +303,13 @@
         main.appendChild(btn);
 
         row.appendChild(main);
+
+        if (model.deferredNote) {
+          const note = doc.createElement('p');
+          note.className = 'up-rt-note';
+          note.textContent = model.deferredNote;
+          row.appendChild(note);
+        }
 
         if (model.installerText) {
           const note = doc.createElement('p');

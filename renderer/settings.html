@@ -110,11 +110,19 @@
           </div>
 
           <div class="st-field">
-            <div class="st-row">
+            <div class="st-row st-updates-row">
               <button id="st-updates-general" data-i18n="settings.updates.open">Updates…</button>
+              <label class="st-inline-check" for="st-auto-update-runtimes">
+                <input type="checkbox" id="st-auto-update-runtimes" />
+                <span data-i18n="settings.updates.autoWhenIdle">Auto-update when idle</span>
+              </label>
             </div>
             <p class="st-hint" data-i18n="settings.updates.hint">
               Check versions for TabDesk and installed agent runtimes.
+            </p>
+            <p class="st-hint" data-i18n="settings.updates.autoWhenIdleHint">
+              Updates checkable runtimes on this machine when no sessions are active. Busy runtimes
+              wait until their last session closes.
             </p>
           </div>
         </section>

@@ -1063,3 +1063,27 @@ test('collectActiveRuntimeSessionCounts dedupes tabs, attached sessions, and liv
     {},
   );
 });
+
+test('findDisappearedSessions reports tmux session names present before and missing after', () => {
+  const { findDisappearedSessions } = require('../main-lifecycle');
+  assert.equal(typeof findDisappearedSessions, 'function');
+
+  assert.deepEqual(findDisappearedSessions(null, { 'td-claude-a': {} }), []);
+  assert.deepEqual(findDisappearedSessions([], { 'td-claude-a': {} }), []);
+  assert.deepEqual(
+    findDisappearedSessions(['td-claude-a', 'td-codex-b'], { 'td-claude-a': {}, 'td-codex-b': {}, 'td-grok-c': {} }),
+    [],
+  );
+  assert.deepEqual(
+    findDisappearedSessions(['td-claude-a', 'td-codex-b', 'td-grok-c'], { 'td-codex-b': {} }),
+    ['td-claude-a', 'td-grok-c'],
+  );
+  assert.deepEqual(
+    findDisappearedSessions(new Set(['td-claude-a']), {}),
+    ['td-claude-a'],
+  );
+  assert.deepEqual(
+    findDisappearedSessions(new Set(['td-claude-a']), null),
+    [],
+  );
+});

@@ -58,6 +58,7 @@ const {
   createRootTransitionFinalizer,
   createShutdownLifecycle,
   createWindowLeaveGuard,
+  findDisappearedSessions,
   rollbackRootTransition,
 } = require('./main-lifecycle');
 
@@ -426,6 +427,12 @@ function projectBadgeModel(projectPath, snap) {
   );
 }
 
+function notifyRuntimeSessionsChanged() {
+  runtimes.onSessionsChanged().catch((err) => {
+    log.warn('runtime session change check failed', { error: err });
+  });
+}
+
 function registerRuntimeBridgeIpc() {
   ipcMain.handle('runtimes:boot-snapshot', () => runtimeBridge.bootSnapshot());
   ipcMain.handle('runtimes:state', (_event, args) => runtimeBridge.getState(args));
@@ -453,6 +460,17 @@ function registerRuntimeBridgeIpc() {
   ipcMain.handle('runtimes:update-all', (_event, args) =>
     runtimeBridge.updateAllRuntimes({ confirmed: Boolean(args && args.confirmed) }),
   );
+  ipcMain.handle('runtimes:set-auto-update', (_event, on) => {
+    const enabled = Boolean(on);
+    const prev = settings.get('autoUpdateRuntimes') === true;
+    const ok = settings.set('autoUpdateRuntimes', enabled);
+    if (!ok) {
+      settings.set('autoUpdateRuntimes', prev);
+      return { ok: false, autoUpdateRuntimes: prev };
+    }
+    runtimes.setAutoUpdateEnabled(enabled);
+    return { ok: true, autoUpdateRuntimes: enabled };
+  });
 
   const offChanged = runtimeBridge.onChanged((event) => {
     broadcast('runtimes:changed', { ...(event || {}), snapshot: runtimeBridge.bootSnapshot() });
@@ -1964,6 +1982,7 @@ app.whenReady().then(async () => {
     cancelPendingStart('embed', event.sender, id);
     termEmbed.kill(id);
     closeTerminalOwnership('embed', event.sender, id);
+    notifyRuntimeSessionsChanged();
   });
 
   // ---- Tab sessions ----
@@ -2224,12 +2243,14 @@ app.whenReady().then(async () => {
     const ownership = takeSessionOwnershipByName(event.sender, validSession);
     if (!ownership) {
       killTmuxSessionByName(validSession);
+      notifyRuntimeSessionsChanged();
       return;
     }
     if (tmuxSessions.get(ownership.id) === ownership.tmuxSession) {
       tmuxSessions.delete(ownership.id);
     }
     releaseSessionOwnership(ownership, { killTmux: true });
+    notifyRuntimeSessionsChanged();
   });
 
   // A tab adopting its session's own generated name (and remembering which
@@ -2622,11 +2643,17 @@ app.whenReady().then(async () => {
   };
   readLiveTmuxSessions = readActivity;
 
+  let lastLiveSessionNames = new Set();
   const pollActivity = () =>
     readActivity().then((map) => {
       if (!map) {
         clearInterval(activityTimer);
         return;
+      }
+      const disappeared = findDisappearedSessions(lastLiveSessionNames, map);
+      lastLiveSessionNames = new Set(Object.keys(map));
+      if (disappeared.length > 0) {
+        notifyRuntimeSessionsChanged();
       }
       const json = JSON.stringify(map);
       if (json === lastActivity) return;
@@ -2889,6 +2916,7 @@ app.whenReady().then(async () => {
         const ownership = takeSessionOwnership('term', event.sender, id);
         if (shutdownLifecycle.shouldForgetSession()) releaseSessionOwnership(ownership);
         tmuxSessions.delete(id);
+        notifyRuntimeSessionsChanged();
         if (!win.isDestroyed()) win.webContents.send(`term:exit:${id}`);
       });
     } catch (_) {
@@ -2953,6 +2981,7 @@ app.whenReady().then(async () => {
       }
     }
     closeTerminalOwnership('term', event.sender, id);
+    notifyRuntimeSessionsChanged();
   });
 
   ipcMain.on('window:toggle-fullscreen', () => {

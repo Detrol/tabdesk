@@ -536,6 +536,18 @@ function collectActiveRuntimeSessionCounts({
   return counts;
 }
 
+function findDisappearedSessions(prevSessions, nextSessions) {
+  if (!prevSessions || !nextSessions || typeof nextSessions !== 'object') return [];
+  const nextNames = nextSessions instanceof Set ? nextSessions : new Set(Object.keys(nextSessions));
+  const disappeared = [];
+  for (const name of prevSessions) {
+    if (typeof name === 'string' && name && !nextNames.has(name)) {
+      disappeared.push(name);
+    }
+  }
+  return disappeared;
+}
+
 module.exports = {
   collectActiveRuntimeSessionCounts,
   commitRootTransition,
@@ -543,5 +555,6 @@ module.exports = {
   createWindowLeaveGuard,
   createRootTransitionFinalizer,
   createShutdownLifecycle,
+  findDisappearedSessions,
   rollbackRootTransition,
 };
