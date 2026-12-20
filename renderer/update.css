@@ -52,7 +52,6 @@
   padding: 10px 12px;
   background: var(--tint);
   border: 1px solid var(--warn);
-  border-left: 3px solid var(--warn);
   border-radius: 8px;
 }
 
@@ -117,7 +116,7 @@
 
 .up-rt-sessions {
   padding: 2px 7px;
-  font-size: 10px;
+  font-size: 11px;
   border-radius: 999px;
   border: 1px solid var(--warn);
   color: var(--warn);
@@ -184,7 +183,7 @@
   max-height: 140px;
   overflow: auto;
   font-family: ui-monospace, 'DejaVu Sans Mono', monospace;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--dim);
   background: var(--bg);
   border: 1px solid var(--line-soft);
