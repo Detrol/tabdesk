@@ -1026,7 +1026,7 @@ test('root picker binding blocks overlap and shows localized failure feedback', 
   assert.equal(error.hidden, false);
 });
 
-test('collectActiveRuntimeSessionCounts dedupes tabs, attached sessions, and live tmux sessions while ignoring plain shells', () => {
+test('collectActiveRuntimeSessionCounts trusts authoritative liveSessions and falls back to tabs/attachedSessions when null', () => {
   const { collectActiveRuntimeSessionCounts } = require('../main-lifecycle');
   const map = {
     'td-claude-a': 'claude',
@@ -1035,7 +1035,11 @@ test('collectActiveRuntimeSessionCounts dedupes tabs, attached sessions, and liv
     'td-shell-1': null,
     'td-grok-live': 'grok',
   };
-  const counts = collectActiveRuntimeSessionCounts({
+  const runtimeForSession = (name) => (Object.hasOwn(map, name) ? map[name] : null);
+
+  // When liveSessions is authoritative (non-null object), stale tabs/attachedSessions
+  // from exited tmux sessions must NOT keep active counts > 0.
+  const authoritative = collectActiveRuntimeSessionCounts({
     tabs: [
       { session: 'td-claude-a' },
       { session: 'td-codex-detached' },
@@ -1049,12 +1053,39 @@ test('collectActiveRuntimeSessionCounts dedupes tabs, attached sessions, and liv
       'td-grok-live': { at: 2 },
       'td-shell-1': { at: 3 },
     },
-    runtimeForSession: (name) => (Object.hasOwn(map, name) ? map[name] : null),
+    runtimeForSession,
   });
-  assert.deepEqual(counts, {
+  assert.deepEqual(authoritative, {
+    claude: 1,
+    grok: 1,
+  });
+
+  // Empty authoritative liveSessions drops counts to 0 even with stale tabs/attached records.
+  const allExited = collectActiveRuntimeSessionCounts({
+    tabs: [{ session: 'td-codex-detached' }],
+    attachedSessions: ['td-claude-b'],
+    liveSessions: {},
+    runtimeForSession,
+  });
+  assert.deepEqual(allExited, {});
+
+  // When liveSessions is null/undefined (tmux unavailable/uninitialized), fall back
+  // conservatively to the deduped union of tabs and attachedSessions.
+  const fallback = collectActiveRuntimeSessionCounts({
+    tabs: [
+      { session: 'td-claude-a' },
+      { session: 'td-codex-detached' },
+      { session: 'td-shell-1' },
+      { session: '' },
+      null,
+    ],
+    attachedSessions: ['td-claude-a', 'td-claude-b', 'td-shell-1'],
+    liveSessions: null,
+    runtimeForSession,
+  });
+  assert.deepEqual(fallback, {
     claude: 2,
     codex: 1,
-    grok: 1,
   });
 
   // Handles missing/null sources safely.
@@ -1119,6 +1150,26 @@ test('resolveInternalTerminalTask validates runtime-update and ignores renderer 
     sessionPrefix: null,
   });
 
+  // Preferred internalRuntimeId keeps runtimeId null on internal tasks.
+  const claudeInternal = resolveInternalTerminalTask(
+    {
+      internalTask: 'runtime-update',
+      runtimeId: null,
+      internalRuntimeId: 'claude',
+      command: 'rm -rf /',
+    },
+    deps,
+  );
+  assert.deepEqual(claudeInternal, {
+    ok: true,
+    isInternal: true,
+    runtimeId: null,
+    command: 'claude update',
+    env: { PATH: '/usr/local/bin:/usr/bin' },
+    session: null,
+    sessionPrefix: null,
+  });
+
   // Missing, non-string, or malformed runtimeId values are rejected before lookup.
   for (const badId of ['', null, undefined, 123, 'claude; whoami', '../claude', '__proto__']) {
     const res = resolveInternalTerminalTask(
@@ -1128,7 +1179,7 @@ test('resolveInternalTerminalTask validates runtime-update and ignores renderer 
     assert.equal(res.ok, false, String(badId));
     assert.equal(res.error, 'invalid-runtime-id');
   }
-  assert.deepEqual(seen, ['claude']);
+  assert.deepEqual(seen, ['claude', 'claude']);
 
   // Uninstalled, unsupported, and unknown runtimes are rejected cleanly.
   assert.deepEqual(

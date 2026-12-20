@@ -346,6 +346,12 @@ describe('AgentRuntimes — version discovery and update checks across all 9 run
         expected: 'pip',
       },
       {
+        name: 'pip dist-packages path',
+        target: ['lib', 'python3', 'dist-packages', 'aider'],
+        script: '#!/usr/bin/env python3\n',
+        expected: 'pip',
+      },
+      {
         name: 'uv tool shebang script',
         target: null,
         script: '#!/home/u/.local/share/uv/tools/aider-chat/bin/python\n',
@@ -356,6 +362,30 @@ describe('AgentRuntimes — version discovery and update checks across all 9 run
         target: null,
         script: '#!/home/u/.local/pipx/venvs/aider-chat/bin/python\n',
         expected: 'pipx',
+      },
+      {
+        name: 'generic env python3 shebang',
+        target: null,
+        script: '#!/usr/bin/env python3\n',
+        expected: null,
+      },
+      {
+        name: 'conda env python shebang',
+        target: null,
+        script: '#!/opt/conda/envs/ai/bin/python3.11\n',
+        expected: null,
+      },
+      {
+        name: 'homebrew cellar python shebang',
+        target: null,
+        script: '#!/opt/homebrew/Cellar/aider/0.82.0/libexec/bin/python3.12\n',
+        expected: null,
+      },
+      {
+        name: 'custom venv python shebang',
+        target: null,
+        script: '#!/home/u/projects/myvenv/bin/python\n',
+        expected: null,
       },
       {
         name: 'unrecognized custom wrapper',
@@ -404,7 +434,7 @@ describe('AgentRuntimes — version discovery and update checks across all 9 run
             stdout: JSON.stringify({
               currentVersion: '0.4.0',
               latestVersion: '0.4.0',
-              upToDate: true,
+              updateAvailable: false,
             }),
           };
         }
@@ -945,6 +975,45 @@ describe('AgentRuntimes — sequential update queue, verification, and session c
     assert.equal(byId.droid.updateOutput, 'hanging...');
   });
 
+  it('fails post-update verification when a checkable runtime has null latestVersion and unreadable --version', async () => {
+    let postUpgrade = false;
+    const h = createHarness({
+      bins: ['grok'],
+      execCli: async (bin, args) => {
+        if (bin === 'grok' && args[0] === '--version') {
+          return postUpgrade
+            ? { ok: true, stdout: 'unknown banner\n' }
+            : { ok: true, stdout: '0.3.0\n' };
+        }
+        if (bin === 'grok' && args[0] === 'update' && args[1] === '--check') {
+          return {
+            ok: true,
+            stdout: JSON.stringify({ currentVersion: '0.3.0', updateAvailable: true }),
+          };
+        }
+        return { ok: false, stdout: '', stderr: 'unexpected' };
+      },
+      execUpgrade: async () => {
+        postUpgrade = true;
+        return { ok: true, code: 0, timedOut: false, output: 'done' };
+      },
+    });
+
+    const checked = await h.bridge.checkUpdates();
+    const initial = checked.items.find((i) => i.id === 'grok');
+    assert.equal(initial.checkable, true);
+    assert.equal(initial.latestVersion, null);
+    assert.equal(initial.available, true);
+
+    await h.bridge.updateRuntime('grok');
+    await h.runtimes.whenUpdatesIdle();
+
+    const after = h.bridge.getUpdateState().items.find((i) => i.id === 'grok');
+    assert.equal(after.updateStatus, 'error');
+    assert.match(after.updateError, /Could not parse installed version|Could not verify installed version/i);
+    assert.equal(after.updateOutput, 'done');
+  });
+
   it('requires explicit confirmation when target runtimes have active Sessions and excludes trigger-only or unrecognized aider from Update all', async () => {
     let counts = { claude: 2, codex: 0, antigravity: 1 };
     const versions = { claude: '1.0.0', codex: '2.0.0', agy: '0.1.0', aider: '0.80.0' };
@@ -1255,5 +1324,114 @@ describe('Agent Runtime auto-update when idle (#20)', () => {
     assert.equal(after.codex.updateStatus, 'done');
     assert.equal(after.codex.deferred, false);
     assert.equal(after.codex.available, false);
+  });
+
+  it('preserves unresolved upgrade errors across re-checks while outdated or trigger-only, and clears once current', async () => {
+    const versions = { claude: '1.0.0', agy: '0.1.0' };
+    const h = createHarness({
+      bins: ['claude', 'agy'],
+      execCli: async (bin, args) => {
+        if (args[0] === '--version') return { ok: true, stdout: `${versions[bin]}\n` };
+        return { ok: false, stdout: '', stderr: 'unexpected' };
+      },
+      fetchJson: async () => ({ ok: true, status: 200, data: { version: '1.2.0' } }),
+      execUpgrade: async (bin) => ({
+        ok: false,
+        code: 1,
+        timedOut: false,
+        output: `${bin} stderr tail`,
+        error: new Error(`${bin} upgrade failed`),
+      }),
+    });
+
+    await h.bridge.checkUpdates();
+    await h.bridge.updateRuntime('claude');
+    await h.bridge.updateRuntime('antigravity');
+    await h.runtimes.whenUpdatesIdle();
+
+    const failed = Object.fromEntries(h.bridge.getUpdateState().items.map((i) => [i.id, i]));
+    assert.equal(failed.claude.updateStatus, 'error');
+    assert.equal(failed.antigravity.updateStatus, 'error');
+
+    // Re-check while claude is still outdated and agy is trigger-only -> keep errors.
+    await h.bridge.checkUpdates();
+    const rechecked = Object.fromEntries(h.bridge.getUpdateState().items.map((i) => [i.id, i]));
+    assert.equal(rechecked.claude.updateStatus, 'error');
+    assert.match(rechecked.claude.updateError, /claude upgrade failed/);
+    assert.equal(rechecked.claude.updateOutput, 'claude stderr tail');
+    assert.equal(rechecked.antigravity.updateStatus, 'error');
+    assert.match(rechecked.antigravity.updateError, /agy upgrade failed/);
+    assert.equal(rechecked.antigravity.updateOutput, 'agy stderr tail');
+
+    // Once claude is updated externally to 1.2.0, re-check clears its error to idle.
+    versions.claude = '1.2.0';
+    await h.bridge.checkUpdates();
+    const cleared = Object.fromEntries(h.bridge.getUpdateState().items.map((i) => [i.id, i]));
+    assert.equal(cleared.claude.status, 'current');
+    assert.equal(cleared.claude.available, false);
+    assert.equal(cleared.claude.updateStatus, 'idle');
+    assert.equal(cleared.claude.updateError, null);
+    assert.equal(cleared.claude.updateOutput, null);
+    assert.equal(cleared.antigravity.updateStatus, 'error');
+  });
+
+  it('does not auto-enqueue updates on manual checkUpdates while clearing stale deferrals', async () => {
+    let counts = { claude: 1 };
+    const versions = { claude: '1.0.0', codex: '2.0.0' };
+    const h = createHarness({
+      bins: ['claude', 'codex'],
+      settings: { autoUpdateRuntimes: true },
+      getActiveSessionCounts: () => ({ ...counts }),
+      execCli: async (bin, args) => {
+        if (args[0] === '--version') return { ok: true, stdout: `${versions[bin]}\n` };
+        return { ok: false, stdout: '', stderr: 'unexpected' };
+      },
+      fetchJson: async (url) => {
+        if (url.includes('claude-code')) return { ok: true, status: 200, data: { version: '1.1.0' } };
+        if (url.includes('codex')) return { ok: true, status: 200, data: { version: '2.1.0' } };
+        return { ok: false, status: 404, data: null };
+      },
+      execUpgrade: async (bin) => {
+        if (bin === 'claude') versions.claude = '1.1.0';
+        if (bin === 'codex') versions.codex = '2.1.0';
+        return { ok: true, code: 0, timedOut: false, output: 'ok' };
+      },
+    });
+
+    // Manual check finds available updates but must NOT auto-enqueue idle codex.
+    const manual = await h.bridge.checkUpdates({ trigger: 'manual' });
+    await h.runtimes.whenUpdatesIdle();
+    assert.equal(h.calls.upgrade.length, 0);
+    const manualById = Object.fromEntries(manual.items.map((i) => [i.id, i]));
+    assert.equal(manualById.claude.available, true);
+    assert.equal(manualById.claude.updateStatus, 'idle');
+    assert.equal(manualById.codex.available, true);
+    assert.equal(manualById.codex.updateStatus, 'idle');
+
+    // Background check defers busy claude and auto-enqueues idle codex.
+    await h.bridge.checkUpdates();
+    await h.runtimes.whenUpdatesIdle();
+    assert.deepEqual(
+      h.calls.upgrade.map((c) => c.bin),
+      ['codex'],
+    );
+    const bgById = Object.fromEntries(h.bridge.getUpdateState().items.map((i) => [i.id, i]));
+    assert.equal(bgById.claude.updateStatus, 'deferred');
+    assert.equal(bgById.claude.deferred, true);
+
+    // Manual re-check after claude is updated externally clears its stale deferral
+    // without enqueueing anything new.
+    versions.claude = '1.1.0';
+    counts = { claude: 0 };
+    await h.bridge.checkUpdates({ trigger: 'manual' });
+    await h.runtimes.whenUpdatesIdle();
+    assert.deepEqual(
+      h.calls.upgrade.map((c) => c.bin),
+      ['codex'],
+    );
+    const afterManual = Object.fromEntries(h.bridge.getUpdateState().items.map((i) => [i.id, i]));
+    assert.equal(afterManual.claude.available, false);
+    assert.equal(afterManual.claude.updateStatus, 'idle');
+    assert.equal(afterManual.claude.deferred, false);
   });
 });

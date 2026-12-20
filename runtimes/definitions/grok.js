@@ -434,11 +434,7 @@ function grokNameFromSelector(selector) {
 async function checkGrokUpdate(ctx) {
   const res = await ctx.execCli('grok', ['update', '--check', '--json'], { timeout: 15000 });
   if (!res || !res.ok) {
-    const detail = (
-      (res && (res.stderr || res.stdout || (res.error && res.error.message))) ||
-      ''
-    ).trim();
-    return { ok: false, error: detail || 'grok update check failed' };
+    return { ok: false, error: kit.cliErrorDetail(res, 'grok update check failed') };
   }
   let data = null;
   try {
@@ -449,35 +445,10 @@ async function checkGrokUpdate(ctx) {
   if (!data || typeof data !== 'object') {
     return { ok: false, error: 'Empty grok update check response' };
   }
-  const latest = kit.normalizeVersion(
-    data.latest ??
-      data.latestVersion ??
-      data.latest_version ??
-      data.newVersion ??
-      data.new_version ??
-      data.targetVersion ??
-      data.target_version,
-  );
-  const current = kit.normalizeVersion(
-    data.current ??
-      data.currentVersion ??
-      data.current_version ??
-      data.installed ??
-      data.installedVersion ??
-      data.installed_version,
-  );
+  const latest = kit.normalizeVersion(data.latestVersion ?? data.latest);
+  const current = kit.normalizeVersion(data.currentVersion ?? data.current);
   const explicitAvailable =
-    typeof data.updateAvailable === 'boolean'
-      ? data.updateAvailable
-      : typeof data.update_available === 'boolean'
-        ? data.update_available
-        : typeof data.available === 'boolean'
-          ? data.available
-          : typeof data.upToDate === 'boolean'
-            ? !data.upToDate
-            : typeof data.up_to_date === 'boolean'
-              ? !data.up_to_date
-              : undefined;
+    typeof data.updateAvailable === 'boolean' ? data.updateAvailable : undefined;
   return { ok: true, latest, current, available: explicitAvailable };
 }
 

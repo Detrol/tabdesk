@@ -258,13 +258,17 @@ function normalizeRuntimeInput(raw) {
   return raw === 'gemini' ? 'antigravity' : raw;
 }
 
-function resolveTerminalLaunch(intent = {}) {
-  const pathEnv = process.env.PATH || '';
-  const internalLaunch = resolveInternalTerminalTask(intent, {
-    pathEnv,
+function resolveMainInternalTask(intent) {
+  return resolveInternalTerminalTask(intent, {
+    pathEnv: process.env.PATH || '',
     updateInstallCommand: () => updater.installCommand(),
     resolveRuntimeUpgrade: (runtimeId) => runtimes.resolveUpgradeTerminalCommand(runtimeId),
   });
+}
+
+function resolveTerminalLaunch(intent = {}) {
+  const pathEnv = process.env.PATH || '';
+  const internalLaunch = resolveMainInternalTask(intent);
   if (internalLaunch) return internalLaunch;
   if (!intent.cwd) {
     return {
@@ -444,7 +448,7 @@ function registerRuntimeBridgeIpc() {
     await runtimes.refreshActiveSessions();
     return runtimeBridge.getUpdateState();
   });
-  ipcMain.handle('runtimes:updates-check', () => checkRuntimeUpdates());
+  ipcMain.handle('runtimes:updates-check', () => checkRuntimeUpdates({ trigger: 'manual' }));
   ipcMain.handle('runtimes:update', (_event, args) =>
     runtimeBridge.updateRuntime(args && typeof args.runtimeId === 'string' ? args.runtimeId : '', {
       confirmed: Boolean(args && args.confirmed),
@@ -1147,9 +1151,9 @@ async function checkForUpdate(_win, options) {
   return { ok: true, state: updateState };
 }
 
-async function checkRuntimeUpdates() {
+async function checkRuntimeUpdates(opts = {}) {
   try {
-    return await runtimeBridge.checkUpdates();
+    return await runtimeBridge.checkUpdates(opts);
   } catch (err) {
     log.warn('runtime update check failed', { error: err });
     return runtimeBridge.getUpdateState();
@@ -2602,14 +2606,10 @@ app.whenReady().then(async () => {
         : payload && typeof payload.runtimeId === 'string'
           ? payload.runtimeId
           : '';
-    const task = resolveInternalTerminalTask(
-      { internalTask: 'runtime-update', runtimeId },
-      {
-        pathEnv: process.env.PATH || '',
-        updateInstallCommand: () => updater.installCommand(),
-        resolveRuntimeUpgrade: (id) => runtimes.resolveUpgradeTerminalCommand(id),
-      },
-    );
+    const task = resolveMainInternalTask({
+      internalTask: 'runtime-update',
+      internalRuntimeId: runtimeId,
+    });
     if (!task || !task.ok) {
       return { ok: false, error: (task && task.error) || 'runtime-update-unavailable' };
     }

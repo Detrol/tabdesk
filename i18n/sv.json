@@ -151,7 +151,6 @@
   "update.runtimes.uncheckable": "Kan inte förkontrollera",
   "update.runtimes.checkFailed": "Kontrollen misslyckades: {error}",
   "update.runtimes.installer": "Installerad via {installer}",
-  "update.runtimes.installerUnknown": "Installationsmetod okänd",
   "update.runtimes.installerUnknownNote": "Installationsmetoden kunde inte identifieras. Uppdatera den här runtimen manuellt.",
   "update.runtimes.update": "Uppdatera",
   "update.runtimes.updateAll": "Uppdatera alla",

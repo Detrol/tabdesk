@@ -1405,12 +1405,13 @@ function materialize(t) {
         id,
         cwd: t.cwd || null,
         projectPath: t.projectCwd || t.cwd || null,
-        runtimeId: t.internalTask ? t.internalRuntimeId || null : runningRuntimeId,
+        runtimeId: t.internalTask ? null : runningRuntimeId,
         session: t.session || null,
         name: t.name,
         resume: t.resume || null,
         options: t.internalTask ? null : runningOptions,
         internalTask: t.internalTask || null,
+        internalRuntimeId: t.internalTask === 'runtime-update' ? t.internalRuntimeId || null : null,
       });
       backendStarted = true;
       scheduleSync();
@@ -1498,12 +1499,13 @@ function materialize(t) {
       rows: term.rows,
       cwd: t.cwd || null,
       projectPath: t.projectCwd || t.cwd || null,
-      runtimeId: t.internalTask ? t.internalRuntimeId || null : runningRuntimeId,
+      runtimeId: t.internalTask ? null : runningRuntimeId,
       session: t.session || null,
       name: t.name,
       resume: t.resume || null,
       options: t.internalTask ? null : runningOptions,
       internalTask: t.internalTask || null,
+      internalRuntimeId: t.internalTask === 'runtime-update' ? t.internalRuntimeId || null : null,
     });
     backendStarted = true;
     term.onData((data) => window.api.sendInput(id, data));
