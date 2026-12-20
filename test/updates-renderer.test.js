@@ -846,7 +846,35 @@ describe('unified Updates window Run in terminal fallback', () => {
 });
 
 describe('Settings Updates entry points and locale parity', () => {
-  it('exposes openUpdate in settings-preload and buttons in both General and About', () => {
+  it('renders deferred runtime row state with badge and waiting note', () => {
+    const t = makeT(en);
+    const model = runtimeRowModel(
+      {
+        id: 'r1',
+        label: 'Alpha Tool',
+        installedVersion: '1.0.0',
+        latestVersion: '1.2.0',
+        checkable: true,
+        available: true,
+        status: 'available',
+        upgradable: true,
+        activeSessions: 2,
+        updateStatus: 'deferred',
+        deferred: true,
+      },
+      t,
+    );
+    assert.equal(model.versionText, '1.0.0 → 1.2.0');
+    assert.equal(model.badgeKind, 'deferred');
+    assert.equal(model.badgeText, en['update.runtimes.deferred']);
+    assert.equal(model.deferredNote, en['update.runtimes.deferredNote']);
+    assert.equal(model.sessionsText, '2 active sessions');
+    assert.equal(model.buttonDisabled, false);
+    assert.equal(model.buttonText, 'Update');
+    assert.equal(model.buttonPrimary, false);
+  });
+
+  it('exposes openUpdate and setAutoUpdateRuntimes in settings-preload and checkbox beside Updates in General', () => {
     const root = path.join(__dirname, '..');
     const preload = fs.readFileSync(path.join(root, 'settings-preload.js'), 'utf8');
     const html = fs.readFileSync(path.join(root, 'renderer', 'settings.html'), 'utf8');
@@ -854,12 +882,18 @@ describe('Settings Updates entry points and locale parity', () => {
 
     assert.match(preload, /openUpdate:\s*\(\)\s*=>\s*ipcRenderer\.invoke\('update:open'\)/);
     assert.match(
+      preload,
+      /setAutoUpdateRuntimes:\s*\(on\)\s*=>\s*ipcRenderer\.invoke\('runtimes:set-auto-update'/,
+    );
+    assert.match(
       html,
-      /data-section="general"[\s\S]*id="st-updates-general"[\s\S]*data-section="about"[\s\S]*id="st-updates-about"/,
+      /data-section="general"[\s\S]*id="st-updates-general"[\s\S]*id="st-auto-update-runtimes"[\s\S]*data-section="about"[\s\S]*id="st-updates-about"/,
     );
     assert.match(js, /st-updates-general/);
     assert.match(js, /st-updates-about/);
+    assert.match(js, /st-auto-update-runtimes/);
     assert.match(js, /window\.api\.openUpdate/);
+    assert.match(js, /window\.api\.setAutoUpdateRuntimes/);
   });
 
   it('keeps exact key parity between English and Swedish locale bundles', () => {

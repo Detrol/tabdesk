@@ -21,6 +21,7 @@ const DEFAULTS = {
   projectsDir: null,
   language: 'system',
   defaultRuntime: null,
+  autoUpdateRuntimes: false,
   projectModels: {},
   projectEfforts: {},
   projectAutonomies: {},

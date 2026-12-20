@@ -457,6 +457,7 @@ function createUpdateTracker({
   installedDefinitions,
   execUpgrade,
   getActiveSessionCounts,
+  isAutoUpdateEnabled = () => false,
   emit,
 }) {
   let checking = false;
@@ -470,6 +471,7 @@ function createUpdateTracker({
   let resolveIdle = null;
   const queue = [];
   const queuedSet = new Set();
+  const deferredSet = new Set();
   const itemsById = new Map();
 
   function upgradeMetaFor(def) {
@@ -483,10 +485,31 @@ function createUpdateTracker({
 
   function updateStateOf(id, existing = null) {
     if (activeRuntimeId === id) {
-      return { updateStatus: 'updating', updateError: null, updateOutput: null, updating: true };
+      return {
+        updateStatus: 'updating',
+        updateError: null,
+        updateOutput: null,
+        updating: true,
+        deferred: false,
+      };
     }
     if (queuedSet.has(id)) {
-      return { updateStatus: 'queued', updateError: null, updateOutput: null, updating: true };
+      return {
+        updateStatus: 'queued',
+        updateError: null,
+        updateOutput: null,
+        updating: true,
+        deferred: false,
+      };
+    }
+    if (deferredSet.has(id)) {
+      return {
+        updateStatus: 'deferred',
+        updateError: null,
+        updateOutput: null,
+        updating: false,
+        deferred: true,
+      };
     }
     if (existing) {
       const updateStatus = existing.updateStatus || 'idle';
@@ -495,9 +518,16 @@ function createUpdateTracker({
         updateError: existing.updateError || null,
         updateOutput: existing.updateOutput || null,
         updating: updateStatus === 'queued' || updateStatus === 'updating',
+        deferred: false,
       };
     }
-    return { updateStatus: 'idle', updateError: null, updateOutput: null, updating: false };
+    return {
+      updateStatus: 'idle',
+      updateError: null,
+      updateOutput: null,
+      updating: false,
+      deferred: false,
+    };
   }
 
   function buildItemBase(def, overrides = {}) {
@@ -534,10 +564,15 @@ function createUpdateTracker({
     const items = installed.map((def) => {
       const existing = itemsById.get(def.id);
       if (existing) {
+        const isQueuedOrUpdating =
+          existing.updateStatus === 'queued' || existing.updateStatus === 'updating';
+        const deferred = deferredSet.has(def.id) && !isQueuedOrUpdating;
         return {
           ...existing,
           activeSessions: activeCounts[def.id] || 0,
-          updating: existing.updateStatus === 'queued' || existing.updateStatus === 'updating',
+          deferred,
+          updateStatus: deferred ? 'deferred' : existing.updateStatus,
+          updating: isQueuedOrUpdating,
         };
       }
       return buildItemBase(def);
@@ -678,6 +713,134 @@ function createUpdateTracker({
     };
   }
 
+  function isAutoUpdateEligible(def, item) {
+    if (!def || !item || !item.checkable || !item.available) return false;
+    return upgradeMetaFor(def).upgradable;
+  }
+
+  function resetDeferredItem(id) {
+    deferredSet.delete(id);
+    const existing = itemsById.get(id);
+    if (existing && existing.updateStatus === 'deferred') {
+      itemsById.set(id, {
+        ...existing,
+        updateStatus: 'idle',
+        deferred: false,
+        updateError: null,
+        updateOutput: null,
+        updating: false,
+      });
+      return true;
+    }
+    return false;
+  }
+
+  function clearAllDeferrals() {
+    let changed = false;
+    for (const id of [...deferredSet]) {
+      if (resetDeferredItem(id)) changed = true;
+    }
+    for (const [id, item] of itemsById.entries()) {
+      if (item && item.updateStatus === 'deferred') {
+        itemsById.set(id, { ...item, updateStatus: 'idle', deferred: false, updating: false });
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function applyAutoUpdatePolicy() {
+    if (disposed) return false;
+    if (!isAutoUpdateEnabled()) {
+      return clearAllDeferrals();
+    }
+    const installed = installedDefinitions();
+    const presentIds = new Set(installed.map((d) => d.id));
+    let changed = false;
+    for (const id of [...deferredSet]) {
+      if (!presentIds.has(id)) {
+        deferredSet.delete(id);
+        changed = true;
+      }
+    }
+    const toQueue = [];
+    for (const def of installed) {
+      const item = itemsById.get(def.id);
+      if (!isAutoUpdateEligible(def, item)) {
+        if (deferredSet.has(def.id) || (item && item.updateStatus === 'deferred')) {
+          if (resetDeferredItem(def.id)) changed = true;
+        }
+        continue;
+      }
+      if (queuedSet.has(def.id) || activeRuntimeId === def.id) continue;
+      if ((activeCounts[def.id] || 0) === 0) {
+        deferredSet.delete(def.id);
+        toQueue.push(def.id);
+      } else if (!deferredSet.has(def.id) || item.updateStatus !== 'deferred') {
+        deferredSet.add(def.id);
+        itemsById.set(def.id, {
+          ...item,
+          updateStatus: 'deferred',
+          deferred: true,
+          updateError: null,
+          updateOutput: null,
+          updating: false,
+        });
+        changed = true;
+      }
+    }
+    if (toQueue.length > 0) {
+      enqueueIds(toQueue);
+      return true;
+    }
+    return changed;
+  }
+
+  function setAutoUpdateEnabled(enabled) {
+    if (disposed) return buildSnapshot();
+    if (!enabled) {
+      if (clearAllDeferrals()) emitSnapshot();
+      return buildSnapshot();
+    }
+    if (applyAutoUpdatePolicy()) emitSnapshot();
+    return buildSnapshot();
+  }
+
+  async function onSessionsChanged() {
+    if (disposed) return buildSnapshot();
+    const prevJson = JSON.stringify(activeCounts);
+    await refreshActiveSessions({ emitChange: false });
+    let changed = JSON.stringify(activeCounts) !== prevJson;
+    if (!isAutoUpdateEnabled()) {
+      if (clearAllDeferrals()) changed = true;
+      if (changed) emitSnapshot();
+      return buildSnapshot();
+    }
+    const toQueue = [];
+    for (const id of [...deferredSet]) {
+      const def = installedDefinitions().find((d) => d.id === id);
+      const item = def ? itemsById.get(id) : null;
+      if (!def || !isAutoUpdateEligible(def, item)) {
+        if (resetDeferredItem(id)) changed = true;
+        continue;
+      }
+      if (queuedSet.has(id) || activeRuntimeId === id) {
+        deferredSet.delete(id);
+        continue;
+      }
+      if ((activeCounts[id] || 0) === 0) {
+        deferredSet.delete(id);
+        toQueue.push(id);
+      }
+    }
+    if (toQueue.length > 0) {
+      enqueueIds(toQueue);
+    } else if (changed) {
+      emitSnapshot();
+    }
+    return buildSnapshot();
+  }
+
   function checkUpdates() {
     if (inFlight) return inFlight;
     checking = true;
@@ -717,6 +880,7 @@ function createUpdateTracker({
         }
         checkedAt = checkedAtIso;
         checking = false;
+        applyAutoUpdatePolicy();
         const snapshot = buildSnapshot();
         emitSnapshot();
         return snapshot;
@@ -887,12 +1051,14 @@ function createUpdateTracker({
       }
       const def = installedDefinitions().find((d) => d.id === id);
       if (!def) continue;
+      deferredSet.delete(id);
       queuedSet.add(id);
       queue.push(id);
       itemsById.set(
         id,
         buildItemBase(def, {
           updateStatus: 'queued',
+          deferred: false,
           updateError: null,
           updateOutput: null,
           updating: true,
@@ -980,6 +1146,7 @@ function createUpdateTracker({
     disposed = true;
     queue.length = 0;
     queuedSet.clear();
+    deferredSet.clear();
     itemsById.clear();
     if (resolveIdle) {
       const done = resolveIdle;
@@ -993,6 +1160,8 @@ function createUpdateTracker({
     getState: buildSnapshot,
     checkUpdates,
     refreshActiveSessions,
+    onSessionsChanged,
+    setAutoUpdateEnabled,
     updateRuntime,
     updateAllRuntimes,
     whenIdle,
@@ -2108,6 +2277,7 @@ function createAgentRuntimes(options = {}) {
     installedDefinitions,
     execUpgrade,
     getActiveSessionCounts,
+    isAutoUpdateEnabled: () => settings.get('autoUpdateRuntimes') === true,
     emit,
   });
 
@@ -2161,6 +2331,8 @@ function createAgentRuntimes(options = {}) {
     getUpdateState: updateTracker.getState,
     checkUpdates: updateTracker.checkUpdates,
     refreshActiveSessions: updateTracker.refreshActiveSessions,
+    onSessionsChanged: updateTracker.onSessionsChanged,
+    setAutoUpdateEnabled: updateTracker.setAutoUpdateEnabled,
     updateRuntime: updateTracker.updateRuntime,
     updateAllRuntimes: updateTracker.updateAllRuntimes,
     whenUpdatesIdle: updateTracker.whenIdle,
