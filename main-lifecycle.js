@@ -504,7 +504,40 @@ function createRootTransitionFinalizer({
   };
 }
 
+function collectActiveRuntimeSessionCounts({
+  tabs = [],
+  attachedSessions = [],
+  liveSessions = null,
+  runtimeForSession,
+} = {}) {
+  const seen = new Set();
+  if (Array.isArray(tabs)) {
+    for (const rec of tabs) {
+      if (rec && typeof rec.session === 'string' && rec.session) seen.add(rec.session);
+    }
+  }
+  if (attachedSessions && typeof attachedSessions[Symbol.iterator] === 'function') {
+    for (const name of attachedSessions) {
+      if (typeof name === 'string' && name) seen.add(name);
+    }
+  }
+  if (liveSessions && typeof liveSessions === 'object') {
+    for (const name of Object.keys(liveSessions)) {
+      if (name) seen.add(name);
+    }
+  }
+  const counts = {};
+  if (typeof runtimeForSession !== 'function') return counts;
+  for (const name of seen) {
+    const runtimeId = runtimeForSession(name);
+    if (typeof runtimeId !== 'string' || !runtimeId) continue;
+    counts[runtimeId] = (counts[runtimeId] || 0) + 1;
+  }
+  return counts;
+}
+
 module.exports = {
+  collectActiveRuntimeSessionCounts,
   commitRootTransition,
   createRendererLeaveGate,
   createWindowLeaveGuard,

@@ -47,6 +47,38 @@ function detectAiderInstaller(ctx) {
   return null;
 }
 
+const AIDER_UPGRADES = {
+  'uv-tool': { bin: 'uv', args: ['tool', 'upgrade', 'aider-chat'] },
+  pipx: { bin: 'pipx', args: ['upgrade', 'aider-chat'] },
+  pip: { bin: 'pip', args: ['install', '-U', 'aider-chat'] },
+};
+
+function resolveAiderUpgrade(ctx) {
+  const installer = detectAiderInstaller(ctx);
+  const spec = installer && AIDER_UPGRADES[installer];
+  if (!spec) {
+    return {
+      ok: false,
+      bin: null,
+      args: null,
+      command: null,
+      upgradeCommand: null,
+      installer: null,
+      reason: 'unrecognized-installer',
+    };
+  }
+  const command = kit.formatCommand([spec.bin, ...spec.args]);
+  return {
+    ok: true,
+    bin: spec.bin,
+    args: [...spec.args],
+    command,
+    upgradeCommand: command,
+    installer,
+    reason: null,
+  };
+}
+
 module.exports = {
   id: 'aider',
   label: 'Aider',
@@ -66,5 +98,6 @@ module.exports = {
     versionArgs: ['--version'],
     check: kit.pypiLatestCheck('aider-chat'),
     detectInstaller: detectAiderInstaller,
+    upgrade: resolveAiderUpgrade,
   },
 };

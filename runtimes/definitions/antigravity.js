@@ -485,6 +485,7 @@ module.exports = {
   },
   updates: {
     versionArgs: ['--version'],
+    upgrade: kit.staticUpgrade('agy', ['update']),
   },
   sessions: {
     list: listAntigravitySessions,

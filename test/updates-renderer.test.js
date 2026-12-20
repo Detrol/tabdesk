@@ -102,6 +102,11 @@ function makeFakeDocument() {
     'up-recheck': makeFakeElement('button', 'up-recheck'),
     'up-close': makeFakeElement('button', 'up-close'),
     'up-runtimes-lead': makeFakeElement('p', 'up-runtimes-lead'),
+    'up-runtimes-all': makeFakeElement('button', 'up-runtimes-all', ['hidden']),
+    'up-confirm': makeFakeElement('div', 'up-confirm', ['hidden']),
+    'up-confirm-text': makeFakeElement('p', 'up-confirm-text'),
+    'up-confirm-yes': makeFakeElement('button', 'up-confirm-yes'),
+    'up-confirm-cancel': makeFakeElement('button', 'up-confirm-cancel'),
     'up-runtimes-list': makeFakeElement('div', 'up-runtimes-list'),
   };
   const docListeners = new Map();
@@ -295,6 +300,229 @@ describe('unified Updates window controller', () => {
     );
     assert.equal(current.versionText, '4.0.0');
     assert.equal(current.badgeText, 'Up to date');
+
+    const busy = runtimeRowModel(
+      {
+        id: 'r5',
+        label: 'Tool Five',
+        installedVersion: '5.0.0',
+        checkable: false,
+        available: false,
+        status: 'uncheckable',
+        upgradable: true,
+        activeSessions: 2,
+        updateStatus: 'updating',
+      },
+      t,
+    );
+    assert.equal(busy.sessionsText, '2 active sessions');
+    assert.equal(busy.buttonDisabled, true);
+    assert.equal(busy.badgeKind, 'updating');
+    assert.equal(busy.badgeText, 'Updating…');
+
+    const unknownInstaller = runtimeRowModel(
+      {
+        id: 'r6',
+        label: 'Tool Six',
+        installedVersion: '6.0.0',
+        latestVersion: '6.1.0',
+        checkable: true,
+        available: true,
+        status: 'available',
+        upgradable: false,
+        upgradeReason: 'unrecognized-installer',
+        updateStatus: 'idle',
+      },
+      t,
+    );
+    assert.equal(unknownInstaller.buttonDisabled, true);
+    assert.match(unknownInstaller.installerText, /Installer not recognized/i);
+
+    const failedUpdate = runtimeRowModel(
+      {
+        id: 'r7',
+        label: 'Tool Seven',
+        installedVersion: '7.0.0',
+        latestVersion: '7.1.0',
+        checkable: true,
+        available: true,
+        status: 'available',
+        upgradable: true,
+        updateStatus: 'error',
+        updateError: 'exit code 1',
+        updateOutput: 'stderr tail here',
+      },
+      t,
+    );
+    assert.equal(failedUpdate.badgeKind, 'error');
+    assert.equal(failedUpdate.badgeText, 'Update failed');
+    assert.equal(failedUpdate.errorText, 'Update failed: exit code 1');
+    assert.equal(failedUpdate.outputText, 'stderr tail here');
+    assert.equal(failedUpdate.buttonDisabled, false);
+  });
+});
+
+describe('unified Updates window manual updates and confirmation', () => {
+  const t = makeT(en);
+
+  it('supports Update, Update all, active-Session confirmation, Escape cancel, and live row status/output updates', async () => {
+    const doc = makeFakeDocument();
+    const calls = { update: [], updateAll: [], closed: 0 };
+    let changedCb = null;
+
+    const initialState = {
+      checkedAt: '2026-12-20T13:00:00.000Z',
+      checking: false,
+      availableCount: 2,
+      items: [
+        {
+          id: 'r1',
+          label: 'Alpha',
+          installedVersion: '1.0.0',
+          latestVersion: '1.2.0',
+          checkable: true,
+          available: true,
+          status: 'available',
+          upgradable: true,
+          activeSessions: 1,
+          updateStatus: 'idle',
+        },
+        {
+          id: 'r2',
+          label: 'Beta',
+          installedVersion: '2.0.0',
+          checkable: false,
+          available: false,
+          status: 'uncheckable',
+          upgradable: true,
+          activeSessions: 0,
+          updateStatus: 'idle',
+        },
+        {
+          id: 'r3',
+          label: 'Gamma',
+          installedVersion: '3.0.0',
+          latestVersion: '3.5.0',
+          checkable: true,
+          available: true,
+          status: 'available',
+          upgradable: false,
+          upgradeReason: 'unrecognized-installer',
+          activeSessions: 0,
+          updateStatus: 'idle',
+        },
+      ],
+    };
+
+    const api = {
+      getUpdateState: async () => ({
+        ok: true,
+        state: { configured: true, available: false, running: '0.5.0', baseline: '0.5.0', latest: '0.5.0' },
+      }),
+      checkForUpdate: async () => ({
+        ok: true,
+        state: { configured: true, available: false, running: '0.5.0', baseline: '0.5.0', latest: '0.5.0' },
+      }),
+      runUpdate: async () => ({ ok: true, version: '0.5.0' }),
+      openInTerminal: async () => ({ ok: true }),
+      restartApp: () => {},
+      onProgress: () => () => {},
+      onUpdateAvailable: () => () => {},
+      close: () => {
+        calls.closed += 1;
+      },
+    };
+
+    const runtimes = {
+      getUpdateState: async () => initialState,
+      checkUpdates: async () => initialState,
+      updateRuntime: async (runtimeId, opts = {}) => {
+        calls.update.push({ runtimeId, confirmed: Boolean(opts.confirmed) });
+        if (runtimeId === 'r1' && !opts.confirmed) {
+          return {
+            ok: false,
+            needsConfirmation: true,
+            busy: [{ id: 'r1', name: 'Alpha', count: 1 }],
+          };
+        }
+        return { ok: true, queued: [runtimeId], skipped: [] };
+      },
+      updateAllRuntimes: async (opts = {}) => {
+        calls.updateAll.push({ confirmed: Boolean(opts.confirmed) });
+        if (!opts.confirmed) {
+          return {
+            ok: false,
+            needsConfirmation: true,
+            busy: [{ id: 'r1', name: 'Alpha', count: 1 }],
+          };
+        }
+        return { ok: true, queued: ['r1'], skipped: [] };
+      },
+      onChanged: (cb) => {
+        changedCb = cb;
+        return () => {};
+      },
+    };
+
+    const controller = mountUpdateWindow({
+      window: { t, api, runtimes, ui: { onChange: () => () => {} } },
+      document: doc,
+    });
+    await controller.ready;
+
+    // Update all visible because r1 is checkable + available + upgradable.
+    assert.equal(doc.ids['up-runtimes-all'].classList.contains('hidden'), false);
+    const rows = doc.ids['up-runtimes-list'].children;
+    assert.equal(rows.length, 3);
+    const findButton = (row) => row.children[0].children.find((el) => el.tagName === 'BUTTON');
+    assert.equal(findButton(rows[0]).disabled, false);
+    assert.equal(findButton(rows[1]).disabled, false); // trigger-only still updatable
+    assert.equal(findButton(rows[2]).disabled, true); // unrecognized installer disabled
+
+    // Clicking Update on busy runtime opens inline confirmation banner.
+    await findButton(rows[0]).trigger('click');
+    assert.equal(doc.ids['up-confirm'].classList.contains('hidden'), false);
+    assert.match(doc.ids['up-confirm-text'].textContent, /Alpha/);
+    assert.match(doc.ids['up-confirm-text'].textContent, /1 active session/);
+
+    // Escape cancels confirmation without closing the window.
+    await doc.trigger('keydown', { key: 'Escape' });
+    assert.equal(doc.ids['up-confirm'].classList.contains('hidden'), true);
+    assert.equal(calls.closed, 0);
+    assert.deepEqual(calls.update, [{ runtimeId: 'r1', confirmed: false }]);
+
+    // Clicking Update all opens confirmation, then confirming calls with confirmed: true.
+    await doc.ids['up-runtimes-all'].trigger('click');
+    assert.equal(doc.ids['up-confirm'].classList.contains('hidden'), false);
+    await doc.ids['up-confirm-yes'].trigger('click');
+    assert.equal(doc.ids['up-confirm'].classList.contains('hidden'), true);
+    assert.deepEqual(calls.updateAll, [{ confirmed: false }, { confirmed: true }]);
+
+    // Cancel button clears banner cleanly.
+    await findButton(rows[0]).trigger('click');
+    await doc.ids['up-confirm-cancel'].trigger('click');
+    assert.equal(doc.ids['up-confirm'].classList.contains('hidden'), true);
+    assert.equal(calls.update.length, 2);
+
+    // Live error update renders inline output tail on row.
+    changedCb({
+      type: 'updates',
+      updates: {
+        ...initialState,
+        items: [
+          {
+            ...initialState.items[0],
+            updateStatus: 'error',
+            updateError: 'boom',
+            updateOutput: 'line 1\nline 2',
+          },
+          initialState.items[1],
+          initialState.items[2],
+        ],
+      },
+    });
+    const updatedRow0 = doc.ids['up-runtimes-list'].children[0];
+    assert.ok(updatedRow0.children.some((el) => el.textContent === 'line 1\nline 2'));
   });
 
   it('mounts both sections and refreshes TabDesk and all runtimes on Check again', async () => {

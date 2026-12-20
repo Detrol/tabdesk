@@ -880,6 +880,7 @@ module.exports = {
   updates: {
     versionArgs: ['--version'],
     check: kit.npmLatestCheck('@openai/codex'),
+    upgrade: kit.staticUpgrade('codex', ['update']),
   },
   sessions: {
     list: listCodexSessions,

@@ -16,6 +16,13 @@ try {
 contextBridge.exposeInMainWorld('runtimes', {
   getUpdateState: () => ipcRenderer.invoke('runtimes:updates-state'),
   checkUpdates: () => ipcRenderer.invoke('runtimes:updates-check'),
+  updateRuntime: (runtimeId, opts) =>
+    ipcRenderer.invoke('runtimes:update', {
+      runtimeId,
+      confirmed: Boolean(opts && opts.confirmed),
+    }),
+  updateAllRuntimes: (opts) =>
+    ipcRenderer.invoke('runtimes:update-all', { confirmed: Boolean(opts && opts.confirmed) }),
   onChanged: (cb) => {
     const listener = (_event, data) => cb(data);
     ipcRenderer.on('runtimes:changed', listener);

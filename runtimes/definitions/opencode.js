@@ -532,6 +532,7 @@ module.exports = {
   updates: {
     versionArgs: ['--version'],
     check: kit.githubReleaseLatestCheck('anomalyco/opencode'),
+    upgrade: kit.staticUpgrade('opencode', ['upgrade']),
   },
   sessions: {
     list: listOpencodeSessions,

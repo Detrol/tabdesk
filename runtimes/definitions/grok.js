@@ -508,6 +508,7 @@ module.exports = {
   updates: {
     versionArgs: ['--version'],
     check: checkGrokUpdate,
+    upgrade: kit.staticUpgrade('grok', ['update']),
   },
   sessions: {
     list: listGrokSessions,

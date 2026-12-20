@@ -465,6 +465,7 @@ module.exports = {
   updates: {
     versionArgs: ['--version'],
     check: kit.npmLatestCheck('@anthropic-ai/claude-code'),
+    upgrade: kit.staticUpgrade('claude', ['update']),
   },
   sessions: {
     list: listClaudeSessions,
