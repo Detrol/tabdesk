@@ -91,6 +91,17 @@ app.on('ready', () => {
   check('exclusive collision leaves target bytes prior', fs.readFileSync(target).equals(priorBytes));
   try { if (collisionPath) fs.unlinkSync(collisionPath); } catch (_) { /* test cleanup */ }
 
+  check('autoUpdateRuntimes defaults to false', settings.DEFAULTS.autoUpdateRuntimes === false);
+  check('autoUpdateRuntimes reads false by default', settings.get('autoUpdateRuntimes') === false);
+  check('autoUpdateRuntimes persists atomically', settings.set('autoUpdateRuntimes', true) === true);
+  let persisted = null;
+  try { persisted = JSON.parse(fs.readFileSync(target, 'utf8')); } catch (_) { /* reported below */ }
+  check('autoUpdateRuntimes written to disk', persisted?.autoUpdateRuntimes === true);
+  check('settings target keeps private mode after autoUpdateRuntimes write',
+    (fs.statSync(target).mode & 0o777) === 0o600);
+  check('no owned temporary file remains after autoUpdateRuntimes write',
+    fs.readdirSync(PROFILE).filter((name) => name.includes('.tabdesk-')).length === 0);
+
   try { fs.rmSync(PROFILE, { recursive: true, force: true }); } catch (_) { /* best effort */ }
   app.exit(failed ? 1 : 0);
 });

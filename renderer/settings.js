@@ -187,6 +187,21 @@ glowBox.addEventListener('change', async () => {
   flashSaved();
 });
 
+const autoUpdateBox = document.getElementById('st-auto-update-runtimes');
+if (autoUpdateBox) {
+  autoUpdateBox.checked = bootSettings.autoUpdateRuntimes === true;
+  autoUpdateBox.addEventListener('change', async () => {
+    const desired = autoUpdateBox.checked;
+    const res = await window.api.setAutoUpdateRuntimes(desired);
+    if (res && res.ok === false) {
+      autoUpdateBox.checked = Boolean(res.autoUpdateRuntimes);
+      return;
+    }
+    bootSettings.autoUpdateRuntimes = desired;
+    flashSaved();
+  });
+}
+
 themeSel.addEventListener('change', async () => {
   currentTheme = themeSel.value;
   await window.api.setTheme(themeSel.value);

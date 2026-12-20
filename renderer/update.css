@@ -139,7 +139,8 @@
   color: var(--accent-2);
 }
 
-.up-rt-badge.queued {
+.up-rt-badge.queued,
+.up-rt-badge.deferred {
   border-color: var(--warn);
   color: var(--warn);
 }

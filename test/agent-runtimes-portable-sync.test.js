@@ -706,4 +706,46 @@ describe('AgentRuntimes.instructions and portable disk/i18n contracts (Seam 1)',
     src.runtimes.dispose();
     dst.runtimes.dispose();
   });
+
+  it('excludes machine-local autoUpdateRuntimes from scan, export, plan, and import', () => {
+    const src = createMachine({
+      homeName: 'src-auto',
+      hostname: 'src-auto-host',
+      settings: { theme: 'dark', language: 'en', autoUpdateRuntimes: true },
+    });
+    const scan = src.runtimes.portable.scan();
+    assert.equal(Object.hasOwn(scan.prefs, 'autoUpdateRuntimes'), false);
+
+    const bundle = src.runtimes.portable.buildBundle();
+    assert.equal(Object.hasOwn(bundle.prefs, 'autoUpdateRuntimes'), false);
+
+    const dst = createMachine({
+      homeName: 'dst-auto',
+      hostname: 'dst-auto-host',
+      settings: { theme: 'system', language: 'system', autoUpdateRuntimes: false },
+    });
+    const crafted = {
+      ...bundle,
+      prefs: { ...bundle.prefs, autoUpdateRuntimes: true },
+    };
+    const plan = dst.runtimes.portable.plan(crafted);
+    assert.equal(
+      plan.prefs.some((entry) => entry.key === 'autoUpdateRuntimes'),
+      false,
+    );
+
+    const applied = dst.runtimes.portable.apply(crafted, {
+      memory: false,
+      instructions: false,
+      runtimeChoices: false,
+      prefs: true,
+    });
+    assert.equal(applied.ok, true);
+    assert.equal(applied.prefsChanged.includes('autoUpdateRuntimes'), false);
+    assert.equal(dst.settings.get('autoUpdateRuntimes'), false);
+    assert.equal(dst.settings.get('theme'), 'dark');
+
+    src.runtimes.dispose();
+    dst.runtimes.dispose();
+  });
 });

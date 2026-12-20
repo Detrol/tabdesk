@@ -30,6 +30,7 @@ function createHarness({
   execUpgrade,
   fetchJson,
   getActiveSessionCounts,
+  settings: initialSettings,
   startTime,
 } = {}) {
   const root = makeTempDir();
@@ -76,10 +77,21 @@ function createHarness({
     return { ok: false, status: 500, data: null, error: new Error('unexpected fetch') };
   };
 
+  const settingsStore = { ...(initialSettings || {}) };
+  const settings = {
+    get: (k) => settingsStore[k],
+    set: (k, v) => {
+      settingsStore[k] = v;
+      return true;
+    },
+    all: () => ({ ...settingsStore }),
+  };
+
   const runtimes = createAgentRuntimes({
     homeDir,
     userDataDir,
     env: { PATH: pathValue !== undefined ? pathValue : binDir },
+    settings,
     ports: {
       clock,
       watchFile: () => () => {},
@@ -98,6 +110,8 @@ function createHarness({
     binDir,
     clock,
     calls,
+    settings,
+    settingsStore,
     runtimes,
     bridge: runtimes.rendererBridge(),
   };
@@ -928,5 +942,245 @@ describe('AgentRuntimes — sequential update queue, verification, and session c
     assert.deepEqual(agyRes, { ok: true, queued: ['antigravity'], skipped: [] });
     await h.runtimes.whenUpdatesIdle();
     assert.equal(h.calls.upgrade.length, 3);
+  });
+});
+
+describe('Agent Runtime auto-update when idle (#20)', () => {
+  it('auto-enqueues only checkable, available, upgradable idle runtimes when autoUpdateRuntimes is true', async () => {
+    const versions = {
+      claude: '1.0.0',
+      codex: '2.0.0',
+      opencode: '1.5.0',
+      agy: '0.1.0',
+      kimi: '0.2.0',
+      'cursor-agent': '0.3.0',
+      aider: '0.80.0',
+    };
+    const h = createHarness({
+      bins: ['claude', 'codex', 'opencode', 'agy', 'kimi', 'cursor-agent', 'aider'],
+      settings: { autoUpdateRuntimes: true },
+      getActiveSessionCounts: () => ({}),
+      execCli: async (bin, args) => {
+        if (args[0] === '--version') return { ok: true, stdout: `${versions[bin]}\n` };
+        return { ok: false, stdout: '', stderr: 'unexpected' };
+      },
+      fetchJson: async (url) => {
+        if (url.includes('claude-code')) return { ok: true, status: 200, data: { version: '1.1.0' } };
+        if (url.includes('codex')) return { ok: true, status: 200, data: { version: '2.0.0' } };
+        if (url.includes('opencode')) return { ok: true, status: 200, data: { tag_name: 'v1.6.0' } };
+        if (url.includes('aider-chat')) return { ok: true, status: 200, data: { info: { version: '0.82.0' } } };
+        return { ok: false, status: 404, data: null };
+      },
+      execUpgrade: async (bin) => {
+        if (bin === 'claude') versions.claude = '1.1.0';
+        if (bin === 'opencode') versions.opencode = '1.6.0';
+        return { ok: true, code: 0, timedOut: false, output: 'ok' };
+      },
+    });
+
+    await h.bridge.checkUpdates();
+    await h.runtimes.whenUpdatesIdle();
+
+    // Only claude and opencode are checkable + available + upgradable.
+    // codex is current; agy/kimi/cursor-agent are trigger-only; aider has unrecognized installer.
+    assert.deepEqual(
+      h.calls.upgrade.map((c) => c.bin),
+      ['claude', 'opencode'],
+    );
+    const byId = Object.fromEntries(h.bridge.getUpdateState().items.map((i) => [i.id, i]));
+    assert.equal(byId.claude.updateStatus, 'done');
+    assert.equal(byId.claude.available, false);
+    assert.equal(byId.opencode.updateStatus, 'done');
+    assert.equal(byId.opencode.available, false);
+    assert.equal(byId.codex.updateStatus, 'idle');
+    assert.equal(byId.antigravity.updateStatus, 'idle');
+    assert.equal(byId.kimi.updateStatus, 'idle');
+    assert.equal(byId.cursor.updateStatus, 'idle');
+    assert.equal(byId.aider.updateStatus, 'idle');
+  });
+
+  it('defers busy eligible runtimes and auto-enqueues them sequentially when their last Session closes', async () => {
+    let counts = { claude: 2, codex: 1 };
+    const versions = { claude: '1.0.0', codex: '2.0.0' };
+    const events = [];
+
+    const h = createHarness({
+      bins: ['claude', 'codex'],
+      settings: { autoUpdateRuntimes: true },
+      getActiveSessionCounts: () => ({ ...counts }),
+      execCli: async (bin, args) => {
+        if (args[0] === '--version') return { ok: true, stdout: `${versions[bin]}\n` };
+        return { ok: false, stdout: '', stderr: 'unexpected' };
+      },
+      fetchJson: async (url) => {
+        if (url.includes('claude-code')) return { ok: true, status: 200, data: { version: '1.1.0' } };
+        if (url.includes('codex')) return { ok: true, status: 200, data: { version: '2.1.0' } };
+        return { ok: false, status: 404, data: null };
+      },
+      execUpgrade: async (bin) => {
+        if (bin === 'claude') versions.claude = '1.1.0';
+        if (bin === 'codex') versions.codex = '2.1.0';
+        return { ok: true, code: 0, timedOut: false, output: 'ok' };
+      },
+    });
+    h.bridge.onChanged((ev) => {
+      if (ev && ev.type === 'updates') events.push(ev.updates);
+    });
+
+    const checked = await h.bridge.checkUpdates();
+    assert.equal(h.calls.upgrade.length, 0);
+    const byId = Object.fromEntries(checked.items.map((i) => [i.id, i]));
+    assert.equal(byId.claude.updateStatus, 'deferred');
+    assert.equal(byId.claude.deferred, true);
+    assert.equal(byId.codex.updateStatus, 'deferred');
+    assert.equal(byId.codex.deferred, true);
+
+    // One Claude session closes, one remains -> still deferred.
+    counts = { claude: 1, codex: 1 };
+    await h.runtimes.onSessionsChanged();
+    await h.runtimes.whenUpdatesIdle();
+    assert.equal(h.calls.upgrade.length, 0);
+    const midById = Object.fromEntries(h.bridge.getUpdateState().items.map((i) => [i.id, i]));
+    assert.equal(midById.claude.updateStatus, 'deferred');
+    assert.equal(midById.claude.activeSessions, 1);
+
+    // Last Claude session closes -> Claude auto-enqueues and finishes; Codex stays deferred.
+    counts = { claude: 0, codex: 1 };
+    events.length = 0;
+    await h.runtimes.onSessionsChanged();
+    await h.runtimes.whenUpdatesIdle();
+    assert.deepEqual(
+      h.calls.upgrade.map((c) => c.bin),
+      ['claude'],
+    );
+    const afterClaude = Object.fromEntries(h.bridge.getUpdateState().items.map((i) => [i.id, i]));
+    assert.equal(afterClaude.claude.updateStatus, 'done');
+    assert.equal(afterClaude.claude.deferred, false);
+    assert.equal(afterClaude.claude.available, false);
+    assert.equal(afterClaude.codex.updateStatus, 'deferred');
+    assert.equal(afterClaude.codex.deferred, true);
+    assert.equal(events.at(-1).availableCount, 1);
+
+    // Last Codex session closes -> Codex auto-enqueues and finishes; availableCount drops to 0.
+    counts = { claude: 0, codex: 0 };
+    await h.runtimes.onSessionsChanged();
+    await h.runtimes.whenUpdatesIdle();
+    assert.deepEqual(
+      h.calls.upgrade.map((c) => c.bin),
+      ['claude', 'codex'],
+    );
+    const finalState = h.bridge.getUpdateState();
+    assert.equal(finalState.availableCount, 0);
+    const afterCodex = Object.fromEntries(finalState.items.map((i) => [i.id, i]));
+    assert.equal(afterCodex.codex.updateStatus, 'done');
+    assert.equal(afterCodex.codex.deferred, false);
+  });
+
+  it('clears pending deferrals when autoUpdateRuntimes is disabled without interrupting in-flight updates', async () => {
+    let counts = { claude: 0, codex: 1 };
+    const versions = { claude: '1.0.0', codex: '2.0.0' };
+    let releaseClaudeUpgrade;
+    const claudeStarted = new Promise((resolve) => {
+      releaseClaudeUpgrade = { started: resolve };
+    });
+    let finishClaude;
+    const claudeGate = new Promise((resolve) => {
+      finishClaude = resolve;
+    });
+
+    const h = createHarness({
+      bins: ['claude', 'codex'],
+      settings: { autoUpdateRuntimes: true },
+      getActiveSessionCounts: () => ({ ...counts }),
+      execCli: async (bin, args) => {
+        if (args[0] === '--version') return { ok: true, stdout: `${versions[bin]}\n` };
+        return { ok: false, stdout: '', stderr: 'unexpected' };
+      },
+      fetchJson: async (url) => {
+        if (url.includes('claude-code')) return { ok: true, status: 200, data: { version: '1.1.0' } };
+        if (url.includes('codex')) return { ok: true, status: 200, data: { version: '2.1.0' } };
+        return { ok: false, status: 404, data: null };
+      },
+      execUpgrade: async (bin) => {
+        if (bin === 'claude') {
+          releaseClaudeUpgrade.started();
+          await claudeGate;
+          versions.claude = '1.1.0';
+          return { ok: true, code: 0, timedOut: false, output: 'claude updated' };
+        }
+        versions.codex = '2.1.0';
+        return { ok: true, code: 0, timedOut: false, output: 'codex updated' };
+      },
+    });
+
+    await h.bridge.checkUpdates();
+    await claudeStarted;
+
+    // Claude is actively updating; Codex is deferred.
+    const mid = Object.fromEntries(h.bridge.getUpdateState().items.map((i) => [i.id, i]));
+    assert.equal(mid.claude.updateStatus, 'updating');
+    assert.equal(mid.codex.updateStatus, 'deferred');
+    assert.equal(mid.codex.deferred, true);
+
+    // Disable auto-update while Claude is in flight.
+    h.settings.set('autoUpdateRuntimes', false);
+    h.runtimes.setAutoUpdateEnabled(false);
+
+    const afterDisable = Object.fromEntries(h.bridge.getUpdateState().items.map((i) => [i.id, i]));
+    assert.equal(afterDisable.claude.updateStatus, 'updating');
+    assert.equal(afterDisable.codex.updateStatus, 'idle');
+    assert.equal(afterDisable.codex.deferred, false);
+
+    // Closing Codex's last session must NOT auto-enqueue it now.
+    counts = { claude: 0, codex: 0 };
+    await h.runtimes.onSessionsChanged();
+
+    // Finish Claude; verify Claude completes cleanly and Codex never ran.
+    finishClaude();
+    await h.runtimes.whenUpdatesIdle();
+
+    assert.deepEqual(
+      h.calls.upgrade.map((c) => c.bin),
+      ['claude'],
+    );
+    const finalById = Object.fromEntries(h.bridge.getUpdateState().items.map((i) => [i.id, i]));
+    assert.equal(finalById.claude.updateStatus, 'done');
+    assert.equal(finalById.codex.updateStatus, 'idle');
+    assert.equal(finalById.codex.available, true);
+  });
+
+  it('clears a deferred state when the user manually confirms an update', async () => {
+    const counts = { codex: 1 };
+    const versions = { codex: '2.0.0' };
+    const h = createHarness({
+      bins: ['codex'],
+      settings: { autoUpdateRuntimes: true },
+      getActiveSessionCounts: () => ({ ...counts }),
+      execCli: async (bin, args) => {
+        if (args[0] === '--version') return { ok: true, stdout: `${versions[bin]}\n` };
+        return { ok: false, stdout: '', stderr: 'unexpected' };
+      },
+      fetchJson: async () => ({ ok: true, status: 200, data: { version: '2.1.0' } }),
+      execUpgrade: async () => {
+        versions.codex = '2.1.0';
+        return { ok: true, code: 0, timedOut: false, output: 'ok' };
+      },
+    });
+
+    await h.bridge.checkUpdates();
+    const before = Object.fromEntries(h.bridge.getUpdateState().items.map((i) => [i.id, i]));
+    assert.equal(before.codex.updateStatus, 'deferred');
+
+    const ask = await h.bridge.updateRuntime('codex');
+    assert.equal(ask.needsConfirmation, true);
+
+    const res = await h.bridge.updateRuntime('codex', { confirmed: true });
+    assert.deepEqual(res, { ok: true, queued: ['codex'], skipped: [] });
+    await h.runtimes.whenUpdatesIdle();
+
+    const after = Object.fromEntries(h.bridge.getUpdateState().items.map((i) => [i.id, i]));
+    assert.equal(after.codex.updateStatus, 'done');
+    assert.equal(after.codex.deferred, false);
+    assert.equal(after.codex.available, false);
   });
 });

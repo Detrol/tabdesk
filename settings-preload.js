@@ -65,6 +65,7 @@ contextBridge.exposeInMainWorld('api', {
   appVersion: () => ipcRenderer.invoke('app:version'),
   openExternal: (url) => ipcRenderer.invoke('site:open-external', url),
   openUpdate: () => ipcRenderer.invoke('update:open'),
+  setAutoUpdateRuntimes: (on) => ipcRenderer.invoke('runtimes:set-auto-update', Boolean(on)),
 
   listProjects: () => ipcRenderer.invoke('projects:list'),
   filesList: () => ipcRenderer.invoke('sync:files-list'),
