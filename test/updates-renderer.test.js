@@ -524,6 +524,201 @@ describe('unified Updates window manual updates and confirmation', () => {
     const updatedRow0 = doc.ids['up-runtimes-list'].children[0];
     assert.ok(updatedRow0.children.some((el) => el.textContent === 'line 1\nline 2'));
   });
+});
+
+describe('unified Updates window Run in terminal fallback', () => {
+  const t = makeT();
+
+  it('shows Run in terminal on failed and unrecognized-installer rows and invokes main', async () => {
+    const failedModel = runtimeRowModel(
+      {
+        id: 'r1',
+        label: 'Alpha',
+        installedVersion: '1.0.0',
+        checkable: true,
+        available: true,
+        status: 'available',
+        upgradable: true,
+        updateStatus: 'error',
+        updateError: 'exit 1',
+      },
+      t,
+    );
+    assert.equal(failedModel.showTerminalButton, true);
+    assert.equal(failedModel.terminalButtonText, 'Run in terminal');
+
+    const unknownModel = runtimeRowModel(
+      {
+        id: 'r3',
+        label: 'Gamma',
+        installedVersion: '0.80.0',
+        checkable: true,
+        available: true,
+        status: 'available',
+        upgradable: false,
+        upgradeReason: 'unrecognized-installer',
+        updateStatus: 'idle',
+      },
+      t,
+    );
+    assert.equal(unknownModel.showTerminalButton, true);
+    assert.equal(unknownModel.terminalButtonText, 'Run in terminal');
+
+    const normalModel = runtimeRowModel(
+      {
+        id: 'r2',
+        label: 'Beta',
+        installedVersion: '1.0.0',
+        checkable: true,
+        available: false,
+        status: 'current',
+        upgradable: true,
+        updateStatus: 'idle',
+      },
+      t,
+    );
+    assert.equal(normalModel.showTerminalButton, false);
+
+    const unsupportedModel = runtimeRowModel(
+      {
+        id: 'r4',
+        label: 'Delta',
+        installedVersion: '1.0.0',
+        checkable: false,
+        available: false,
+        status: 'uncheckable',
+        upgradable: false,
+        upgradeReason: 'unsupported',
+        updateStatus: 'error',
+        updateError: 'nope',
+      },
+      t,
+    );
+    assert.equal(unsupportedModel.showTerminalButton, false);
+
+    const doc = makeFakeDocument();
+    const terminalCalls = [];
+    let closed = 0;
+    let nextResult = { ok: true };
+
+    const api = {
+      getUpdateState: async () => ({
+        ok: true,
+        state: { configured: true, available: false, baseline: '0.5.0' },
+      }),
+      checkForUpdate: async () => ({
+        ok: true,
+        state: { configured: true, available: false, baseline: '0.5.0' },
+      }),
+      runUpdate: async () => ({ ok: true, version: '0.5.0' }),
+      openInTerminal: async () => ({ ok: true }),
+      openRuntimeInTerminal: async (...args) => {
+        terminalCalls.push(args);
+        return nextResult;
+      },
+      restartApp: () => {},
+      onProgress: () => () => {},
+      onUpdateAvailable: () => () => {},
+      close: () => { closed += 1; },
+    };
+
+    const runtimes = {
+      getUpdateState: async () => ({
+        checkedAt: '2026-12-20T13:00:00.000Z',
+        checking: false,
+        availableCount: 2,
+        items: [
+          {
+            id: 'r1',
+            label: 'Alpha',
+            installedVersion: '1.0.0',
+            latestVersion: '1.1.0',
+            checkable: true,
+            available: true,
+            status: 'available',
+            upgradable: true,
+            updateStatus: 'error',
+            updateError: 'permission denied',
+            updateOutput: 'EACCES',
+          },
+          {
+            id: 'r3',
+            label: 'Gamma',
+            installedVersion: '0.80.0',
+            latestVersion: '0.82.0',
+            checkable: true,
+            available: true,
+            status: 'available',
+            upgradable: false,
+            upgradeReason: 'unrecognized-installer',
+            updateStatus: 'idle',
+          },
+          {
+            id: 'r2',
+            label: 'Beta',
+            installedVersion: '2.0.0',
+            latestVersion: '2.0.0',
+            checkable: true,
+            available: false,
+            status: 'current',
+            upgradable: true,
+            updateStatus: 'idle',
+          },
+        ],
+      }),
+      checkUpdates: async () => null,
+      updateRuntime: async () => ({ ok: true }),
+      updateAllRuntimes: async () => ({ ok: true }),
+      onChanged: () => () => {},
+    };
+
+    const controller = mountUpdateWindow({
+      window: { t, api, runtimes, ui: { onChange: () => () => {} } },
+      document: doc,
+    });
+    await controller.ready;
+
+    const findButtonByText = (node, label) => {
+      if (!node) return null;
+      if (node.tagName === 'BUTTON' && node.textContent === label) return node;
+      for (const child of node.children || []) {
+        const hit = findButtonByText(child, label);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    const rows = doc.ids['up-runtimes-list'].children;
+    const r1TermBtn = findButtonByText(rows[0], 'Run in terminal');
+    const r3TermBtn = findButtonByText(rows[1], 'Run in terminal');
+    const r2TermBtn = findButtonByText(rows[2], 'Run in terminal');
+
+    assert.ok(r1TermBtn, 'failed row must render Run in terminal');
+    assert.ok(r3TermBtn, 'unrecognized-installer row must render Run in terminal');
+    assert.equal(r2TermBtn, null, 'current row must not render Run in terminal');
+
+    // Rejection keeps the Updates window open and shows an inline error.
+    nextResult = { ok: false, error: 'not-installed' };
+    await r1TermBtn.trigger('click');
+    assert.deepEqual(terminalCalls, [['r1']]);
+    assert.equal(closed, 0);
+    assert.equal(doc.ids['up-status'].classList.contains('hidden'), false);
+    assert.match(doc.ids['up-status'].textContent, /not-installed/);
+
+    // Success invokes with runtimeId only and closes the Updates window.
+    nextResult = { ok: true };
+    await r3TermBtn.trigger('click');
+    assert.deepEqual(terminalCalls, [['r1'], ['r3']]);
+    assert.equal(closed, 1);
+
+    // update-preload.js must forward only runtimeId, never a command string.
+    const root = path.join(__dirname, '..');
+    const updatePreload = fs.readFileSync(path.join(root, 'update-preload.js'), 'utf8');
+    assert.match(
+      updatePreload,
+      /openRuntimeInTerminal:\s*\(runtimeId\)\s*=>\s*ipcRenderer\.invoke\('update:runtime-terminal',\s*\{\s*runtimeId\s*\}\)/,
+    );
+  });
 
   it('mounts both sections and refreshes TabDesk and all runtimes on Check again', async () => {
     const doc = makeFakeDocument();

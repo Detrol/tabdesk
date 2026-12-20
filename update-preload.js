@@ -52,6 +52,9 @@ contextBridge.exposeInMainWorld('api', {
   runUpdate: () => ipcRenderer.invoke('update:run'),
   // Requests the main-validated update-install task in a TabDesk terminal tab.
   openInTerminal: () => ipcRenderer.invoke('update:terminal'),
+  // Requests the main-validated runtime-update task keyed strictly by runtimeId.
+  openRuntimeInTerminal: (runtimeId) =>
+    ipcRenderer.invoke('update:runtime-terminal', { runtimeId }),
   restartApp: () => ipcRenderer.invoke('update:restart'),
 
   onUpdateAvailable: (cb) => {

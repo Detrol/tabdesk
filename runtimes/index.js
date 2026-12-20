@@ -381,6 +381,76 @@ function resolveUpgradeFor(def, ctx) {
   };
 }
 
+function resolveUpgradeCommandFor(runtimeId, { byId, isInstalled, ctx }) {
+  if (typeof runtimeId !== 'string' || !runtimeId || !byId.has(runtimeId)) {
+    return {
+      ok: false,
+      bin: null,
+      args: null,
+      command: null,
+      upgradeCommand: null,
+      installer: null,
+      reason: 'unknown-runtime',
+    };
+  }
+  const def = byId.get(runtimeId);
+  if (!isInstalled(def)) {
+    return {
+      ok: false,
+      bin: null,
+      args: null,
+      command: null,
+      upgradeCommand: null,
+      installer: null,
+      reason: 'not-installed',
+    };
+  }
+  return resolveUpgradeFor(def, ctx);
+}
+
+function resolveUpgradeTerminalCommandFor(runtimeId, { byId, isInstalled, ctx }) {
+  const resolved = resolveUpgradeCommandFor(runtimeId, { byId, isInstalled, ctx });
+  if (resolved.ok && resolved.command) {
+    return {
+      ok: true,
+      command: resolved.command,
+      installer: resolved.installer || null,
+      fallback: false,
+      reason: null,
+    };
+  }
+  if (resolved.reason === 'unknown-runtime' || resolved.reason === 'not-installed') {
+    return {
+      ok: false,
+      command: null,
+      installer: null,
+      fallback: false,
+      reason: resolved.reason,
+    };
+  }
+  const def = byId.get(runtimeId);
+  const spec = def && def.updates;
+  if (spec && typeof spec.terminalFallback === 'function') {
+    const fallbackCommand = spec.terminalFallback(ctx);
+    if (typeof fallbackCommand === 'string' && fallbackCommand.trim()) {
+      return {
+        ok: true,
+        command: fallbackCommand,
+        installer: null,
+        fallback: true,
+        reason: resolved.reason || 'unrecognized-installer',
+      };
+    }
+  }
+  return {
+    ok: false,
+    command: null,
+    installer: resolved.installer || null,
+    fallback: false,
+    reason: resolved.reason || 'unsupported',
+  };
+}
+
 function createUpdateTracker({
   ctx,
   clock,
@@ -2094,21 +2164,10 @@ function createAgentRuntimes(options = {}) {
     updateRuntime: updateTracker.updateRuntime,
     updateAllRuntimes: updateTracker.updateAllRuntimes,
     whenUpdatesIdle: updateTracker.whenIdle,
-    resolveUpgradeCommand: (runtimeId) => {
-      const def = byId.get(runtimeId);
-      if (!def) {
-        return {
-          ok: false,
-          bin: null,
-          args: null,
-          command: null,
-          upgradeCommand: null,
-          installer: null,
-          reason: 'unknown-runtime',
-        };
-      }
-      return resolveUpgradeFor(def, ctx);
-    },
+    resolveUpgradeCommand: (runtimeId) =>
+      resolveUpgradeCommandFor(runtimeId, { byId, isInstalled, ctx }),
+    resolveUpgradeTerminalCommand: (runtimeId) =>
+      resolveUpgradeTerminalCommandFor(runtimeId, { byId, isInstalled, ctx }),
     portable,
     extensionContext,
     onPath: (bin) => kit.onPath(bin, env.PATH),

@@ -536,6 +536,58 @@ function collectActiveRuntimeSessionCounts({
   return counts;
 }
 
+const SAFE_RUNTIME_ID = /^[a-z0-9][a-z0-9-]*$/;
+
+function resolveInternalTerminalTask(
+  intent,
+  { pathEnv = '', updateInstallCommand, resolveRuntimeUpgrade } = {},
+) {
+  if (!intent || !intent.internalTask) return null;
+  if (intent.internalTask === 'update-install') {
+    const command = typeof updateInstallCommand === 'function' ? updateInstallCommand() : '';
+    if (typeof command !== 'string' || !command.trim()) {
+      return { ok: false, error: 'update-install-unavailable' };
+    }
+    return {
+      ok: true,
+      isInternal: true,
+      runtimeId: null,
+      command,
+      env: { PATH: pathEnv },
+      session: null,
+      sessionPrefix: null,
+    };
+  }
+  if (intent.internalTask === 'runtime-update') {
+    const runtimeId = intent.runtimeId;
+    if (typeof runtimeId !== 'string' || !SAFE_RUNTIME_ID.test(runtimeId)) {
+      return { ok: false, error: 'invalid-runtime-id' };
+    }
+    if (typeof resolveRuntimeUpgrade !== 'function') {
+      return { ok: false, error: 'runtime-update-unavailable' };
+    }
+    const resolved = resolveRuntimeUpgrade(runtimeId);
+    if (
+      !resolved ||
+      !resolved.ok ||
+      typeof resolved.command !== 'string' ||
+      !resolved.command.trim()
+    ) {
+      return { ok: false, error: (resolved && resolved.reason) || 'runtime-update-unavailable' };
+    }
+    return {
+      ok: true,
+      isInternal: true,
+      runtimeId: null,
+      command: resolved.command,
+      env: { PATH: pathEnv },
+      session: null,
+      sessionPrefix: null,
+    };
+  }
+  return { ok: false, error: 'unknown internal task' };
+}
+
 module.exports = {
   collectActiveRuntimeSessionCounts,
   commitRootTransition,
@@ -543,5 +595,6 @@ module.exports = {
   createWindowLeaveGuard,
   createRootTransitionFinalizer,
   createShutdownLifecycle,
+  resolveInternalTerminalTask,
   rollbackRootTransition,
 };

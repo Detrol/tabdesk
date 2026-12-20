@@ -601,6 +601,79 @@ describe('AgentRuntimes — manual upgrade command resolution', () => {
     assert.equal(unknownItem.upgradeCommand, null);
     assert.equal(unknownItem.upgradeReason, 'unrecognized-installer');
   });
+
+  it('rejects uninstalled or unsupported runtimes and guides unrecognized aider', () => {
+    const partial = createHarness({
+      bins: ['claude', 'aider'],
+      execCli: async () => ({ ok: true, stdout: '1.0.0\n' }),
+      fetchJson: async () => ({ ok: true, status: 200, data: { version: '1.0.0' } }),
+    });
+
+    // Installed runtime succeeds on both helpers.
+    const claudeCmd = partial.runtimes.resolveUpgradeCommand('claude');
+    assert.equal(claudeCmd.ok, true);
+    assert.equal(claudeCmd.command, 'claude update');
+    const claudeTerm = partial.runtimes.resolveUpgradeTerminalCommand('claude');
+    assert.equal(claudeTerm.ok, true);
+    assert.equal(claudeTerm.command, 'claude update');
+    assert.equal(claudeTerm.fallback, false);
+
+    // Known definition missing from PATH must be rejected cleanly.
+    const missingBin = partial.runtimes.resolveUpgradeCommand('codex');
+    assert.equal(missingBin.ok, false);
+    assert.equal(missingBin.command, null);
+    assert.equal(missingBin.reason, 'not-installed');
+    const missingBinTerm = partial.runtimes.resolveUpgradeTerminalCommand('codex');
+    assert.equal(missingBinTerm.ok, false);
+    assert.equal(missingBinTerm.command, null);
+    assert.equal(missingBinTerm.reason, 'not-installed');
+
+    // Unknown or non-string IDs are rejected cleanly.
+    for (const bad of ['missing-rt', '', null, undefined, 42]) {
+      const res = partial.runtimes.resolveUpgradeTerminalCommand(bad);
+      assert.equal(res.ok, false);
+      assert.equal(res.command, null);
+      assert.equal(res.reason, 'unknown-runtime');
+    }
+
+    // Unrecognized aider wrapper stays non-upgradable for auto/manual upgrade,
+    // while resolveUpgradeTerminalCommand returns safe, non-mutating guidance.
+    const aiderAuto = partial.runtimes.resolveUpgradeCommand('aider');
+    assert.equal(aiderAuto.ok, false);
+    assert.equal(aiderAuto.command, null);
+    assert.equal(aiderAuto.reason, 'unrecognized-installer');
+
+    const aiderTerm = partial.runtimes.resolveUpgradeTerminalCommand('aider');
+    assert.equal(aiderTerm.ok, true);
+    assert.equal(aiderTerm.fallback, true);
+    assert.equal(aiderTerm.reason, 'unrecognized-installer');
+    assert.match(aiderTerm.command, /^printf '%s\\n' /);
+    assert.match(aiderTerm.command, /aider/);
+    assert.doesNotMatch(aiderTerm.command, /^uv |^pipx |^pip /);
+
+    // Runtime definition without updates.upgrade is rejected cleanly.
+    const customDir = makeTempDir('tabdesk-rt-noupg-');
+    const binDir = path.join(customDir, 'bin');
+    makeExecutable(binDir, 'noop-agent');
+    const custom = createAgentRuntimes({
+      homeDir: path.join(customDir, 'home'),
+      userDataDir: path.join(customDir, 'userdata'),
+      env: { PATH: binDir },
+      definitions: [
+        {
+          id: 'noop',
+          label: 'Noop',
+          bin: 'noop-agent',
+          launch: { baseArgs: [] },
+        },
+      ],
+    });
+    assert.equal(custom.resolveUpgradeCommand('noop').ok, false);
+    assert.equal(custom.resolveUpgradeCommand('noop').reason, 'unsupported');
+    assert.equal(custom.resolveUpgradeTerminalCommand('noop').ok, false);
+    assert.equal(custom.resolveUpgradeTerminalCommand('noop').reason, 'unsupported');
+    custom.dispose();
+  });
 });
 
 describe('kit non-interactive upgrade execution helper', () => {

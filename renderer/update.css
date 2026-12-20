@@ -170,11 +170,22 @@
   color: var(--faint);
 }
 
+.up-rt-detail {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .up-rt-error {
   margin: 0;
   font-size: 11px;
   color: var(--danger);
   word-break: break-word;
+}
+
+.up-rt-term-btn {
+  margin-left: auto;
+  flex-shrink: 0;
 }
 
 .up-rt-output {

@@ -79,6 +79,20 @@ function resolveAiderUpgrade(ctx) {
   };
 }
 
+function resolveAiderTerminalFallback(ctx) {
+  const rawPath = kit.resolveBin('aider', ctx && ctx.env ? ctx.env.PATH : '');
+  if (!rawPath) return null;
+  const realPath = (kit.realpathSafe(rawPath) || rawPath).replace(/[\r\n\0]/g, '');
+  const lines = [
+    `Aider installer could not be detected automatically (${realPath}).`,
+    'Upgrade it with the tool you used to install it, for example:',
+    '  uv tool upgrade aider-chat',
+    '  pipx upgrade aider-chat',
+    '  python3 -m pip install -U aider-chat',
+  ];
+  return `printf '%s\\n' ${lines.map((line) => kit.shellQuote(line)).join(' ')}`;
+}
+
 module.exports = {
   id: 'aider',
   label: 'Aider',
@@ -99,5 +113,6 @@ module.exports = {
     check: kit.pypiLatestCheck('aider-chat'),
     detectInstaller: detectAiderInstaller,
     upgrade: resolveAiderUpgrade,
+    terminalFallback: resolveAiderTerminalFallback,
   },
 };
