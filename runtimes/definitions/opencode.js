@@ -529,6 +529,10 @@ module.exports = {
     nativeSelection: false,
     dedupeRedraws: false,
   },
+  updates: {
+    versionArgs: ['--version'],
+    check: kit.githubReleaseLatestCheck('anomalyco/opencode'),
+  },
   sessions: {
     list: listOpencodeSessions,
     readTranscript: readOpencodeTranscript,

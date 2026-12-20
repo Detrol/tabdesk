@@ -10,6 +10,7 @@ const { app } = require('electron');
 const { execFile } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const { isNewer, parseVersion } = require('./runtimes/kit');
 
 // The clone this process runs from — updating anything else would be updating
 // someone else's checkout.
@@ -29,28 +30,17 @@ function git(args, timeout = 15000) {
   });
 }
 
-// ---- version handling ------------------------------------------------------
-
-// Tags are `v` + plain semver; a numeric three-part compare is enough.
-// Anything unparsable sorts as 0 rather than throwing.
-function parseVersion(v) {
-  return String(v || '').replace(/^v/, '').split('.').map((n) => parseInt(n, 10) || 0);
-}
-
-function isNewer(candidate, baseline) {
-  const a = parseVersion(candidate);
-  const b = parseVersion(baseline);
-  for (let i = 0; i < Math.max(a.length, b.length); i++) {
-    const d = (a[i] || 0) - (b[i] || 0);
-    if (d) return d > 0;
-  }
-  return false;
-}
+// ---- repo checks -----------------------------------------------------------
 
 // A worktree's .git is a file, a clone's is a directory; either means git can
 // answer here. A packaged build (asar) has neither and cannot self-update.
 function isRepo() {
-  try { fs.statSync(path.join(ROOT, '.git')); return true; } catch (_) { return false; }
+  try {
+    fs.statSync(path.join(ROOT, '.git'));
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 // ---- check -----------------------------------------------------------------
@@ -63,12 +53,19 @@ async function latestTag() {
 async function check() {
   const running = app.getVersion();
   const base = {
-    running, installed: null, baseline: running, packaged: app.isPackaged,
-    configured: false, available: false, latest: null, size: 0, checkedAt: null,
+    running,
+    installed: null,
+    baseline: running,
+    packaged: app.isPackaged,
+    configured: false,
+    available: false,
+    latest: null,
+    size: 0,
+    checkedAt: null,
   };
   if (!isRepo()) return base;
 
-  await git(['fetch', '--quiet', '--tags', 'origin'], 20000);   // best effort: stale tags still answer
+  await git(['fetch', '--quiet', '--tags', 'origin'], 20000); // best effort: stale tags still answer
   const tag = await latestTag();
   if (!tag) return { ...base, configured: true, checkedAt: new Date().toISOString() };
 
@@ -99,8 +96,13 @@ const installCommand = () => `git -C ${ROOT} pull --ff-only && cd ${ROOT} && npm
 
 function npmInstall() {
   return new Promise((resolve) => {
-    execFile('npm', ['install', '--no-audit', '--no-fund'], { cwd: ROOT, timeout: 10 * 60 * 1000 },
-      (err, stdout, stderr) => resolve({ ok: !err, output: `${stdout}\n${stderr}`.trim().slice(-4000) }));
+    execFile(
+      'npm',
+      ['install', '--no-audit', '--no-fund'],
+      { cwd: ROOT, timeout: 10 * 60 * 1000 },
+      (err, stdout, stderr) =>
+        resolve({ ok: !err, output: `${stdout}\n${stderr}`.trim().slice(-4000) }),
+    );
   });
 }
 
@@ -124,14 +126,18 @@ async function install() {
   const changed = (await git(['diff', '--name-only', before, 'HEAD'])) || '';
   if (/^package(-lock)?\.json$/m.test(changed)) {
     const npm = await npmInstall();
-    if (!npm.ok) return { ok: false, reason: 'npm-failed', output: npm.output, command: installCommand() };
+    if (!npm.ok)
+      return { ok: false, reason: 'npm-failed', output: npm.output, command: installCommand() };
   }
   return { ok: true, version: tag.replace(/^v/, '') };
 }
 
 module.exports = {
   CHECK_INTERVAL_MS,
-  check, install, installCommand,
+  check,
+  install,
+  installCommand,
   // exported for tests
-  isNewer, parseVersion,
+  isNewer,
+  parseVersion,
 };

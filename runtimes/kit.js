@@ -45,20 +45,152 @@ function resolveEnvDir(ctx, envKey, ...defaultSegments) {
   return path.join(path.resolve(ctx.homeDir), ...defaultSegments);
 }
 
-function onPath(bin, envPath) {
-  if (!bin) return false;
+const SEMVER_BANNER_RE = /\bv?(\d+\.\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\b/;
+
+function resolveBin(bin, envPath) {
+  if (!bin) return null;
   const dirs = String(envPath || '')
     .split(path.delimiter)
     .filter(Boolean);
   for (const dir of dirs) {
+    const candidate = path.join(dir, bin);
     try {
-      fs.accessSync(path.join(dir, bin), fs.constants.X_OK);
-      return true;
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
     } catch (_) {
       /* check next dir */
     }
   }
-  return false;
+  return null;
+}
+
+function onPath(bin, envPath) {
+  return resolveBin(bin, envPath) !== null;
+}
+
+function realpathSafe(file) {
+  if (!file) return null;
+  try {
+    return fs.realpathSync(file);
+  } catch (_) {
+    return file;
+  }
+}
+
+function normalizeVersion(raw) {
+  if (raw == null) return null;
+  const match = SEMVER_BANNER_RE.exec(String(raw));
+  return match ? match[1] : null;
+}
+
+function splitSemverParts(v) {
+  const normalized = normalizeVersion(v);
+  if (!normalized) return { core: [0], pre: [] };
+  const withoutBuild = normalized.split('+')[0];
+  const dashIdx = withoutBuild.indexOf('-');
+  const coreStr = dashIdx === -1 ? withoutBuild : withoutBuild.slice(0, dashIdx);
+  const preStr = dashIdx === -1 ? '' : withoutBuild.slice(dashIdx + 1);
+  return {
+    core: coreStr.split('.').map((n) => parseInt(n, 10) || 0),
+    pre: preStr ? preStr.split('.').filter(Boolean) : [],
+  };
+}
+
+function parseVersion(v) {
+  return String(v || '')
+    .replace(/^v/, '')
+    .split('+')[0]
+    .split('-')[0]
+    .split('.')
+    .map((n) => parseInt(n, 10) || 0);
+}
+
+function comparePrerelease(a, b) {
+  if (!a.length && !b.length) return 0;
+  if (!a.length) return 1;
+  if (!b.length) return -1;
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= a.length) return -1;
+    if (i >= b.length) return 1;
+    const ai = a[i];
+    const bi = b[i];
+    if (ai === bi) continue;
+    const aNum = /^\d+$/.test(ai);
+    const bNum = /^\d+$/.test(bi);
+    if (aNum && bNum) return parseInt(ai, 10) - parseInt(bi, 10);
+    if (aNum !== bNum) return aNum ? -1 : 1;
+    return ai < bi ? -1 : 1;
+  }
+  return 0;
+}
+
+function compareVersions(candidate, baseline) {
+  const a = splitSemverParts(candidate);
+  const b = splitSemverParts(baseline);
+  const len = Math.max(a.core.length, b.core.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (a.core[i] || 0) - (b.core[i] || 0);
+    if (diff) return diff > 0 ? 1 : -1;
+  }
+  return comparePrerelease(a.pre, b.pre);
+}
+
+function isNewer(candidate, baseline) {
+  return compareVersions(candidate, baseline) > 0;
+}
+
+function npmLatestCheck(pkgName) {
+  const url = `https://registry.npmjs.org/${pkgName}/latest`;
+  return async (ctx) => {
+    const res = await ctx.fetchJson(url);
+    if (!res || !res.ok) {
+      return {
+        ok: false,
+        error: (res && res.error && res.error.message) || `HTTP ${res && res.status}`,
+      };
+    }
+    const latest = normalizeVersion(res.data && res.data.version);
+    if (!latest) return { ok: false, error: 'Missing version in npm response' };
+    return { ok: true, latest };
+  };
+}
+
+function githubReleaseLatestCheck(repo) {
+  const url = `https://api.github.com/repos/${repo}/releases/latest`;
+  return async (ctx) => {
+    const res = await ctx.fetchJson(url, {
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'TabDesk',
+      },
+    });
+    if (!res || !res.ok) {
+      return {
+        ok: false,
+        error: (res && res.error && res.error.message) || `HTTP ${res && res.status}`,
+      };
+    }
+    const latest = normalizeVersion(res.data && (res.data.tag_name || res.data.name));
+    if (!latest) return { ok: false, error: 'Missing tag_name in GitHub release response' };
+    return { ok: true, latest };
+  };
+}
+
+function pypiLatestCheck(pkgName) {
+  const url = `https://pypi.org/pypi/${pkgName}/json`;
+  return async (ctx) => {
+    const res = await ctx.fetchJson(url);
+    if (!res || !res.ok) {
+      return {
+        ok: false,
+        error: (res && res.error && res.error.message) || `HTTP ${res && res.status}`,
+      };
+    }
+    const latest = normalizeVersion(res.data && res.data.info && res.data.info.version);
+    if (!latest) return { ok: false, error: 'Missing version in PyPI response' };
+    return { ok: true, latest };
+  };
 }
 
 function readText(file) {
@@ -403,7 +535,16 @@ module.exports = {
   nowOf,
   expandHome,
   resolveEnvDir,
+  resolveBin,
+  realpathSafe,
   onPath,
+  normalizeVersion,
+  parseVersion,
+  compareVersions,
+  isNewer,
+  npmLatestCheck,
+  githubReleaseLatestCheck,
+  pypiLatestCheck,
   readText,
   readJson,
   readHead,

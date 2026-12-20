@@ -920,6 +920,10 @@ el('st-repo').addEventListener('click', () =>
 el('st-origin').addEventListener('click', () =>
   window.api.openExternal('https://github.com/TheJonaz/tabdesk'),
 );
+for (const id of ['st-updates-general', 'st-updates-about']) {
+  const btn = el(id);
+  if (btn) btn.addEventListener('click', () => window.api.openUpdate());
+}
 
 // The transcript scan behind this is the expensive one, so it runs when the
 // pane is actually opened rather than on every settings launch.

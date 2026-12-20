@@ -877,6 +877,10 @@ module.exports = {
     askingTitlePattern: /^\[\s*[!.]\s*\]\s*Action Required\b/,
     askingScreenPatterns: [/\bAllow Codex to run\b/],
   },
+  updates: {
+    versionArgs: ['--version'],
+    check: kit.npmLatestCheck('@openai/codex'),
+  },
   sessions: {
     list: listCodexSessions,
     lookupTitles: lookupCodexTitles,

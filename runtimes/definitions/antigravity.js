@@ -483,6 +483,9 @@ module.exports = {
     nativeSelection: true,
     dedupeRedraws: true,
   },
+  updates: {
+    versionArgs: ['--version'],
+  },
   sessions: {
     list: listAntigravitySessions,
     readTranscript: readAntigravityTranscript,

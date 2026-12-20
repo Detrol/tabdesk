@@ -2357,14 +2357,11 @@ const updateBtn = document.getElementById('update-btn');
 updateBtn.addEventListener('click', () => window.api.openUpdate());
 
 window.api.onUpdateAvailable((state) => {
-  const show = Boolean(state && state.available);
-  updateBtn.classList.toggle('hidden', !show);
-  if (show) {
-    document.getElementById('update-ver').textContent = state.latest;
-    updateBtn.title = window.t('update.chip.title', {
-      from: state.installed || state.running,
-      to: state.latest,
-    });
+  const chip = window.TabDeskUpdateChip.formatUpdateChip(state, window.t);
+  updateBtn.classList.toggle('hidden', !chip.visible);
+  if (chip.visible) {
+    document.getElementById('update-ver').textContent = chip.label;
+    updateBtn.title = chip.title;
   }
 });
 

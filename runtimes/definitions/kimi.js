@@ -547,6 +547,9 @@ module.exports = {
     nativeSelection: false,
     dedupeRedraws: false,
   },
+  updates: {
+    versionArgs: ['--version'],
+  },
   sessions: {
     list: listKimiSessions,
     readTranscript: readKimiTranscript,

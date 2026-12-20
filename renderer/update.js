@@ -1,182 +1,381 @@
-// Update window.
+// Unified Updates window.
 //
-// One linear flow: what's running → the newest release tag → fast-forward →
-// restart. Every step that can fail says so in place rather than closing the
-// window, and a blocked fast-forward offers the terminal command instead of a
-// dead end.
+// Two declarative sections: TabDesk on top (preserving the git fast-forward,
+// changelog, restart, and terminal fallback flow) and installed Agent Runtimes
+// below. Zero runtime-ID conditionals live here — everything renders from the
+// serializable RuntimeBridge update snapshot.
 
 (function () {
-  const $ = (id) => document.getElementById(id);
-
-  let state = null;      // the last check's result
-  let phase = 'checking';   // checking | current | available | working | done | error
-
-  const fmtBytes = (n) => (n < 1024 * 1024
-    ? `${(n / 1024).toFixed(0)} kB`
-    : `${(n / (1024 * 1024)).toFixed(1)} MB`);
-
-  function setStatus(text, kind) {
-    const node = $('up-status');
-    node.className = 'up-status' + (kind ? ` ${kind}` : '');
-    node.textContent = text;
-    node.classList.toggle('hidden', !text);
+  function fmtBytes(n) {
+    return n < 1024 * 1024 ? `${(n / 1024).toFixed(0)} kB` : `${(n / (1024 * 1024)).toFixed(1)} MB`;
   }
 
-  function setProgress(fraction, label) {
-    $('up-progress').classList.remove('hidden');
-    const fill = $('up-fill');
-    // A null fraction means "working, but no number to show".
-    fill.classList.toggle('busy', fraction === null);
-    if (fraction !== null) fill.style.width = `${Math.round(fraction * 100)}%`;
-    $('up-pct').textContent = label;
-  }
-
-  // Which buttons make sense depends only on the phase.
-  function render() {
-    const buttons = {
-      run: phase === 'available',
-      restart: phase === 'done',
-      terminal: phase === 'manual',
-      recheck: phase !== 'working',
-    };
-    for (const [id, on] of Object.entries(buttons)) {
-      $(`up-${id}`).classList.toggle('hidden', !on);
+  function runtimesSummaryKey(runtimesState) {
+    if (!runtimesState || runtimesState.checking) {
+      return { key: 'update.runtimes.checking', vars: {} };
     }
-    $('up-recheck').disabled = phase === 'working';
+    const items = Array.isArray(runtimesState.items) ? runtimesState.items : [];
+    if (!items.length) {
+      return { key: 'update.runtimes.empty', vars: {} };
+    }
+    const availableCount =
+      typeof runtimesState.availableCount === 'number'
+        ? runtimesState.availableCount
+        : items.filter((item) => item && item.checkable && item.available).length;
+    if (availableCount === 0) {
+      return { key: 'update.runtimes.summaryNone', vars: {} };
+    }
+    if (availableCount === 1) {
+      return { key: 'update.runtimes.summaryOne', vars: {} };
+    }
+    return { key: 'update.runtimes.summaryMany', vars: { count: availableCount } };
+  }
 
-    if (!state) return;
-    $('up-versions').classList.toggle('hidden', phase === 'checking');
-    $('up-from').textContent = state.installed || state.running;
-    $('up-to').textContent = state.latest;
-    $('up-size').textContent = state.size ? fmtBytes(state.size) : '';
+  function runtimeRowModel(item, t) {
+    const installed = item.installedVersion || t('update.runtimes.unknownVersion');
+    let versionText = installed;
+    let badgeText = '';
+    let badgeKind = item.status || 'idle';
+    let errorText = '';
 
-    // A dev checkout reports package.json's version, not the .deb's. Say which
-    // one the buttons here would actually replace.
-    const mismatch = state.installed && state.installed !== state.running;
-    $('up-running').classList.toggle('hidden', !mismatch);
-    if (mismatch) {
-      $('up-running').textContent = window.t('update.runningNote', {
-        running: state.running, installed: state.installed,
+    if (item.status === 'available' && item.latestVersion) {
+      versionText = `${installed} → ${item.latestVersion}`;
+      badgeText = t('update.runtimes.available');
+      badgeKind = 'available';
+    } else if (item.status === 'current') {
+      badgeText = t('update.runtimes.current');
+      badgeKind = 'current';
+    } else if (!item.checkable || item.status === 'uncheckable') {
+      badgeText = t('update.runtimes.uncheckable');
+      badgeKind = 'uncheckable';
+    } else if (item.status === 'error') {
+      badgeText = t('update.runtimes.checkFailed', { error: item.error || '' }).trim();
+      errorText = badgeText;
+      badgeKind = 'error';
+    } else {
+      badgeText = t('update.runtimes.checkingItem');
+      badgeKind = 'checking';
+    }
+
+    const installerText = item.installer
+      ? t('update.runtimes.installer', { installer: item.installer })
+      : '';
+
+    return {
+      id: item.id,
+      label: item.label || item.id,
+      versionText,
+      badgeText,
+      badgeKind,
+      errorText,
+      installerText,
+    };
+  }
+
+  function mountUpdateWindow(env) {
+    const win = env.window;
+    const doc = env.document;
+    const $ = (id) => doc.getElementById(id);
+    const t = (key, vars) => win.t(key, vars);
+
+    let state = null;
+    let phase = 'checking';
+    let runtimesState = null;
+
+    function setStatus(text, kind) {
+      const node = $('up-status');
+      node.className = 'up-status' + (kind ? ` ${kind}` : '');
+      node.textContent = text;
+      node.classList.toggle('hidden', !text);
+    }
+
+    function setProgress(fraction, label) {
+      $('up-progress').classList.remove('hidden');
+      const fill = $('up-fill');
+      fill.classList.toggle('busy', fraction === null);
+      if (fraction !== null) fill.style.width = `${Math.round(fraction * 100)}%`;
+      $('up-pct').textContent = label;
+    }
+
+    function renderTabDesk() {
+      const buttons = {
+        run: phase === 'available',
+        restart: phase === 'done',
+        terminal: phase === 'manual',
+        recheck: phase !== 'working',
+      };
+      for (const [id, on] of Object.entries(buttons)) {
+        $(`up-${id}`).classList.toggle('hidden', !on);
+      }
+      $('up-recheck').disabled = phase === 'working';
+
+      if (!state) return;
+      $('up-versions').classList.toggle('hidden', phase === 'checking');
+      $('up-from').textContent = state.installed || state.running;
+      $('up-to').textContent = state.latest;
+      $('up-size').textContent = state.size ? fmtBytes(state.size) : '';
+
+      const mismatch = state.installed && state.installed !== state.running;
+      $('up-running').classList.toggle('hidden', !mismatch);
+      if (mismatch) {
+        $('up-running').textContent = t('update.runningNote', {
+          running: state.running,
+          installed: state.installed,
+        });
+      }
+
+      if (phase === 'available') {
+        $('up-lead').textContent = t('update.availableLead', { version: state.latest });
+      } else if (phase === 'current') {
+        $('up-lead').textContent = t('update.upToDate', { version: state.baseline });
+      }
+    }
+
+    function renderRuntimes() {
+      const lead = $('up-runtimes-lead');
+      const list = $('up-runtimes-list');
+      if (!lead || !list) return;
+
+      const summary = runtimesSummaryKey(runtimesState);
+      lead.textContent = t(summary.key, summary.vars);
+
+      const items = runtimesState && Array.isArray(runtimesState.items) ? runtimesState.items : [];
+      if (!items.length) {
+        const empty = doc.createElement('p');
+        empty.className = 'up-rt-empty';
+        empty.textContent = t('update.runtimes.empty');
+        list.replaceChildren(empty);
+        return;
+      }
+
+      const nodes = items.map((item) => {
+        const model = runtimeRowModel(item, t);
+        const row = doc.createElement('div');
+        row.className = 'up-rt-row';
+        row.dataset.runtimeId = model.id;
+
+        const main = doc.createElement('div');
+        main.className = 'up-rt-main';
+
+        const name = doc.createElement('span');
+        name.className = 'up-rt-name';
+        name.textContent = model.label;
+
+        const ver = doc.createElement('span');
+        ver.className = `up-rt-ver${model.badgeKind === 'available' ? ' available' : ''}`;
+        ver.textContent = model.versionText;
+
+        const badge = doc.createElement('span');
+        badge.className = `up-rt-badge ${model.badgeKind}`;
+        badge.textContent =
+          model.badgeKind === 'error' ? t('update.checkFailedLead') : model.badgeText;
+
+        main.append(name, ver, badge);
+        row.appendChild(main);
+
+        if (model.installerText) {
+          const note = doc.createElement('p');
+          note.className = 'up-rt-note';
+          note.textContent = model.installerText;
+          row.appendChild(note);
+        }
+
+        if (model.errorText) {
+          const err = doc.createElement('p');
+          err.className = 'up-rt-error';
+          err.textContent = model.errorText;
+          row.appendChild(err);
+        }
+
+        return row;
+      });
+
+      list.replaceChildren(...nodes);
+    }
+
+    function render() {
+      renderTabDesk();
+      renderRuntimes();
+    }
+
+    function showCommits() {
+      const list = (state && state.commits) || [];
+      $('up-output').textContent = list.join('\n');
+      $('up-output').classList.toggle('hidden', phase !== 'available' || !list.length);
+    }
+
+    function applyTabDeskState(nextState) {
+      if (!nextState) return;
+      state = nextState;
+      if (!state.configured) {
+        phase = 'error';
+        $('up-lead').textContent = t('update.notConfiguredLead');
+        setStatus(t('update.notConfigured'), 'bad');
+        renderTabDesk();
+        return;
+      }
+      phase = state.available ? 'available' : 'current';
+      renderTabDesk();
+      setStatus(state.available ? '' : t('update.noneStatus'), '');
+      showCommits();
+    }
+
+    async function checkTabDesk(refresh) {
+      phase = 'checking';
+      $('up-lead').textContent = t(refresh ? 'update.refreshing' : 'update.checking');
+      setStatus('');
+      renderTabDesk();
+
+      const res = await win.api.checkForUpdate(refresh);
+      if (!res || !res.ok) {
+        phase = 'error';
+        $('up-lead').textContent = t('update.checkFailedLead');
+        setStatus(t('update.err.check', { error: (res && res.error) || '' }), 'bad');
+        renderTabDesk();
+        return;
+      }
+      applyTabDeskState(res.state);
+    }
+
+    async function checkRuntimes() {
+      if (!win.runtimes || typeof win.runtimes.checkUpdates !== 'function') return;
+      if (runtimesState) {
+        runtimesState = { ...runtimesState, checking: true };
+        renderRuntimes();
+      }
+      const next = await win.runtimes.checkUpdates();
+      if (next) {
+        runtimesState = next;
+        renderRuntimes();
+      }
+    }
+
+    async function checkAll(refresh) {
+      await Promise.all([checkTabDesk(refresh), checkRuntimes()]);
+    }
+
+    win.api.onProgress((p) => {
+      if (p.step !== 'install') return;
+      setProgress(null, '');
+      setStatus(t('update.installing'), 'busy');
+    });
+
+    if (typeof win.api.onUpdateAvailable === 'function') {
+      win.api.onUpdateAvailable((payload) => {
+        if (phase === 'working') return;
+        const tabdesk = payload && payload.tabdesk ? payload.tabdesk : payload;
+        if (tabdesk && tabdesk.configured !== undefined) {
+          applyTabDeskState(tabdesk);
+        }
+        if (payload && payload.runtimes) {
+          runtimesState = payload.runtimes;
+          renderRuntimes();
+        }
       });
     }
 
-    $('up-lead').textContent = phase === 'available'
-      ? window.t('update.availableLead', { version: state.latest })
-      : (phase === 'current' ? window.t('update.upToDate', { version: state.baseline })
-        : $('up-lead').textContent);
-  }
+    if (win.runtimes && typeof win.runtimes.onChanged === 'function') {
+      win.runtimes.onChanged((ev) => {
+        if (ev && ev.type === 'updates' && ev.updates) {
+          runtimesState = ev.updates;
+          renderRuntimes();
+        }
+      });
+    }
 
-  // ---- check ----
+    $('up-run').addEventListener('click', async () => {
+      phase = 'working';
+      renderTabDesk();
+      setProgress(null, '');
+      setStatus(t('update.starting'), 'busy');
 
-  // refresh:true means the user asked — apt-get update runs, with its prompt.
-  async function check(refresh) {
-    phase = 'checking';
-    $('up-lead').textContent = window.t(refresh ? 'update.refreshing' : 'update.checking');
-    setStatus('');
-    render();
+      const res = await win.api.runUpdate();
+      $('up-progress').classList.add('hidden');
 
-    const res = await window.api.checkForUpdate(refresh);
-    if (!res || !res.ok) {
+      if (res && res.ok) {
+        phase = 'done';
+        setStatus(t('update.done', { version: res.version }), '');
+        $('up-lead').textContent = t('update.doneLead');
+        renderTabDesk();
+        return;
+      }
+
+      if (res && res.reason === 'local-changes') {
+        phase = 'manual';
+        setStatus(t('update.err.localChanges'), 'bad');
+        renderTabDesk();
+        return;
+      }
+
       phase = 'error';
-      $('up-lead').textContent = window.t('update.checkFailedLead');
-      setStatus(window.t('update.err.check', { error: (res && res.error) || '' }), 'bad');
-      render();
-      return;
+      setStatus(t('update.err.install', { error: (res && res.error) || '' }), 'bad');
+      if (res && res.output) {
+        $('up-output').textContent = res.output;
+        $('up-output').classList.remove('hidden');
+      }
+      renderTabDesk();
+    });
+
+    $('up-terminal').addEventListener('click', async () => {
+      await win.api.openInTerminal();
+      win.api.close();
+    });
+
+    $('up-restart').addEventListener('click', () => win.api.restartApp());
+    $('up-recheck').addEventListener('click', () => checkAll(true));
+    $('up-close').addEventListener('click', () => win.api.close());
+    doc.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && phase !== 'working') win.api.close();
+    });
+
+    if (win.ui && typeof win.ui.onChange === 'function') {
+      win.ui.onChange((kind) => {
+        if (kind === 'language') render();
+      });
     }
-    state = res.state;
-    // The repo isn't set up on this machine at all — nothing to compare against.
-    if (!state.configured) {
-      phase = 'error';
-      $('up-lead').textContent = window.t('update.notConfiguredLead');
-      setStatus(window.t('update.notConfigured'), 'bad');
-      render();
-      return;
-    }
-    phase = state.available ? 'available' : 'current';
-    render();
-    if (!state.available) setStatus(window.t('update.noneStatus'), '');
-    showCommits();
+
+    const ready = (async () => {
+      const [cachedTabdesk, cachedRuntimes] = await Promise.all([
+        win.api.getUpdateState(),
+        win.runtimes && typeof win.runtimes.getUpdateState === 'function'
+          ? win.runtimes.getUpdateState()
+          : Promise.resolve(null),
+      ]);
+
+      const tasks = [];
+      if (
+        cachedTabdesk &&
+        cachedTabdesk.ok &&
+        cachedTabdesk.state &&
+        cachedTabdesk.state.configured
+      ) {
+        applyTabDeskState(cachedTabdesk.state);
+      } else {
+        tasks.push(checkTabDesk(false));
+      }
+
+      if (cachedRuntimes) {
+        runtimesState = cachedRuntimes;
+        renderRuntimes();
+        if (!cachedRuntimes.checkedAt && !cachedRuntimes.checking) {
+          tasks.push(checkRuntimes());
+        }
+      } else {
+        tasks.push(checkRuntimes());
+      }
+
+      if (tasks.length) await Promise.all(tasks);
+    })();
+
+    return { ready, checkAll, render };
   }
 
-  // The release's commit list is the changelog; show it where dpkg's output
-  // used to go.
-  function showCommits() {
-    const list = (state && state.commits) || [];
-    $('up-output').textContent = list.join('\n');
-    $('up-output').classList.toggle('hidden', phase !== 'available' || !list.length);
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    if (typeof document === 'undefined' && typeof module === 'object' && module.exports) {
+      module.exports = { fmtBytes, runtimesSummaryKey, runtimeRowModel, mountUpdateWindow };
+    }
+    return;
   }
 
-  // ---- install ----
-  //
-  // git fetches and fast-forwards as one step, so there is no percentage to
-  // report — the bar just says "working".
-  window.api.onProgress((p) => {
-    if (p.step !== 'install') return;
-    setProgress(null, '');
-    setStatus(window.t('update.installing'), 'busy');
-  });
-
-  $('up-run').addEventListener('click', async () => {
-    phase = 'working';
-    render();
-    setProgress(null, '');
-    setStatus(window.t('update.starting'), 'busy');
-
-    const res = await window.api.runUpdate();
-    $('up-progress').classList.add('hidden');
-
-    if (res && res.ok) {
-      phase = 'done';
-      setStatus(window.t('update.done', { version: res.version }), '');
-      $('up-lead').textContent = window.t('update.doneLead');
-      render();
-      return;
-    }
-
-    // Local commits or uncommitted files block the fast-forward — that's not a
-    // failure of the update, it's work of yours to look at in a terminal.
-    if (res && res.reason === 'local-changes') {
-      phase = 'manual';
-      setStatus(window.t('update.err.localChanges'), 'bad');
-      render();
-      return;
-    }
-
-    phase = 'error';
-    setStatus(window.t('update.err.install', { error: (res && res.error) || '' }), 'bad');
-    if (res && res.output) {
-      $('up-output').textContent = res.output;
-      $('up-output').classList.remove('hidden');
-    }
-    render();
-  });
-
-  $('up-terminal').addEventListener('click', async () => {
-    await window.api.openInTerminal();
-    window.api.close();
-  });
-
-  $('up-restart').addEventListener('click', () => window.api.restartApp());
-  $('up-recheck').addEventListener('click', () => check(true));
-  $('up-close').addEventListener('click', () => window.api.close());
-  document.addEventListener('keydown', (e) => {
-    // Escape shouldn't abandon a running install mid-way.
-    if (e.key === 'Escape' && phase !== 'working') window.api.close();
-  });
-
-  window.ui.onChange((kind) => { if (kind === 'language') render(); });
-
-  // Use whatever the periodic background check already found, so opening the
-  // window is instant; only go to the network if there's nothing yet.
-  window.api.getUpdateState().then((cached) => {
-    if (cached && cached.ok && cached.state && cached.state.configured) {
-      state = cached.state;
-      phase = state.available ? 'available' : 'current';
-      render();
-      if (!state.available) setStatus(window.t('update.noneStatus'), '');
-      showCommits();
-    } else {
-      check(false);
-    }
-  });
+  mountUpdateWindow({ window, document });
 })();

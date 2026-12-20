@@ -431,6 +431,56 @@ function grokNameFromSelector(selector) {
   return selector.split('@')[0];
 }
 
+async function checkGrokUpdate(ctx) {
+  const res = await ctx.execCli('grok', ['update', '--check', '--json'], { timeout: 15000 });
+  if (!res || !res.ok) {
+    const detail = (
+      (res && (res.stderr || res.stdout || (res.error && res.error.message))) ||
+      ''
+    ).trim();
+    return { ok: false, error: detail || 'grok update check failed' };
+  }
+  let data = null;
+  try {
+    data = JSON.parse(String(res.stdout || '').trim());
+  } catch (_) {
+    return { ok: false, error: 'Could not parse grok update check JSON' };
+  }
+  if (!data || typeof data !== 'object') {
+    return { ok: false, error: 'Empty grok update check response' };
+  }
+  const latest = kit.normalizeVersion(
+    data.latest ??
+      data.latestVersion ??
+      data.latest_version ??
+      data.newVersion ??
+      data.new_version ??
+      data.targetVersion ??
+      data.target_version,
+  );
+  const current = kit.normalizeVersion(
+    data.current ??
+      data.currentVersion ??
+      data.current_version ??
+      data.installed ??
+      data.installedVersion ??
+      data.installed_version,
+  );
+  const explicitAvailable =
+    typeof data.updateAvailable === 'boolean'
+      ? data.updateAvailable
+      : typeof data.update_available === 'boolean'
+        ? data.update_available
+        : typeof data.available === 'boolean'
+          ? data.available
+          : typeof data.upToDate === 'boolean'
+            ? !data.upToDate
+            : typeof data.up_to_date === 'boolean'
+              ? !data.up_to_date
+              : undefined;
+  return { ok: true, latest, current, available: explicitAvailable };
+}
+
 module.exports = {
   id: 'grok',
   label: 'Grok',
@@ -454,6 +504,10 @@ module.exports = {
   tui: {
     nativeSelection: true,
     dedupeRedraws: false,
+  },
+  updates: {
+    versionArgs: ['--version'],
+    check: checkGrokUpdate,
   },
   sessions: {
     list: listGrokSessions,

@@ -462,6 +462,10 @@ module.exports = {
     dedupeRedraws: false,
     askingScreenPatterns: [/\bReady to code\?/],
   },
+  updates: {
+    versionArgs: ['--version'],
+    check: kit.npmLatestCheck('@anthropic-ai/claude-code'),
+  },
   sessions: {
     list: listClaudeSessions,
     readTranscript: readClaudeTranscript,
