@@ -23,7 +23,15 @@ function makeExecutable(dir, name, content = '#!/bin/sh\nexit 0\n') {
   return file;
 }
 
-function createHarness({ bins = [], pathValue, execCli, fetchJson, startTime } = {}) {
+function createHarness({
+  bins = [],
+  pathValue,
+  execCli,
+  execUpgrade,
+  fetchJson,
+  getActiveSessionCounts,
+  startTime,
+} = {}) {
   const root = makeTempDir();
   const homeDir = path.join(root, 'home');
   const userDataDir = path.join(root, 'userData');
@@ -44,12 +52,24 @@ function createHarness({ bins = [], pathValue, execCli, fetchJson, startTime } =
     },
   };
 
-  const calls = { exec: [], fetch: [] };
+  const calls = { exec: [], upgrade: [], fetch: [], activeCounts: 0 };
   const wrappedExec = async (bin, args = [], opts = {}) => {
     calls.exec.push({ bin, args: [...args], opts });
     if (execCli) return execCli(bin, args, opts);
     return { ok: false, stdout: '', stderr: 'unexpected exec' };
   };
+  const wrappedUpgrade = execUpgrade
+    ? async (bin, args = [], opts = {}) => {
+        calls.upgrade.push({ bin, args: [...args], opts });
+        return execUpgrade(bin, args, opts);
+      }
+    : undefined;
+  const wrappedActiveCounts = getActiveSessionCounts
+    ? async () => {
+        calls.activeCounts += 1;
+        return getActiveSessionCounts();
+      }
+    : undefined;
   const wrappedFetch = async (url, opts = {}) => {
     calls.fetch.push({ url, opts });
     if (fetchJson) return fetchJson(url, opts);
@@ -64,6 +84,8 @@ function createHarness({ bins = [], pathValue, execCli, fetchJson, startTime } =
       clock,
       watchFile: () => () => {},
       execCli: wrappedExec,
+      ...(wrappedUpgrade ? { execUpgrade: wrappedUpgrade } : {}),
+      ...(wrappedActiveCounts ? { getActiveSessionCounts: wrappedActiveCounts } : {}),
       fetchJson: wrappedFetch,
     },
   });
@@ -466,5 +488,445 @@ describe('AgentRuntimes — version discovery and update checks across all 9 run
       r1.items.map((i) => i.id),
       ['claude'],
     );
+  });
+});
+
+describe('AgentRuntimes — manual upgrade command resolution', () => {
+  it('resolves upgrade commands for all 9 runtimes including aider installer variants and unknown', async () => {
+    const h = createHarness({
+      bins: [
+        'claude',
+        'codex',
+        'agy',
+        'opencode',
+        'kimi',
+        'grok',
+        'droid',
+        'aider',
+        'cursor-agent',
+      ],
+      execCli: async () => ({ ok: true, stdout: '1.0.0\n' }),
+      fetchJson: async () => ({ ok: true, status: 200, data: { version: '1.0.0' } }),
+    });
+
+    const expected = {
+      claude: 'claude update',
+      codex: 'codex update',
+      antigravity: 'agy update',
+      opencode: 'opencode upgrade',
+      kimi: 'kimi upgrade',
+      grok: 'grok update',
+      droid: 'droid update',
+      cursor: 'cursor-agent update',
+    };
+    for (const [id, command] of Object.entries(expected)) {
+      const resolved = h.runtimes.resolveUpgradeCommand(id);
+      assert.equal(resolved.ok, true, id);
+      assert.equal(resolved.command, command, id);
+      assert.equal(resolved.upgradeCommand, command, id);
+      assert.ok(resolved.bin, id);
+      assert.ok(Array.isArray(resolved.args), id);
+    }
+
+    assert.equal(h.runtimes.resolveUpgradeCommand('missing-rt').ok, false);
+
+    // Unrecognized aider wrapper must be flagged cleanly without guessing.
+    const unknownAider = h.runtimes.resolveUpgradeCommand('aider');
+    assert.equal(unknownAider.ok, false);
+    assert.equal(unknownAider.command, null);
+    assert.equal(unknownAider.upgradeCommand, null);
+    assert.equal(unknownAider.reason, 'unrecognized-installer');
+
+    const aiderCases = [
+      {
+        target: ['uv', 'tools', 'aider-chat', 'bin', 'aider'],
+        script: '#!/usr/bin/env python3\n',
+        installer: 'uv-tool',
+        bin: 'uv',
+        args: ['tool', 'upgrade', 'aider-chat'],
+        command: 'uv tool upgrade aider-chat',
+      },
+      {
+        target: ['pipx', 'venvs', 'aider-chat', 'bin', 'aider'],
+        script: '#!/usr/bin/env python3\n',
+        installer: 'pipx',
+        bin: 'pipx',
+        args: ['upgrade', 'aider-chat'],
+        command: 'pipx upgrade aider-chat',
+      },
+      {
+        target: ['lib', 'python3.12', 'site-packages', 'aider'],
+        script: '#!/usr/bin/env python3\n',
+        installer: 'pip',
+        bin: 'pip',
+        args: ['install', '-U', 'aider-chat'],
+        command: 'pip install -U aider-chat',
+      },
+    ];
+
+    for (const tc of aiderCases) {
+      const root = makeTempDir();
+      const binDir = path.join(root, 'bin');
+      fs.mkdirSync(binDir, { recursive: true });
+      const targetFile = makeExecutable(
+        path.join(root, ...tc.target.slice(0, -1)),
+        tc.target[tc.target.length - 1],
+        tc.script,
+      );
+      fs.symlinkSync(targetFile, path.join(binDir, 'aider'));
+      const ah = createHarness({
+        pathValue: binDir,
+        execCli: async () => ({ ok: true, stdout: 'aider 0.82.0\n' }),
+        fetchJson: async () => ({ ok: true, status: 200, data: { info: { version: '0.82.2' } } }),
+      });
+
+      const resolved = ah.runtimes.resolveUpgradeCommand('aider');
+      assert.equal(resolved.ok, true, tc.installer);
+      assert.equal(resolved.installer, tc.installer);
+      assert.equal(resolved.bin, tc.bin);
+      assert.deepEqual(resolved.args, tc.args);
+      assert.equal(resolved.command, tc.command);
+      assert.equal(resolved.upgradeCommand, tc.command);
+
+      const state = await ah.bridge.checkUpdates();
+      const item = state.items.find((i) => i.id === 'aider');
+      assert.equal(item.upgradable, true);
+      assert.equal(item.upgradeCommand, tc.command);
+      assert.equal(item.upgradeReason, null);
+    }
+
+    const unknownState = await h.bridge.checkUpdates();
+    const unknownItem = unknownState.items.find((i) => i.id === 'aider');
+    assert.equal(unknownItem.upgradable, false);
+    assert.equal(unknownItem.upgradeCommand, null);
+    assert.equal(unknownItem.upgradeReason, 'unrecognized-installer');
+  });
+});
+
+describe('kit non-interactive upgrade execution helper', () => {
+  it('caps combined output tail to ~4 KB preserving the trailing bytes', () => {
+    const big = 'HEAD-' + 'a'.repeat(5000) + '-TAIL';
+    const tail = kit.truncateOutputTail(big, 4096);
+    assert.ok(Buffer.byteLength(tail, 'utf8') <= 4096);
+    assert.equal(tail.endsWith('-TAIL'), true);
+    assert.equal(tail.includes('HEAD-'), false);
+
+    // Multi-byte UTF-8 boundary stays valid.
+    const utf8 = 'é'.repeat(2500);
+    const utf8Tail = kit.truncateOutputTail(utf8, 4096);
+    assert.ok(Buffer.byteLength(utf8Tail, 'utf8') <= 4096);
+    assert.equal(utf8Tail.includes('\uFFFD'), false);
+
+    assert.equal(kit.truncateOutputTail('short', 4096), 'short');
+    assert.equal(kit.truncateOutputTail('', 4096), '');
+  });
+
+  it('closes stdin, sets CI=1, captures bounded stdout/stderr tail, handles non-zero exit and timeout', async () => {
+    const dir = makeTempDir();
+    const okScript = makeExecutable(
+      dir,
+      'fake-ok',
+      [
+        '#!/bin/sh',
+        'STDIN_DATA=$(cat)',
+        'echo "CI=$CI"',
+        'echo "STDIN_LEN=${#STDIN_DATA}"',
+        'printf "%0.sX" $(seq 1 5000)',
+        'echo ""',
+        'echo "STDERR_TAIL" >&2',
+      ].join('\n'),
+    );
+    const failScript = makeExecutable(
+      dir,
+      'fake-fail',
+      '#!/bin/sh\necho "boom-out"\necho "boom-err" >&2\nexit 7\n',
+    );
+    const hangScript = makeExecutable(dir, 'fake-hang', '#!/bin/sh\nexec sleep 5\n');
+
+    const runUpgrade = kit.createDefaultExecUpgrade(() => ({ PATH: process.env.PATH }));
+
+    const okRes = await runUpgrade(okScript, []);
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.timedOut, false);
+    assert.equal(okRes.code, 0);
+    assert.ok(Buffer.byteLength(okRes.output, 'utf8') <= 4096);
+    assert.match(okRes.output, /STDERR_TAIL/);
+
+    const envCheckScript = makeExecutable(
+      dir,
+      'fake-env',
+      '#!/bin/sh\nSTDIN_DATA=$(cat)\necho "CI=$CI STDIN_LEN=${#STDIN_DATA}"\n',
+    );
+    const envRes = await runUpgrade(envCheckScript, []);
+    assert.equal(envRes.ok, true);
+    assert.match(envRes.output, /CI=1 STDIN_LEN=0/);
+
+    const failRes = await runUpgrade(failScript, []);
+    assert.equal(failRes.ok, false);
+    assert.equal(failRes.timedOut, false);
+    assert.equal(failRes.code, 7);
+    assert.match(failRes.output, /boom-out/);
+    assert.match(failRes.output, /boom-err/);
+
+    const timeoutRes = await runUpgrade(hangScript, [], { timeout: 150 });
+    assert.equal(timeoutRes.ok, false);
+    assert.equal(timeoutRes.timedOut, true);
+  });
+});
+
+describe('AgentRuntimes — sequential update queue, verification, and session confirmation', () => {
+  it('runs upgrades sequentially in FIFO order, deduplicates in-flight requests, and isolates failures', async () => {
+    const versions = { claude: '1.0.0', codex: '2.0.0', opencode: '3.0.0' };
+    const order = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const statusHistory = { claude: [], codex: [], opencode: [] };
+    const gates = {};
+
+    const h = createHarness({
+      bins: ['claude', 'codex', 'opencode'],
+      execCli: async (bin, args) => {
+        if (args[0] === '--version') return { ok: true, stdout: `${versions[bin]}\n` };
+        return { ok: false, stdout: '', stderr: 'unexpected' };
+      },
+      fetchJson: async (url) => {
+        if (url.includes('claude-code')) return { ok: true, status: 200, data: { version: '1.1.0' } };
+        if (url.includes('codex')) return { ok: true, status: 200, data: { version: '2.1.0' } };
+        if (url.includes('opencode')) return { ok: true, status: 200, data: { tag_name: 'v3.1.0' } };
+        return { ok: false, status: 404, data: null };
+      },
+      execUpgrade: async (bin) => {
+        order.push(`start:${bin}`);
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        if (gates[bin]) await gates[bin].promise;
+        inFlight -= 1;
+        order.push(`end:${bin}`);
+        if (bin === 'codex') {
+          return {
+            ok: false,
+            code: 1,
+            timedOut: false,
+            output: 'X'.repeat(6000) + 'CODEX_FAIL_TAIL',
+            error: new Error('codex boom'),
+          };
+        }
+        if (bin === 'claude') versions.claude = '1.1.0';
+        if (bin === 'opencode') versions.opencode = '3.1.0';
+        return { ok: true, code: 0, timedOut: false, output: 'ok', error: null };
+      },
+    });
+
+    const makeGate = () => {
+      let release;
+      const promise = new Promise((r) => {
+        release = r;
+      });
+      return { promise, release };
+    };
+    gates.claude = makeGate();
+    gates.codex = makeGate();
+    gates.opencode = makeGate();
+
+    await h.bridge.checkUpdates();
+
+    const off = h.bridge.onChanged((ev) => {
+      if (ev.type !== 'updates') return;
+      for (const item of ev.updates.items) {
+        const list = statusHistory[item.id];
+        if (list && list[list.length - 1] !== item.updateStatus) {
+          list.push(item.updateStatus);
+        }
+      }
+    });
+
+    const r1 = await h.bridge.updateRuntime('claude');
+    const dup = await h.bridge.updateRuntime('claude');
+    const r2 = await h.bridge.updateRuntime('codex');
+    const r3 = await h.bridge.updateRuntime('opencode');
+
+    assert.deepEqual(r1, { ok: true, queued: ['claude'], skipped: [] });
+    assert.deepEqual(dup, { ok: true, queued: [], skipped: ['claude'] });
+    assert.deepEqual(r2, { ok: true, queued: ['codex'], skipped: [] });
+    assert.deepEqual(r3, { ok: true, queued: ['opencode'], skipped: [] });
+
+    gates.claude.release();
+    gates.codex.release();
+    gates.opencode.release();
+    await h.runtimes.whenUpdatesIdle();
+    off();
+
+    assert.equal(maxInFlight, 1);
+    assert.deepEqual(order, [
+      'start:claude',
+      'end:claude',
+      'start:codex',
+      'end:codex',
+      'start:opencode',
+      'end:opencode',
+    ]);
+    assert.deepEqual(
+      h.calls.upgrade.map((c) => [c.bin, c.args]),
+      [
+        ['claude', ['update']],
+        ['codex', ['update']],
+        ['opencode', ['upgrade']],
+      ],
+    );
+    assert.ok(h.calls.upgrade.every((c) => c.opts.timeout === 180_000));
+
+    // Check status progression
+    assert.deepEqual(statusHistory.claude, ['queued', 'updating', 'done']);
+    assert.deepEqual(statusHistory.codex, ['idle', 'queued', 'updating', 'error']);
+    assert.deepEqual(statusHistory.opencode, ['idle', 'queued', 'updating', 'done']);
+
+    const finalState = h.bridge.getUpdateState();
+    const byId = Object.fromEntries(finalState.items.map((i) => [i.id, i]));
+    assert.equal(byId.claude.installedVersion, '1.1.0');
+    assert.equal(byId.claude.available, false);
+    assert.equal(byId.claude.status, 'current');
+    assert.equal(byId.claude.updateStatus, 'done');
+
+    assert.equal(byId.codex.installedVersion, '2.0.0');
+    assert.equal(byId.codex.available, true);
+    assert.equal(byId.codex.status, 'available');
+    assert.equal(byId.codex.updateStatus, 'error');
+    assert.ok(Buffer.byteLength(byId.codex.updateOutput, 'utf8') <= 4096);
+    assert.match(byId.codex.updateOutput, /CODEX_FAIL_TAIL/);
+
+    assert.equal(byId.opencode.installedVersion, '3.1.0');
+    assert.equal(byId.opencode.available, false);
+    assert.equal(byId.opencode.status, 'current');
+    assert.equal(byId.opencode.updateStatus, 'done');
+    assert.equal(finalState.availableCount, 1);
+
+    // Every upgrade re-reads --version from disk (3 initial + 3 post-update).
+    assert.equal(h.calls.exec.filter((c) => c.args[0] === '--version').length, 6);
+  });
+
+  it('flags checkable runtime as error if version still lags behind latest after exit 0, and refreshes trigger-only runtimes on exit 0', async () => {
+    const versions = { claude: '1.0.0', agy: '0.1.0', droid: '0.5.0' };
+    const h = createHarness({
+      bins: ['claude', 'agy', 'droid'],
+      execCli: async (bin, args) => {
+        if (args[0] === '--version') return { ok: true, stdout: `${versions[bin]}\n` };
+        if (bin === 'droid' && args[0] === 'update' && args[1] === '--check') {
+          return { ok: true, stdout: 'Update available: 0.5.0 -> 0.6.0\n' };
+        }
+        return { ok: false, stdout: '', stderr: 'unexpected' };
+      },
+      fetchJson: async (url) => {
+        if (url.includes('claude-code')) return { ok: true, status: 200, data: { version: '1.2.0' } };
+        return { ok: false, status: 404, data: null };
+      },
+      execUpgrade: async (bin) => {
+        if (bin === 'claude') {
+          // Exit 0, but still stuck at 1.0.0!
+          return { ok: true, code: 0, timedOut: false, output: 'No-op installer output' };
+        }
+        if (bin === 'agy') {
+          versions.agy = '0.2.0';
+          return { ok: true, code: 0, timedOut: false, output: 'Updated agy' };
+        }
+        if (bin === 'droid') {
+          return { ok: false, code: null, timedOut: true, output: 'hanging...' };
+        }
+        return { ok: false, code: 1, timedOut: false, output: '' };
+      },
+    });
+
+    await h.bridge.checkUpdates();
+    await h.bridge.updateRuntime('claude');
+    await h.bridge.updateRuntime('antigravity');
+    await h.bridge.updateRuntime('droid');
+    await h.runtimes.whenUpdatesIdle();
+
+    const byId = Object.fromEntries(h.bridge.getUpdateState().items.map((i) => [i.id, i]));
+    assert.equal(byId.claude.updateStatus, 'error');
+    assert.match(byId.claude.updateError, /1\.0\.0/);
+    assert.match(byId.claude.updateError, /1\.2\.0/);
+    assert.equal(byId.claude.available, true);
+    assert.equal(byId.claude.updateOutput, 'No-op installer output');
+
+    assert.equal(byId.antigravity.updateStatus, 'done');
+    assert.equal(byId.antigravity.installedVersion, '0.2.0');
+    assert.equal(byId.antigravity.checkable, false);
+    assert.equal(byId.antigravity.status, 'uncheckable');
+
+    assert.equal(byId.droid.updateStatus, 'error');
+    assert.match(byId.droid.updateError, /timed out/i);
+    assert.equal(byId.droid.updateOutput, 'hanging...');
+  });
+
+  it('requires explicit confirmation when target runtimes have active Sessions and excludes trigger-only or unrecognized aider from Update all', async () => {
+    let counts = { claude: 2, codex: 0, antigravity: 1 };
+    const versions = { claude: '1.0.0', codex: '2.0.0', agy: '0.1.0', aider: '0.80.0' };
+
+    const h = createHarness({
+      bins: ['claude', 'codex', 'agy', 'aider'],
+      getActiveSessionCounts: () => ({ ...counts }),
+      execCli: async (bin, args) => {
+        if (args[0] === '--version') return { ok: true, stdout: `${versions[bin]}\n` };
+        return { ok: false, stdout: '', stderr: 'unexpected' };
+      },
+      fetchJson: async (url) => {
+        if (url.includes('claude-code')) return { ok: true, status: 200, data: { version: '1.1.0' } };
+        if (url.includes('codex')) return { ok: true, status: 200, data: { version: '2.1.0' } };
+        if (url.includes('aider-chat')) return { ok: true, status: 200, data: { info: { version: '0.82.0' } } };
+        return { ok: false, status: 404, data: null };
+      },
+      execUpgrade: async (bin) => {
+        if (bin === 'claude') versions.claude = '1.1.0';
+        if (bin === 'codex') versions.codex = '2.1.0';
+        return { ok: true, code: 0, timedOut: false, output: 'ok' };
+      },
+    });
+
+    const checked = await h.bridge.checkUpdates();
+    const byId = Object.fromEntries(checked.items.map((i) => [i.id, i]));
+    assert.equal(byId.claude.activeSessions, 2);
+    assert.equal(byId.codex.activeSessions, 0);
+    assert.equal(byId.antigravity.activeSessions, 1);
+    assert.equal(byId.aider.upgradable, false);
+
+    // Unrecognized aider refuses update cleanly without spawning.
+    const aiderRes = await h.bridge.updateRuntime('aider', { confirmed: true });
+    assert.equal(aiderRes.ok, false);
+    assert.equal(aiderRes.reason, 'unrecognized-installer');
+    assert.equal(h.calls.upgrade.length, 0);
+
+    // Single busy runtime requires confirmation.
+    const askSingle = await h.bridge.updateRuntime('claude');
+    assert.deepEqual(askSingle, {
+      ok: false,
+      needsConfirmation: true,
+      busy: [{ id: 'claude', name: 'Claude Code', count: 2 }],
+    });
+    assert.equal(h.calls.upgrade.length, 0);
+
+    // Update all flags only busy checkable+available+upgradable targets (claude, NOT agy/aider).
+    const askAll = await h.bridge.updateAllRuntimes();
+    assert.deepEqual(askAll, {
+      ok: false,
+      needsConfirmation: true,
+      busy: [{ id: 'claude', name: 'Claude Code', count: 2 }],
+    });
+    assert.equal(h.calls.upgrade.length, 0);
+
+    // Confirmed Update all enqueues claude and codex only (not trigger-only agy, not unrecognized aider).
+    const okAll = await h.bridge.updateAllRuntimes({ confirmed: true });
+    assert.deepEqual(okAll, { ok: true, queued: ['claude', 'codex'], skipped: [] });
+    await h.runtimes.whenUpdatesIdle();
+    assert.deepEqual(
+      h.calls.upgrade.map((c) => c.bin),
+      ['claude', 'codex'],
+    );
+
+    // Active sessions are re-read right before enqueueing.
+    counts = { claude: 0, codex: 0, antigravity: 0 };
+    const agyRes = await h.bridge.updateRuntime('antigravity');
+    assert.deepEqual(agyRes, { ok: true, queued: ['antigravity'], skipped: [] });
+    await h.runtimes.whenUpdatesIdle();
+    assert.equal(h.calls.upgrade.length, 3);
   });
 });

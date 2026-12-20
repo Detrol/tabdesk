@@ -549,6 +549,7 @@ module.exports = {
   },
   updates: {
     versionArgs: ['--version'],
+    upgrade: kit.staticUpgrade('kimi', ['upgrade']),
   },
   sessions: {
     list: listKimiSessions,

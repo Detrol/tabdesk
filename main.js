@@ -52,6 +52,7 @@ const {
   createTmuxSessionLister,
 } = require('./session-ownership');
 const {
+  collectActiveRuntimeSessionCounts,
   commitRootTransition,
   createRendererLeaveGate,
   createRootTransitionFinalizer,
@@ -69,6 +70,26 @@ function isValidInstructionProject(projectPath) {
   return resolved === root || path.dirname(resolved) === root;
 }
 
+// Assigned once the activity reader is initialized inside createWindow().
+let readLiveTmuxSessions = null;
+
+async function getActiveRuntimeSessionCounts() {
+  let liveSessions = null;
+  if (readLiveTmuxSessions) {
+    try {
+      liveSessions = await readLiveTmuxSessions();
+    } catch (_) {
+      liveSessions = null;
+    }
+  }
+  return collectActiveRuntimeSessionCounts({
+    tabs: openTabs(),
+    attachedSessions: tmuxSessions.values(),
+    liveSessions,
+    runtimeForSession: runtimeIdForSessionName,
+  });
+}
+
 const runtimes = createAgentRuntimes({
   homeDir: os.homedir(),
   userDataDir: () => app.getPath('userData'),
@@ -77,6 +98,9 @@ const runtimes = createAgentRuntimes({
   env: process.env,
   settings,
   isValidProject: isValidInstructionProject,
+  ports: {
+    getActiveSessionCounts: getActiveRuntimeSessionCounts,
+  },
 });
 process.env.PATH = runtimes.bootstrapPath();
 const runtimeBridge = runtimes.rendererBridge();
@@ -416,8 +440,19 @@ function registerRuntimeBridgeIpc() {
   );
   ipcMain.handle('runtimes:quota', (_event, runtimeId) => runtimeBridge.getQuota(runtimeId));
   ipcMain.handle('runtimes:stats', () => runtimeBridge.getStats());
-  ipcMain.handle('runtimes:updates-state', () => runtimeBridge.getUpdateState());
+  ipcMain.handle('runtimes:updates-state', async () => {
+    await runtimes.refreshActiveSessions();
+    return runtimeBridge.getUpdateState();
+  });
   ipcMain.handle('runtimes:updates-check', () => checkRuntimeUpdates());
+  ipcMain.handle('runtimes:update', (_event, args) =>
+    runtimeBridge.updateRuntime(args && typeof args.runtimeId === 'string' ? args.runtimeId : '', {
+      confirmed: Boolean(args && args.confirmed),
+    }),
+  );
+  ipcMain.handle('runtimes:update-all', (_event, args) =>
+    runtimeBridge.updateAllRuntimes({ confirmed: Boolean(args && args.confirmed) }),
+  );
 
   const offChanged = runtimeBridge.onChanged((event) => {
     broadcast('runtimes:changed', { ...(event || {}), snapshot: runtimeBridge.bootSnapshot() });
@@ -2585,6 +2620,7 @@ app.whenReady().then(async () => {
     }
     return out;
   };
+  readLiveTmuxSessions = readActivity;
 
   const pollActivity = () =>
     readActivity().then((map) => {

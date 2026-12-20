@@ -1,3 +1,5 @@
+const kit = require('../kit');
+
 module.exports = {
   id: 'cursor',
   label: 'Cursor Agent',
@@ -10,5 +12,6 @@ module.exports = {
   tui: { nativeSelection: false, dedupeRedraws: false },
   updates: {
     versionArgs: ['--version'],
+    upgrade: kit.staticUpgrade('cursor-agent', ['update']),
   },
 };

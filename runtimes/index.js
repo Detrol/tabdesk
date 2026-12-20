@@ -61,6 +61,72 @@ function wrapExecCli(portExecCli, envProvider) {
   };
 }
 
+function wrapExecUpgrade(portExecUpgrade, envProvider) {
+  const runner =
+    typeof portExecUpgrade === 'function'
+      ? portExecUpgrade
+      : kit.createDefaultExecUpgrade(envProvider);
+  return async function normalizedExecUpgrade(bin, args = [], opts = {}) {
+    try {
+      const res = await runner(bin, args, {
+        timeout: kit.DEFAULT_UPGRADE_TIMEOUT_MS,
+        ...opts,
+      });
+      if (!res || typeof res !== 'object') {
+        return {
+          ok: false,
+          code: null,
+          timedOut: false,
+          output: '',
+          error: new Error('Upgrade failed'),
+        };
+      }
+      const rawOutput =
+        res.output != null
+          ? String(res.output)
+          : [res.stdout, res.stderr].filter(Boolean).join('\n');
+      const output = kit.truncateOutputTail(rawOutput, kit.UPGRADE_OUTPUT_TAIL_BYTES);
+      const timedOut = Boolean(res.timedOut);
+      const ok = !timedOut && (typeof res.ok === 'boolean' ? res.ok : res.code === 0);
+      return {
+        ok,
+        code: res.code == null ? null : res.code,
+        timedOut,
+        output,
+        error: ok
+          ? null
+          : res.error instanceof Error
+            ? res.error
+            : new Error(String(res.error || (timedOut ? 'Upgrade timed out' : 'Upgrade failed'))),
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        code: null,
+        timedOut: false,
+        output: kit.truncateOutputTail(
+          error && error.message ? error.message : String(error),
+          kit.UPGRADE_OUTPUT_TAIL_BYTES,
+        ),
+        error,
+      };
+    }
+  };
+}
+
+function normalizeSessionCounts(raw) {
+  const counts = {};
+  if (!raw) return counts;
+  const entries = raw instanceof Map ? [...raw.entries()] : Object.entries(raw);
+  for (const [id, value] of entries) {
+    const n = Number(value);
+    if (typeof id === 'string' && id && Number.isFinite(n) && n > 0) {
+      counts[id] = Math.floor(n);
+    }
+  }
+  return counts;
+}
+
 function createDefaultWatchFile() {
   return function defaultWatchFile(filePath, opts, listener) {
     const interval = (opts && opts.interval) || 4000;
@@ -278,31 +344,133 @@ function emptyStatsPayload() {
   };
 }
 
-function createUpdateTracker({ ctx, clock, installedDefinitions, emit }) {
+function resolveUpgradeFor(def, ctx) {
+  const spec = def && def.updates;
+  if (!spec || typeof spec.upgrade !== 'function') {
+    return {
+      ok: false,
+      bin: null,
+      args: null,
+      command: null,
+      upgradeCommand: null,
+      installer: null,
+      reason: 'unsupported',
+    };
+  }
+  const res = spec.upgrade(ctx);
+  if (!res || !res.ok || !res.bin || !Array.isArray(res.args)) {
+    return {
+      ok: false,
+      bin: null,
+      args: null,
+      command: null,
+      upgradeCommand: null,
+      installer: (res && res.installer) || null,
+      reason: (res && res.reason) || 'unrecognized-installer',
+    };
+  }
+  const command = res.command || res.upgradeCommand || kit.formatCommand([res.bin, ...res.args]);
+  return {
+    ok: true,
+    bin: res.bin,
+    args: [...res.args],
+    command,
+    upgradeCommand: command,
+    installer: res.installer || null,
+    reason: null,
+  };
+}
+
+function createUpdateTracker({
+  ctx,
+  clock,
+  installedDefinitions,
+  execUpgrade,
+  getActiveSessionCounts,
+  emit,
+}) {
   let checking = false;
   let checkedAt = null;
   let inFlight = null;
+  let disposed = false;
+  let activeCounts = {};
+  let activeRuntimeId = null;
+  let draining = false;
+  let idlePromise = null;
+  let resolveIdle = null;
+  const queue = [];
+  const queuedSet = new Set();
   const itemsById = new Map();
+
+  function upgradeMetaFor(def) {
+    const resolved = resolveUpgradeFor(def, ctx);
+    return {
+      upgradable: Boolean(resolved.ok && resolved.command),
+      upgradeCommand: resolved.command || null,
+      upgradeReason: resolved.ok ? null : resolved.reason || 'unrecognized-installer',
+    };
+  }
+
+  function updateStateOf(id, existing = null) {
+    if (activeRuntimeId === id) {
+      return { updateStatus: 'updating', updateError: null, updateOutput: null, updating: true };
+    }
+    if (queuedSet.has(id)) {
+      return { updateStatus: 'queued', updateError: null, updateOutput: null, updating: true };
+    }
+    if (existing) {
+      const updateStatus = existing.updateStatus || 'idle';
+      return {
+        updateStatus,
+        updateError: existing.updateError || null,
+        updateOutput: existing.updateOutput || null,
+        updating: updateStatus === 'queued' || updateStatus === 'updating',
+      };
+    }
+    return { updateStatus: 'idle', updateError: null, updateOutput: null, updating: false };
+  }
+
+  function buildItemBase(def, overrides = {}) {
+    const existing = itemsById.get(def.id) || null;
+    const checkable = Boolean(def.updates && def.updates.check);
+    const meta = upgradeMetaFor(def);
+    return {
+      id: def.id,
+      label: def.label,
+      installed: true,
+      installedVersion: existing ? existing.installedVersion : null,
+      latestVersion: existing ? existing.latestVersion : null,
+      checkable,
+      available: existing ? existing.available : false,
+      status: existing
+        ? existing.status
+        : checking
+          ? 'checking'
+          : checkable
+            ? 'idle'
+            : 'uncheckable',
+      error: existing ? existing.error : null,
+      installer: existing ? existing.installer : null,
+      ...meta,
+      activeSessions: activeCounts[def.id] || 0,
+      ...updateStateOf(def.id, existing),
+      checkedAt: existing ? existing.checkedAt : null,
+      ...overrides,
+    };
+  }
 
   function buildSnapshot() {
     const installed = installedDefinitions();
     const items = installed.map((def) => {
       const existing = itemsById.get(def.id);
-      if (existing) return { ...existing };
-      const checkable = Boolean(def.updates && def.updates.check);
-      return {
-        id: def.id,
-        label: def.label,
-        installed: true,
-        installedVersion: null,
-        latestVersion: null,
-        checkable,
-        available: false,
-        status: checking ? 'checking' : checkable ? 'idle' : 'uncheckable',
-        error: null,
-        installer: null,
-        checkedAt: null,
-      };
+      if (existing) {
+        return {
+          ...existing,
+          activeSessions: activeCounts[def.id] || 0,
+          updating: existing.updateStatus === 'queued' || existing.updateStatus === 'updating',
+        };
+      }
+      return buildItemBase(def);
     });
     return {
       checkedAt,
@@ -310,6 +478,28 @@ function createUpdateTracker({ ctx, clock, installedDefinitions, emit }) {
       availableCount: items.filter((item) => item.checkable && item.available).length,
       items,
     };
+  }
+
+  function emitSnapshot() {
+    if (disposed) return;
+    emit({ type: 'updates', updates: buildSnapshot() });
+  }
+
+  async function refreshActiveSessions({ emitChange = false } = {}) {
+    if (typeof getActiveSessionCounts !== 'function') return activeCounts;
+    const prevJson = JSON.stringify(activeCounts);
+    try {
+      activeCounts = normalizeSessionCounts(await getActiveSessionCounts());
+    } catch (_) {
+      /* keep previous counts on read error */
+    }
+    for (const [id, item] of itemsById.entries()) {
+      itemsById.set(id, { ...item, activeSessions: activeCounts[id] || 0 });
+    }
+    if (emitChange && JSON.stringify(activeCounts) !== prevJson) {
+      emitSnapshot();
+    }
+    return activeCounts;
   }
 
   async function readInstalledVersion(def) {
@@ -336,22 +526,35 @@ function createUpdateTracker({ ctx, clock, installedDefinitions, emit }) {
     const checkable = typeof spec.check === 'function';
     const prev = itemsById.get(def.id) || null;
     const installer = typeof spec.detectInstaller === 'function' ? spec.detectInstaller(ctx) : null;
+    const upgradeMeta = upgradeMetaFor(def);
+    const activeSessions = activeCounts[def.id] || 0;
+    const activeUpdate =
+      activeRuntimeId === def.id || queuedSet.has(def.id)
+        ? updateStateOf(def.id, prev)
+        : { updateStatus: 'idle', updateError: null, updateOutput: null, updating: false };
     const verRes = await readInstalledVersion(def);
     let installedVersion = verRes.version || (prev ? prev.installedVersion : null);
 
+    const common = {
+      id: def.id,
+      label: def.label,
+      installed: true,
+      installedVersion,
+      installer,
+      ...upgradeMeta,
+      activeSessions,
+      ...activeUpdate,
+      checkedAt: checkedAtIso,
+    };
+
     if (!checkable) {
       return {
-        id: def.id,
-        label: def.label,
-        installed: true,
-        installedVersion,
+        ...common,
         latestVersion: null,
         checkable: false,
         available: false,
         status: 'uncheckable',
         error: null,
-        installer,
-        checkedAt: checkedAtIso,
       };
     }
 
@@ -364,17 +567,12 @@ function createUpdateTracker({ ctx, clock, installedDefinitions, emit }) {
 
     if (!checkRes || !checkRes.ok) {
       return {
-        id: def.id,
-        label: def.label,
-        installed: true,
-        installedVersion,
+        ...common,
         latestVersion: null,
         checkable: true,
         available: false,
         status: 'error',
         error: String((checkRes && checkRes.error) || 'Update check failed').trim(),
-        installer,
-        checkedAt: checkedAtIso,
       };
     }
 
@@ -382,17 +580,13 @@ function createUpdateTracker({ ctx, clock, installedDefinitions, emit }) {
     const latestVersion = checkRes.latest || null;
     if (!installedVersion && typeof checkRes.available !== 'boolean') {
       return {
-        id: def.id,
-        label: def.label,
-        installed: true,
+        ...common,
         installedVersion: null,
         latestVersion,
         checkable: true,
         available: false,
         status: 'error',
         error: String(verRes.error || 'Could not determine installed version').trim(),
-        installer,
-        checkedAt: checkedAtIso,
       };
     }
 
@@ -404,27 +598,24 @@ function createUpdateTracker({ ctx, clock, installedDefinitions, emit }) {
           );
 
     return {
-      id: def.id,
-      label: def.label,
-      installed: true,
+      ...common,
       installedVersion,
       latestVersion,
       checkable: true,
       available,
       status: available ? 'available' : 'current',
       error: null,
-      installer,
-      checkedAt: checkedAtIso,
     };
   }
 
   function checkUpdates() {
     if (inFlight) return inFlight;
     checking = true;
-    emit({ type: 'updates', updates: buildSnapshot() });
+    emitSnapshot();
 
     const run = async () => {
       try {
+        await refreshActiveSessions();
         const checkedAtIso = new Date(kit.nowOf(clock)).toISOString();
         const installed = installedDefinitions();
         const settled = await Promise.allSettled(
@@ -441,31 +632,29 @@ function createUpdateTracker({ ctx, clock, installedDefinitions, emit }) {
             itemsById.set(def.id, outcome.value);
           } else {
             const prev = itemsById.get(def.id) || null;
-            itemsById.set(def.id, {
-              id: def.id,
-              label: def.label,
-              installed: true,
-              installedVersion: prev ? prev.installedVersion : null,
-              latestVersion: null,
-              checkable: Boolean(def.updates && def.updates.check),
-              available: false,
-              status: 'error',
-              error: String((outcome.reason && outcome.reason.message) || outcome.reason),
-              installer: null,
-              checkedAt: checkedAtIso,
-            });
+            itemsById.set(
+              def.id,
+              buildItemBase(def, {
+                installedVersion: prev ? prev.installedVersion : null,
+                latestVersion: null,
+                available: false,
+                status: 'error',
+                error: String((outcome.reason && outcome.reason.message) || outcome.reason),
+                checkedAt: checkedAtIso,
+              }),
+            );
           }
         }
         checkedAt = checkedAtIso;
         checking = false;
         const snapshot = buildSnapshot();
-        emit({ type: 'updates', updates: snapshot });
+        emitSnapshot();
         return snapshot;
       } finally {
         const wasChecking = checking;
         checking = false;
         inFlight = null;
-        if (wasChecking) emit({ type: 'updates', updates: buildSnapshot() });
+        if (wasChecking) emitSnapshot();
       }
     };
 
@@ -473,10 +662,271 @@ function createUpdateTracker({ ctx, clock, installedDefinitions, emit }) {
     return inFlight;
   }
 
+  async function executeSingleUpgrade(id) {
+    const def = installedDefinitions().find((d) => d.id === id);
+    if (!def) return;
+
+    const resolved = resolveUpgradeFor(def, ctx);
+    const prev = buildItemBase(def);
+    if (!resolved.ok) {
+      itemsById.set(id, {
+        ...prev,
+        upgradable: false,
+        upgradeCommand: null,
+        upgradeReason: resolved.reason || 'unrecognized-installer',
+        updateStatus: 'error',
+        updateError: resolved.reason || 'unrecognized-installer',
+        updateOutput: null,
+        updating: false,
+      });
+      emitSnapshot();
+      return;
+    }
+
+    itemsById.set(id, {
+      ...prev,
+      updateStatus: 'updating',
+      updateError: null,
+      updateOutput: null,
+      updating: true,
+    });
+    emitSnapshot();
+
+    const upgradeRes = await execUpgrade(resolved.bin, resolved.args, {
+      timeout: kit.DEFAULT_UPGRADE_TIMEOUT_MS,
+    });
+
+    if (disposed) return;
+
+    // Always re-read installed version and installer metadata from disk after every upgrade.
+    const verRes = await readInstalledVersion(def);
+    if (disposed) return;
+
+    const spec = def.updates || {};
+    const installer = typeof spec.detectInstaller === 'function' ? spec.detectInstaller(ctx) : null;
+    const upgradeMeta = upgradeMetaFor(def);
+    const currentItem = itemsById.get(id) || prev;
+    const installedVersion = verRes.version || currentItem.installedVersion || null;
+    const checkable = Boolean(spec.check);
+    const latestVersion = currentItem.latestVersion || null;
+    const outputTail = upgradeRes.output || null;
+
+    let available = currentItem.available;
+    let status = currentItem.status;
+    let updateStatus = 'done';
+    let updateError = null;
+    let updateOutput = null;
+
+    if (upgradeRes.timedOut) {
+      updateStatus = 'error';
+      updateError = 'Update timed out after 3 minutes';
+      updateOutput = outputTail;
+    } else if (!upgradeRes.ok) {
+      updateStatus = 'error';
+      updateError = String(
+        (upgradeRes.error && upgradeRes.error.message) || 'Update failed',
+      ).trim();
+      updateOutput = outputTail;
+    } else if (checkable && latestVersion) {
+      if (!verRes.version) {
+        updateStatus = 'error';
+        updateError = String(
+          verRes.error || 'Could not verify installed version after update',
+        ).trim();
+        updateOutput = outputTail;
+      } else if (kit.isNewer(latestVersion, verRes.version)) {
+        available = true;
+        status = 'available';
+        updateStatus = 'error';
+        updateError = `Still at ${verRes.version} after update (expected ${latestVersion})`;
+        updateOutput = outputTail;
+      } else {
+        available = false;
+        status = 'current';
+      }
+    }
+
+    itemsById.set(id, {
+      ...currentItem,
+      installedVersion,
+      installer,
+      ...upgradeMeta,
+      activeSessions: activeCounts[id] || 0,
+      available,
+      status,
+      updateStatus,
+      updateError,
+      updateOutput,
+      updating: false,
+    });
+    emitSnapshot();
+  }
+
+  function startDrain() {
+    if (draining) return;
+    draining = true;
+    if (!idlePromise) {
+      idlePromise = new Promise((resolve) => {
+        resolveIdle = resolve;
+      });
+    }
+    const run = async () => {
+      try {
+        while (!disposed && queue.length > 0) {
+          const nextId = queue.shift();
+          queuedSet.delete(nextId);
+          activeRuntimeId = nextId;
+          try {
+            await executeSingleUpgrade(nextId);
+          } catch (err) {
+            const def = installedDefinitions().find((d) => d.id === nextId);
+            if (def && !disposed) {
+              itemsById.set(
+                nextId,
+                buildItemBase(def, {
+                  updateStatus: 'error',
+                  updateError: String((err && err.message) || err),
+                  updateOutput: null,
+                  updating: false,
+                }),
+              );
+              emitSnapshot();
+            }
+          } finally {
+            activeRuntimeId = null;
+          }
+        }
+      } finally {
+        draining = false;
+        const done = resolveIdle;
+        idlePromise = null;
+        resolveIdle = null;
+        if (done) done();
+      }
+    };
+    run();
+  }
+
+  function enqueueIds(ids) {
+    const queued = [];
+    const skipped = [];
+    for (const id of ids) {
+      if (queuedSet.has(id) || activeRuntimeId === id) {
+        skipped.push(id);
+        continue;
+      }
+      const def = installedDefinitions().find((d) => d.id === id);
+      if (!def) continue;
+      queuedSet.add(id);
+      queue.push(id);
+      itemsById.set(
+        id,
+        buildItemBase(def, {
+          updateStatus: 'queued',
+          updateError: null,
+          updateOutput: null,
+          updating: true,
+        }),
+      );
+      queued.push(id);
+    }
+    if (queued.length > 0) {
+      emitSnapshot();
+      startDrain();
+    }
+    return { ok: true, queued, skipped };
+  }
+
+  async function updateRuntime(runtimeId, opts = {}) {
+    const confirmed = Boolean(opts && opts.confirmed);
+    const def = installedDefinitions().find((d) => d.id === runtimeId);
+    if (!def) return { ok: false, reason: 'not-installed' };
+
+    const resolved = resolveUpgradeFor(def, ctx);
+    if (!resolved.ok) {
+      return { ok: false, reason: resolved.reason || 'unrecognized-installer' };
+    }
+
+    if (queuedSet.has(runtimeId) || activeRuntimeId === runtimeId) {
+      return { ok: true, queued: [], skipped: [runtimeId] };
+    }
+
+    await refreshActiveSessions();
+    const count = activeCounts[runtimeId] || 0;
+    if (count > 0 && !confirmed) {
+      return {
+        ok: false,
+        needsConfirmation: true,
+        busy: [{ id: def.id, name: def.label, count }],
+      };
+    }
+
+    return enqueueIds([runtimeId]);
+  }
+
+  async function updateAllRuntimes(opts = {}) {
+    const confirmed = Boolean(opts && opts.confirmed);
+    await refreshActiveSessions();
+    const installed = installedDefinitions();
+    const targets = [];
+    const alreadyActive = [];
+
+    for (const def of installed) {
+      const item = itemsById.get(def.id);
+      if (!item || !item.checkable || !item.available) continue;
+      const meta = upgradeMetaFor(def);
+      if (!meta.upgradable) continue;
+      if (queuedSet.has(def.id) || activeRuntimeId === def.id) {
+        alreadyActive.push(def.id);
+        continue;
+      }
+      targets.push(def);
+    }
+
+    if (targets.length === 0) {
+      return { ok: true, queued: [], skipped: alreadyActive };
+    }
+
+    const busy = targets
+      .filter((def) => (activeCounts[def.id] || 0) > 0)
+      .map((def) => ({ id: def.id, name: def.label, count: activeCounts[def.id] }));
+    if (busy.length > 0 && !confirmed) {
+      return { ok: false, needsConfirmation: true, busy };
+    }
+
+    const res = enqueueIds(targets.map((def) => def.id));
+    return {
+      ok: true,
+      queued: res.queued,
+      skipped: [...alreadyActive, ...res.skipped],
+    };
+  }
+
+  function whenIdle() {
+    return idlePromise || Promise.resolve();
+  }
+
+  function clear() {
+    disposed = true;
+    queue.length = 0;
+    queuedSet.clear();
+    itemsById.clear();
+    if (resolveIdle) {
+      const done = resolveIdle;
+      idlePromise = null;
+      resolveIdle = null;
+      done();
+    }
+  }
+
   return {
     getState: buildSnapshot,
     checkUpdates,
-    clear: () => itemsById.clear(),
+    refreshActiveSessions,
+    updateRuntime,
+    updateAllRuntimes,
+    whenIdle,
+    clear,
   };
 }
 
@@ -509,6 +959,8 @@ function createAgentRuntimes(options = {}) {
   const rawPorts = options.ports || {};
   const clock = rawPorts.clock || { now: () => Date.now() };
   const execCli = wrapExecCli(rawPorts.execCli, () => env);
+  const execUpgrade = wrapExecUpgrade(rawPorts.execUpgrade, () => env);
+  const getActiveSessionCounts = rawPorts.getActiveSessionCounts || null;
   const fetchJson = rawPorts.fetchJson || createDefaultFetchJson();
   const readKeyring = quotaKit.wrapReadKeyring(rawPorts.readKeyring, () => env, homeDir);
   const watchFile = rawPorts.watchFile || createDefaultWatchFile();
@@ -1584,6 +2036,8 @@ function createAgentRuntimes(options = {}) {
     ctx,
     clock,
     installedDefinitions,
+    execUpgrade,
+    getActiveSessionCounts,
     emit,
   });
 
@@ -1600,6 +2054,8 @@ function createAgentRuntimes(options = {}) {
       getStats,
       getUpdateState: updateTracker.getState,
       checkUpdates: updateTracker.checkUpdates,
+      updateRuntime: updateTracker.updateRuntime,
+      updateAllRuntimes: updateTracker.updateAllRuntimes,
       onChanged(listener) {
         listeners.add(listener);
         reconcileConfigWatchers();
@@ -1634,6 +2090,25 @@ function createAgentRuntimes(options = {}) {
     getStats,
     getUpdateState: updateTracker.getState,
     checkUpdates: updateTracker.checkUpdates,
+    refreshActiveSessions: updateTracker.refreshActiveSessions,
+    updateRuntime: updateTracker.updateRuntime,
+    updateAllRuntimes: updateTracker.updateAllRuntimes,
+    whenUpdatesIdle: updateTracker.whenIdle,
+    resolveUpgradeCommand: (runtimeId) => {
+      const def = byId.get(runtimeId);
+      if (!def) {
+        return {
+          ok: false,
+          bin: null,
+          args: null,
+          command: null,
+          upgradeCommand: null,
+          installer: null,
+          reason: 'unknown-runtime',
+        };
+      }
+      return resolveUpgradeFor(def, ctx);
+    },
     portable,
     extensionContext,
     onPath: (bin) => kit.onPath(bin, env.PATH),

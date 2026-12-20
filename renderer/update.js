@@ -31,15 +31,50 @@
     return { key: 'update.runtimes.summaryMany', vars: { count: availableCount } };
   }
 
+  function formatConfirmMessage(busy, t) {
+    const list = Array.isArray(busy) ? busy : [];
+    if (list.length === 1) {
+      const entry = list[0];
+      const count = Number(entry.count) || 0;
+      const key = count === 1 ? 'update.runtimes.confirmOne' : 'update.runtimes.confirmOneMany';
+      return t(key, { name: entry.name || entry.id, count });
+    }
+    const summary = list
+      .map((entry) => t('update.runtimes.confirmItem', { name: entry.name || entry.id, count: entry.count }))
+      .join(', ');
+    return t('update.runtimes.confirmMultiple', { list: summary });
+  }
+
   function runtimeRowModel(item, t) {
     const installed = item.installedVersion || t('update.runtimes.unknownVersion');
+    const updateStatus = item.updateStatus || 'idle';
+    const upgradable = item.upgradable !== false;
+    const activeSessions = Number(item.activeSessions) || 0;
     let versionText = installed;
     let badgeText = '';
     let badgeKind = item.status || 'idle';
     let errorText = '';
+    let outputText = '';
 
-    if (item.status === 'available' && item.latestVersion) {
+    if (item.checkable && item.status === 'available' && item.latestVersion) {
       versionText = `${installed} → ${item.latestVersion}`;
+    }
+
+    if (updateStatus === 'queued') {
+      badgeText = t('update.runtimes.queued');
+      badgeKind = 'queued';
+    } else if (updateStatus === 'updating') {
+      badgeText = t('update.runtimes.updating');
+      badgeKind = 'updating';
+    } else if (updateStatus === 'done') {
+      badgeText = t('update.runtimes.done');
+      badgeKind = 'done';
+    } else if (updateStatus === 'error') {
+      badgeText = t('update.runtimes.failed');
+      badgeKind = 'error';
+      errorText = t('update.runtimes.updateError', { error: item.updateError || '' }).trim();
+      outputText = item.updateOutput ? String(item.updateOutput) : '';
+    } else if (item.status === 'available' && item.latestVersion) {
       badgeText = t('update.runtimes.available');
       badgeKind = 'available';
     } else if (item.status === 'current') {
@@ -57,9 +92,30 @@
       badgeKind = 'checking';
     }
 
-    const installerText = item.installer
-      ? t('update.runtimes.installer', { installer: item.installer })
-      : '';
+    const sessionsText =
+      activeSessions === 1
+        ? t('update.runtimes.activeOne')
+        : activeSessions > 1
+          ? t('update.runtimes.activeMany', { count: activeSessions })
+          : '';
+
+    const installerText =
+      item.upgradeReason === 'unrecognized-installer'
+        ? t('update.runtimes.installerUnknownNote')
+        : item.installer
+          ? t('update.runtimes.installer', { installer: item.installer })
+          : '';
+
+    const isBusy = updateStatus === 'queued' || updateStatus === 'updating';
+    const buttonText =
+      updateStatus === 'queued'
+        ? t('update.runtimes.queued')
+        : updateStatus === 'updating'
+          ? t('update.runtimes.updating')
+          : t('update.runtimes.update');
+    const buttonDisabled = !upgradable || isBusy;
+    const buttonPrimary =
+      Boolean(item.checkable && item.available) && updateStatus === 'idle' && !buttonDisabled;
 
     return {
       id: item.id,
@@ -67,8 +123,14 @@
       versionText,
       badgeText,
       badgeKind,
+      sessionsText,
       errorText,
+      outputText,
       installerText,
+      upgradable,
+      buttonText,
+      buttonDisabled,
+      buttonPrimary,
     };
   }
 
@@ -81,6 +143,7 @@
     let state = null;
     let phase = 'checking';
     let runtimesState = null;
+    let pendingConfirm = null;
 
     function setStatus(text, kind) {
       const node = $('up-status');
@@ -95,6 +158,37 @@
       fill.classList.toggle('busy', fraction === null);
       if (fraction !== null) fill.style.width = `${Math.round(fraction * 100)}%`;
       $('up-pct').textContent = label;
+    }
+
+    function hideConfirm() {
+      pendingConfirm = null;
+      const box = $('up-confirm');
+      if (box) box.classList.add('hidden');
+    }
+
+    function showConfirm(busy, retryFn) {
+      const box = $('up-confirm');
+      const text = $('up-confirm-text');
+      if (!box || !text) return;
+      pendingConfirm = retryFn;
+      text.textContent = formatConfirmMessage(busy, t);
+      box.classList.remove('hidden');
+    }
+
+    async function runRuntimeUpdate(runtimeId, confirmed) {
+      if (!win.runtimes || typeof win.runtimes.updateRuntime !== 'function') return;
+      const res = await win.runtimes.updateRuntime(runtimeId, { confirmed: Boolean(confirmed) });
+      if (res && res.needsConfirmation) {
+        showConfirm(res.busy, () => runRuntimeUpdate(runtimeId, true));
+      }
+    }
+
+    async function runUpdateAll(confirmed) {
+      if (!win.runtimes || typeof win.runtimes.updateAllRuntimes !== 'function') return;
+      const res = await win.runtimes.updateAllRuntimes({ confirmed: Boolean(confirmed) });
+      if (res && res.needsConfirmation) {
+        showConfirm(res.busy, () => runUpdateAll(true));
+      }
     }
 
     function renderTabDesk() {
@@ -134,12 +228,25 @@
     function renderRuntimes() {
       const lead = $('up-runtimes-lead');
       const list = $('up-runtimes-list');
+      const allBtn = $('up-runtimes-all');
       if (!lead || !list) return;
 
       const summary = runtimesSummaryKey(runtimesState);
       lead.textContent = t(summary.key, summary.vars);
 
       const items = runtimesState && Array.isArray(runtimesState.items) ? runtimesState.items : [];
+      if (allBtn) {
+        const eligible = items.filter(
+          (item) => item && item.checkable && item.available && item.upgradable !== false,
+        );
+        const idleEligible = eligible.filter(
+          (item) => item.updateStatus !== 'queued' && item.updateStatus !== 'updating',
+        );
+        allBtn.textContent = t('update.runtimes.updateAll');
+        allBtn.classList.toggle('hidden', eligible.length === 0);
+        allBtn.disabled = idleEligible.length === 0;
+      }
+
       if (!items.length) {
         const empty = doc.createElement('p');
         empty.className = 'up-rt-empty';
@@ -162,15 +269,33 @@
         name.textContent = model.label;
 
         const ver = doc.createElement('span');
-        ver.className = `up-rt-ver${model.badgeKind === 'available' ? ' available' : ''}`;
+        ver.className = `up-rt-ver${item.checkable && item.available ? ' available' : ''}`;
         ver.textContent = model.versionText;
+
+        main.append(name, ver);
+
+        if (model.sessionsText) {
+          const sess = doc.createElement('span');
+          sess.className = 'up-rt-sessions';
+          sess.textContent = model.sessionsText;
+          main.appendChild(sess);
+        }
 
         const badge = doc.createElement('span');
         badge.className = `up-rt-badge ${model.badgeKind}`;
         badge.textContent =
-          model.badgeKind === 'error' ? t('update.checkFailedLead') : model.badgeText;
+          model.badgeKind === 'error' && item.updateStatus !== 'error'
+            ? t('update.checkFailedLead')
+            : model.badgeText;
+        main.appendChild(badge);
 
-        main.append(name, ver, badge);
+        const btn = doc.createElement('button');
+        btn.className = `up-rt-btn${model.buttonPrimary ? ' up-primary' : ''}`;
+        btn.textContent = model.buttonText;
+        btn.disabled = model.buttonDisabled;
+        btn.addEventListener('click', () => runRuntimeUpdate(model.id, false));
+        main.appendChild(btn);
+
         row.appendChild(main);
 
         if (model.installerText) {
@@ -185,6 +310,13 @@
           err.className = 'up-rt-error';
           err.textContent = model.errorText;
           row.appendChild(err);
+        }
+
+        if (model.outputText) {
+          const out = doc.createElement('pre');
+          out.className = 'up-rt-output';
+          out.textContent = model.outputText;
+          row.appendChild(out);
         }
 
         return row;
@@ -321,11 +453,35 @@
       win.api.close();
     });
 
+    const allBtn = $('up-runtimes-all');
+    if (allBtn) {
+      allBtn.addEventListener('click', () => runUpdateAll(false));
+    }
+
+    const confirmYes = $('up-confirm-yes');
+    if (confirmYes) {
+      confirmYes.addEventListener('click', async () => {
+        const retry = pendingConfirm;
+        hideConfirm();
+        if (retry) await retry();
+      });
+    }
+
+    const confirmCancel = $('up-confirm-cancel');
+    if (confirmCancel) {
+      confirmCancel.addEventListener('click', () => hideConfirm());
+    }
+
     $('up-restart').addEventListener('click', () => win.api.restartApp());
     $('up-recheck').addEventListener('click', () => checkAll(true));
     $('up-close').addEventListener('click', () => win.api.close());
     doc.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && phase !== 'working') win.api.close();
+      if (e.key !== 'Escape') return;
+      if (pendingConfirm) {
+        hideConfirm();
+        return;
+      }
+      if (phase !== 'working') win.api.close();
     });
 
     if (win.ui && typeof win.ui.onChange === 'function') {

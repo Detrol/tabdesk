@@ -595,6 +595,7 @@ module.exports = {
   updates: {
     versionArgs: ['--version'],
     check: checkDroidUpdate,
+    upgrade: kit.staticUpgrade('droid', ['update']),
   },
   sessions: {
     list: listDroidSessions,

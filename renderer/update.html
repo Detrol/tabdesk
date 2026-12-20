@@ -58,12 +58,31 @@
       </section>
 
       <section class="up-section" id="up-runtimes-section">
-        <header class="up-section-head">
-          <h2 data-i18n="update.runtimes.title">Agent Runtimes</h2>
-          <p id="up-runtimes-lead" data-i18n="update.runtimes.checking">
-            Checking installed runtimes…
-          </p>
+        <header class="up-section-head up-runtimes-head">
+          <div>
+            <h2 data-i18n="update.runtimes.title">Agent Runtimes</h2>
+            <p id="up-runtimes-lead" data-i18n="update.runtimes.checking">
+              Checking installed runtimes…
+            </p>
+          </div>
+          <button
+            id="up-runtimes-all"
+            class="up-primary hidden"
+            data-i18n="update.runtimes.updateAll"
+          >
+            Update all
+          </button>
         </header>
+
+        <div id="up-confirm" class="up-confirm hidden" role="alertdialog" aria-live="polite">
+          <p id="up-confirm-text" class="up-confirm-text"></p>
+          <div class="up-confirm-actions">
+            <button id="up-confirm-yes" class="up-primary" data-i18n="update.runtimes.confirmAction">
+              Update anyway
+            </button>
+            <button id="up-confirm-cancel" data-i18n="update.runtimes.confirmCancel">Cancel</button>
+          </div>
+        </div>
 
         <div id="up-runtimes-list" class="up-runtimes-list"></div>
       </section>

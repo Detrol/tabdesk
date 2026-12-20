@@ -1,4 +1,4 @@
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
@@ -191,6 +191,20 @@ function pypiLatestCheck(pkgName) {
     if (!latest) return { ok: false, error: 'Missing version in PyPI response' };
     return { ok: true, latest };
   };
+}
+
+function staticUpgrade(bin, args) {
+  const list = Array.isArray(args) ? [...args] : [];
+  const command = formatCommand([bin, ...list]);
+  return () => ({
+    ok: true,
+    bin,
+    args: [...list],
+    command,
+    upgradeCommand: command,
+    installer: null,
+    reason: null,
+  });
 }
 
 function readText(file) {
@@ -519,6 +533,138 @@ function createDefaultExecCli(envOrProvider, defaultMaxBuffer = 4 * 1024 * 1024)
   };
 }
 
+const DEFAULT_UPGRADE_TIMEOUT_MS = 180_000;
+const UPGRADE_OUTPUT_TAIL_BYTES = 4096;
+
+function sliceBufferTailUtf8(buf, maxBytes) {
+  if (!buf || buf.length === 0) return '';
+  if (buf.length <= maxBytes) return buf.toString('utf8');
+  let start = buf.length - maxBytes;
+  // Skip UTF-8 continuation bytes (10xxxxxx) so we never split a multi-byte char.
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) {
+    start += 1;
+  }
+  return buf.subarray(start).toString('utf8');
+}
+
+function truncateOutputTail(text, maxBytes = UPGRADE_OUTPUT_TAIL_BYTES) {
+  if (text == null || text === '') return '';
+  const buf = Buffer.isBuffer(text) ? text : Buffer.from(String(text), 'utf8');
+  return sliceBufferTailUtf8(buf, maxBytes);
+}
+
+function appendTailChunk(existing, chunk, maxBytes) {
+  const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+  if (part.length >= maxBytes) return part.subarray(part.length - maxBytes);
+  const combined = existing.length ? Buffer.concat([existing, part]) : part;
+  if (combined.length <= maxBytes) return combined;
+  return combined.subarray(combined.length - maxBytes);
+}
+
+function createDefaultExecUpgrade(
+  envOrProvider,
+  defaultTimeoutMs = DEFAULT_UPGRADE_TIMEOUT_MS,
+  tailBytes = UPGRADE_OUTPUT_TAIL_BYTES,
+) {
+  const getEnv =
+    typeof envOrProvider === 'function' ? envOrProvider : () => envOrProvider || process.env;
+  return function defaultExecUpgrade(bin, args = [], opts = {}) {
+    return new Promise((resolve) => {
+      let settled = false;
+      let timedOut = false;
+      let tail = Buffer.alloc(0);
+      let timer = null;
+      let killTimer = null;
+      const timeoutMs = opts.timeout || defaultTimeoutMs;
+      const maxBytes = opts.tailBytes || tailBytes;
+
+      const finish = (payload) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        if (killTimer) clearTimeout(killTimer);
+        resolve(payload);
+      };
+
+      const env = {
+        ...getEnv(),
+        ...(opts.env || {}),
+        CI: '1',
+        NONINTERACTIVE: '1',
+        TERM: 'dumb',
+        NO_COLOR: '1',
+        GIT_TERMINAL_PROMPT: '0',
+      };
+
+      let child;
+      try {
+        child = spawn(bin, args, {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env,
+          cwd: opts.cwd,
+        });
+      } catch (error) {
+        finish({
+          ok: false,
+          code: null,
+          signal: null,
+          timedOut: false,
+          output: truncateOutputTail(error && error.message ? error.message : String(error), maxBytes),
+          error,
+        });
+        return;
+      }
+
+      const onData = (chunk) => {
+        tail = appendTailChunk(tail, chunk, maxBytes);
+      };
+      if (child.stdout) child.stdout.on('data', onData);
+      if (child.stderr) child.stderr.on('data', onData);
+
+      timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill('SIGTERM');
+        } catch (_) {
+          /* already exited */
+        }
+        killTimer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch (_) {
+            /* already exited */
+          }
+        }, 1500);
+        if (typeof killTimer.unref === 'function') killTimer.unref();
+      }, timeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+
+      child.on('error', (error) => {
+        const output = sliceBufferTailUtf8(tail, maxBytes) || String((error && error.message) || error);
+        finish({ ok: false, code: null, signal: null, timedOut, output, error });
+      });
+
+      child.on('close', (code, signal) => {
+        const output = sliceBufferTailUtf8(tail, maxBytes);
+        const ok = !timedOut && code === 0;
+        const error = timedOut
+          ? new Error(`Upgrade timed out after ${timeoutMs}ms`)
+          : code === 0
+            ? null
+            : new Error(`Upgrade exited with code ${code}`);
+        finish({
+          ok,
+          code: code == null ? null : code,
+          signal: signal || null,
+          timedOut,
+          output,
+          error,
+        });
+      });
+    });
+  };
+}
+
 function slugify(absPath) {
   return String(absPath).replace(/[^A-Za-z0-9]/g, '-');
 }
@@ -545,6 +691,7 @@ module.exports = {
   npmLatestCheck,
   githubReleaseLatestCheck,
   pypiLatestCheck,
+  staticUpgrade,
   readText,
   readJson,
   readHead,
@@ -562,6 +709,10 @@ module.exports = {
   createChoiceCache,
   createQuotaCache,
   createDefaultExecCli,
+  DEFAULT_UPGRADE_TIMEOUT_MS,
+  UPGRADE_OUTPUT_TAIL_BYTES,
+  truncateOutputTail,
+  createDefaultExecUpgrade,
   shellQuote,
   formatCommand,
   slugify,

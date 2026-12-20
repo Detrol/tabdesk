@@ -1025,3 +1025,41 @@ test('root picker binding blocks overlap and shows localized failure feedback', 
   assert.equal(error.textContent, 'projects.root.error.leaveTimeout');
   assert.equal(error.hidden, false);
 });
+
+test('collectActiveRuntimeSessionCounts dedupes tabs, attached sessions, and live tmux sessions while ignoring plain shells', () => {
+  const { collectActiveRuntimeSessionCounts } = require('../main-lifecycle');
+  const map = {
+    'td-claude-a': 'claude',
+    'td-claude-b': 'claude',
+    'td-codex-detached': 'codex',
+    'td-shell-1': null,
+    'td-grok-live': 'grok',
+  };
+  const counts = collectActiveRuntimeSessionCounts({
+    tabs: [
+      { session: 'td-claude-a' },
+      { session: 'td-codex-detached' },
+      { session: 'td-shell-1' },
+      { session: '' },
+      null,
+    ],
+    attachedSessions: ['td-claude-a', 'td-claude-b', 'td-shell-1'],
+    liveSessions: {
+      'td-claude-a': { at: 1 },
+      'td-grok-live': { at: 2 },
+      'td-shell-1': { at: 3 },
+    },
+    runtimeForSession: (name) => (Object.hasOwn(map, name) ? map[name] : null),
+  });
+  assert.deepEqual(counts, {
+    claude: 2,
+    codex: 1,
+    grok: 1,
+  });
+
+  // Handles missing/null sources safely.
+  assert.deepEqual(
+    collectActiveRuntimeSessionCounts({ runtimeForSession: () => null }),
+    {},
+  );
+});
