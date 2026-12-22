@@ -1939,6 +1939,7 @@ body {
   /* The whole point: this text is selectable, unlike the terminal's. */
   user-select: text;
   cursor: text;
+  outline: none;
 }
 
 /* ---- Instruction file editor ----

@@ -525,6 +525,17 @@ function setup(stage, fixture = {}) {
             column: args.column || null,
           };
         }
+        if ((args.target || '').endsWith('.txt')) {
+          return {
+            ok: true,
+            mode: 'text-viewer',
+            kind: 'file',
+            resolvedPath: args.target,
+            content: Array.from({ length: 400 }, (_, i) => (i === 299 ? '' : 'row ' + (i + 1))).join('\\n'),
+            line: args.line || null,
+            endLine: args.endLine || null,
+          };
+        }
         return { ok: false, reason: 'blocked-executable', resolvedPath: args.target || '' };
       },
       gitBranch: async () => null,
@@ -2218,6 +2229,104 @@ app.whenReady().then(async () => {
         fileLinks.fileViewTargets[1].column === 3 &&
         fileLinks.fileViewTargets[2].line === 9,
       JSON.stringify(fileLinks),
+    );
+
+    const textViewerWin = await createRenderer('text-file-viewer');
+    await waitFor(textViewerWin, "projects.has('/fixture')", 'fixture project loaded');
+    const textViewer = await textViewerWin.webContents.executeJavaScript(`(async () => {
+      const state = window.__sessionTest;
+      const id = buildTab({ name: 'Shell', cwd: '/fixture', projectCwd: '/fixture', runtimeId: null });
+      const tab = tabs.get(id);
+      materialize(tab);
+      const overlay = document.getElementById('history');
+      const body = document.getElementById('history-body');
+      // The fixture loads no stylesheet; without a height there is nothing to scroll.
+      body.style.cssText = 'height: 200px; overflow: auto; margin: 0;';
+      const settle = () => new Promise((r) => setTimeout(r, 20));
+      const visible = () => !overlay.classList.contains('hidden');
+      const open = async (uri) => {
+        tab.term.options.linkHandler.activate({}, uri);
+        await settle();
+      };
+      const press = (key) => document.activeElement.dispatchEvent(
+        new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }),
+      );
+      const inView = () => {
+        const line = window.getSelection().getRangeAt(0).getBoundingClientRect();
+        const box = body.getBoundingClientRect();
+        return line.top >= box.top && line.bottom <= box.bottom;
+      };
+
+      // Stands in for the terminal's own input, focused when a link is clicked.
+      const terminalInput = document.createElement('textarea');
+      document.body.appendChild(terminalInput);
+      const terminalKeys = [];
+      terminalInput.addEventListener('keydown', (e) => terminalKeys.push(e.key));
+      terminalInput.focus();
+
+      await open('file:///tmp/notes.txt');
+      const opened = {
+        visible: visible(),
+        title: document.getElementById('history-title').textContent,
+        firstRow: body.textContent.split('\\n')[0],
+        atTop: body.scrollTop === 0,
+        focused: document.activeElement === body,
+      };
+      document.getElementById('history-copy').click();
+      const copied = state.clipboardWrites.at(-1) === body.textContent;
+      press('Escape');
+      const closed = {
+        hidden: !visible(),
+        emptied: body.textContent === '',
+        terminalKeys: terminalKeys.slice(),
+        focusReturned: document.activeElement === terminalInput,
+      };
+
+      const reveal = async (hash) => {
+        await open('file:///tmp/notes.txt' + hash);
+        const result = { selected: window.getSelection().toString(), inView: inView(), scrolled: body.scrollTop > 0 };
+        press('Escape');
+        return result;
+      };
+      return {
+        opened,
+        copied,
+        closed,
+        line: await reveal('#L200'),
+        range: await reveal('#L200-L202'),
+        blank: await reveal('#L300'),
+        pastEnd: await reveal('#L9999'),
+        filesOpened: state.fileViewTargets.length,
+      };
+    })()`);
+    ok(
+      'a terminal link to a text file outside the project opens it in the overlay, from the top',
+      textViewer.opened.visible &&
+        textViewer.opened.title === '/tmp/notes.txt' &&
+        textViewer.opened.firstRow === 'row 1' &&
+        textViewer.opened.atTop &&
+        textViewer.copied &&
+        textViewer.filesOpened === 0,
+      JSON.stringify(textViewer),
+    );
+    ok(
+      'the overlay takes the keyboard from the terminal and gives it back when Esc closes it',
+      textViewer.opened.focused &&
+        textViewer.closed.hidden &&
+        textViewer.closed.emptied &&
+        textViewer.closed.terminalKeys.length === 0 &&
+        textViewer.closed.focusReturned,
+      JSON.stringify(textViewer),
+    );
+    ok(
+      'linked lines are selected and scrolled into view, blank and out-of-range ones included',
+      textViewer.line.selected === 'row 200' &&
+        textViewer.range.selected === 'row 200\nrow 201\nrow 202' &&
+        textViewer.pastEnd.selected === 'row 400' &&
+        [textViewer.line, textViewer.range, textViewer.blank, textViewer.pastEnd].every(
+          (r) => r.inView && r.scrolled,
+        ),
+      JSON.stringify(textViewer),
     );
 
     const instructionsWin = await createRenderer('instructions-close-guard', {

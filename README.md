@@ -197,7 +197,8 @@ user data directory.
 - Open **Files** to browse the project or switch to one of its worktrees. The
   editor flags files that change on disk while you're editing them.
 - Click a file reference such as `src/app.js:42` in a terminal to jump to that
-  line in Files. Hover over the link to copy its path. Drag a file into a terminal
+  line in Files. Text files outside the project open in a read-only window inside
+  TabDesk. Hover over the link to copy its path. Drag a file into a terminal
   to insert its quoted path at the prompt.
 - **Run** can start the project's own app or open its website in your browser.
   **Preview** displays static HTML and can start Node.js, Python, Laravel, Rust

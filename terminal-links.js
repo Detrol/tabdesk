@@ -1,6 +1,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { readDocument } = require('./project-files/document');
 
 const MAX_CANDIDATES = 64;
 const MAX_LABELS = 32;
@@ -36,6 +37,23 @@ const BLOCKED_EXTERNAL_EXTENSIONS = new Set([
   '.deb',
   '.rpm',
   '.flatpakref',
+]);
+
+// Text on disk, but documents the desktop renders: their source is not what the
+// link was for, so they keep going to the default application.
+const RENDERED_TEXT_EXTENSIONS = new Set([
+  '.html',
+  '.htm',
+  '.xhtml',
+  '.mhtml',
+  '.svg',
+  '.pdf',
+  '.ps',
+  '.eps',
+  '.rtf',
+  '.fodt',
+  '.fods',
+  '.fodp',
 ]);
 
 function positiveInt(value) {
@@ -200,6 +218,16 @@ function classifyExternalTarget(resolvedPath, io = fs, platform = process.platfo
     return { allowed: false, reason: 'blocked-executable' };
   }
   return { allowed: true, kind: 'file', real };
+}
+
+// Plain text belongs in TabDesk's own viewer. The desktop's text/plain handler
+// is whatever the system happens to have, often a terminal editor. Null means the
+// file is not viewable text (binary, not UTF-8, or too large).
+async function readViewableText(classification, io = fs) {
+  if (classification.kind !== 'file') return null;
+  if (RENDERED_TEXT_EXTENSIONS.has(path.extname(classification.real).toLowerCase())) return null;
+  const document = await readDocument({ real: classification.real }, { fs: io });
+  return document.ok ? document.content : null;
 }
 
 function normalizeLabel(label) {
@@ -475,6 +503,19 @@ function createTerminalLinks(options = {}) {
     const classification = classifyExternalTarget(resolved.resolvedPath, io, platform);
     if (!classification.allowed) {
       return { ok: false, reason: classification.reason, resolvedPath: resolved.resolvedPath };
+    }
+
+    const content = await readViewableText(classification, io);
+    if (content !== null) {
+      return {
+        ok: true,
+        mode: 'text-viewer',
+        kind: 'file',
+        resolvedPath: resolved.resolvedPath,
+        content,
+        line,
+        endLine,
+      };
     }
 
     if (!shell || typeof shell.openPath !== 'function') {

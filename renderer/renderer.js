@@ -1209,6 +1209,8 @@ function handleTerminalFileResult(res) {
           column: res.column || null,
         },
       });
+    } else if (res.mode === 'text-viewer') {
+      openTextFile(res);
     }
     return;
   }
@@ -2463,10 +2465,59 @@ document.getElementById('shot-btn').addEventListener('click', async () => {
 const historyEl = document.getElementById('history');
 const historyBody = document.getElementById('history-body');
 const historyTitle = document.getElementById('history-title');
+let historyIsFile = false; // a text file from a terminal link, not session output
+let historyReturnFocus = null; // what had the keyboard before the overlay took it
 
 function closeHistory() {
+  if (historyEl.classList.contains('hidden')) return;
   historyEl.classList.add('hidden');
   historyBody.textContent = '';
+  const returnTo = historyReturnFocus;
+  historyReturnFocus = null;
+  if (returnTo && returnTo.isConnected) returnTo.focus();
+}
+
+// The overlay takes the keyboard while it is open. A link is clicked with the
+// terminal focused, and left there the Esc that closes this window would also
+// reach the agent behind it as an interrupt.
+function showHistory({ title, text, isFile = false }) {
+  if (historyEl.classList.contains('hidden')) historyReturnFocus = document.activeElement;
+  historyIsFile = isFile;
+  historyTitle.textContent = title;
+  historyTitle.title = title;
+  historyBody.textContent = text;
+  historyEl.classList.remove('hidden');
+  historyBody.focus({ preventScroll: true });
+}
+
+// Selects the linked lines and brings them into view. A line past the end of
+// the file lands on its last one.
+function revealHistoryLines(line, endLine) {
+  const node = historyBody.firstChild;
+  if (!node) return;
+  const lines = node.data.split('\n');
+  const first = Math.min(line, lines.length) - 1;
+  const last = Math.max(first, Math.min(endLine || line, lines.length) - 1);
+  const start = lines.slice(0, first).reduce((sum, row) => sum + row.length + 1, 0);
+  const length = lines.slice(first, last + 1).join('\n').length;
+  const range = document.createRange();
+  range.setStart(node, start);
+  // An empty line has no box of its own to scroll to; its line break does.
+  range.setEnd(node, Math.min(start + (length || 1), node.length));
+  const sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
+  const top = range.getBoundingClientRect().top - historyBody.getBoundingClientRect().top;
+  historyBody.scrollTop += top - historyBody.clientHeight / 3;
+}
+
+// A text file outside the project, linked from a terminal. Read-only: files that
+// belong to a project open in Files, where they can be edited.
+function openTextFile({ resolvedPath, content, line, endLine }) {
+  if (window.TabDeskExtensions && !window.TabDeskExtensions.close()) return;
+  showHistory({ title: resolvedPath, text: content, isFile: true });
+  historyBody.scrollTop = 0;
+  if (line) revealHistoryLines(line, endLine);
 }
 
 async function openHistory() {
@@ -2492,10 +2543,10 @@ async function openHistory() {
     );
     return;
   }
-  historyTitle.textContent =
-    fullName(tab) + (res.source === 'transcript' ? ' · ' + t('history.fromTranscript') : '');
-  historyBody.textContent = res.text || '';
-  historyEl.classList.remove('hidden');
+  showHistory({
+    title: fullName(tab) + (res.source === 'transcript' ? ' · ' + t('history.fromTranscript') : ''),
+    text: res.text || '',
+  });
   // Land at the end, where the newest output is, like the terminal itself.
   historyBody.scrollTop = historyBody.scrollHeight;
 }
@@ -2526,7 +2577,11 @@ historyEl.addEventListener('mousedown', (e) => {
 document.getElementById('history-copy').addEventListener('click', () => {
   const text = historyBody.textContent;
   if (text) window.api.copySelection(text);
-  toast(window.t('toast.historyCopied'));
+  toast(
+    historyIsFile
+      ? window.t('toast.copied', { n: text.split('\n').length })
+      : window.t('toast.historyCopied'),
+  );
 });
 document.addEventListener('keydown', (e) => {
   if (historyEl.classList.contains('hidden')) return;

@@ -261,15 +261,45 @@ test('createTerminalLinks resolves paths and routes project, worktree, binary, e
     assert.equal(binRes.mode, 'external');
     assert.equal(openedExternal.at(-1), fs.realpathSync(projectBin));
 
-    // Outside-project text file opens externally
+    // Outside-project text file opens in TabDesk's viewer, never on the desktop
+    const beforeText = openedExternal.length;
     const outRes = await terminalLinks.openTarget({
       target: outsideText,
       cwd: projectDir,
       projectPath: projectDir,
+      line: 1,
     });
-    assert.equal(outRes.ok, true);
-    assert.equal(outRes.mode, 'external');
-    assert.equal(openedExternal.at(-1), fs.realpathSync(outsideText));
+    assert.deepEqual(outRes, {
+      ok: true,
+      mode: 'text-viewer',
+      kind: 'file',
+      resolvedPath: outsideText,
+      content: '# Notes\n',
+      line: 1,
+      endLine: null,
+    });
+
+    // So does one linked from a session that belongs to no project
+    const looseRes = await terminalLinks.openTarget({ target: '~/todo.txt', cwd: homeDir });
+    assert.equal(looseRes.mode, 'text-viewer');
+    assert.equal(looseRes.content, 'buy milk\n');
+    assert.equal(openedExternal.length, beforeText);
+
+    // Rendered documents and files that are not UTF-8 text stay with the desktop
+    for (const [name, bytes] of [
+      ['report.html', '<h1>Report</h1>\n'],
+      ['shot.png', Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01])],
+    ]) {
+      const file = path.join(outsideDir, name);
+      fs.writeFileSync(file, bytes);
+      const res = await terminalLinks.openTarget({
+        target: file,
+        cwd: projectDir,
+        projectPath: projectDir,
+      });
+      assert.equal(res.mode, 'external', name);
+      assert.equal(openedExternal.at(-1), fs.realpathSync(file));
+    }
 
     // Outside-project .desktop and +x executable are blocked
     const beforeBlocked = openedExternal.length;
@@ -723,7 +753,7 @@ test('createTerminalLinks wired to AgentRuntimes resolves transcript Terminal Fi
       assert.equal(opened.relativePath, 'docs/guide.md');
     }
 
-    // Outside file allowed via Safe External Open; .desktop launcher blocked
+    // Outside text file opens in the Text File Viewer; .desktop launcher blocked
     const claudeExtra = await terminalLinks.resolvePaths({
       cwd: worktreeDir,
       projectPath: projectDir,
@@ -740,8 +770,9 @@ test('createTerminalLinks wired to AgentRuntimes resolves transcript Terminal Fi
       projectPath: projectDir,
     });
     assert.equal(extOk.ok, true);
-    assert.equal(extOk.mode, 'external');
-    assert.equal(openedExternal.at(-1), fs.realpathSync(outsideNotes));
+    assert.equal(extOk.mode, 'text-viewer');
+    assert.equal(extOk.content, '# Outside\n');
+    assert.deepEqual(openedExternal, []);
 
     const extBlocked = await terminalLinks.openTarget({
       target: claudeExtra.labelResults[1].resolvedPath,

@@ -40,6 +40,10 @@ _Avoid_: File browser, code viewer
 A clickable reference to a local file or directory inside a **Session** terminal, either emitted as a hyperlink or recognized from terminal text and verified on disk.
 _Avoid_: File URL, path match
 
+**Text File Viewer**:
+TabDesk's read-only overlay for a plain-text **Terminal File Link** that **Project Files** cannot open, typically one outside the **Project**.
+_Avoid_: Output window, external editor
+
 **Safe External Open**:
-Opening a non-project, non-text, or directory **Terminal File Link** in the desktop's default application while refusing executable or launcher files.
+Opening a **Terminal File Link** that is a directory outside the **Project**, a binary file, or a rendered document (such as HTML or PDF) in the desktop's default application while refusing executable or launcher files.
 _Avoid_: Raw shell open, direct exec

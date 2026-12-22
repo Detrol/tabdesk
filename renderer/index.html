@@ -259,7 +259,8 @@
 
       <!-- The focused session's output, history included, as ordinary selectable
        text: drag across as much of it as you like, scrolling as you go, which
-       is the one thing a terminal driven by tmux cannot offer. -->
+       is the one thing a terminal driven by tmux cannot offer. Text files outside
+       the project, opened from a terminal link, are shown here too. -->
       <div id="history" class="hidden">
         <div id="history-box">
           <div id="history-head">
@@ -270,7 +271,7 @@
               <button id="history-close" data-i18n-title="history.close">✕</button>
             </div>
           </div>
-          <pre id="history-body"></pre>
+          <pre id="history-body" tabindex="-1"></pre>
         </div>
       </div>
 
