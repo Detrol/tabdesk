@@ -3,7 +3,7 @@
 // runner. This is a separate Electron instance; it never touches the guarded
 // TabDesk window or its profile/tmux socket.
 
-const { app, BrowserWindow, ipcMain } = require('electron');
+const { app, BrowserWindow, clipboard, ipcMain } = require('electron');
 const childProcess = require('child_process');
 const fs = require('fs');
 const path = require('path');
@@ -101,6 +101,20 @@ childProcess.execFile = function recordedExecFile(file, args, ...rest) {
   }
   return Reflect.apply(realExecFile, childProcess, [file, args, ...rest]);
 };
+
+// Record clipboard traffic instead of performing it: this suite runs on the
+// developer's own display and must not replace what they have copied.
+const clipboardWrites = [];
+let clipboardFailure = null;
+const recordClipboardWrite =
+  (buffer) =>
+  async (...args) => {
+    if (clipboardFailure) throw clipboardFailure;
+    clipboardWrites.push([buffer, ...args]);
+  };
+clipboard.writeText = recordClipboardWrite('clipboard');
+clipboard.selection.writeText = recordClipboardWrite('selection');
+clipboard.readText = async () => 'pasted text';
 
 // An async ipcMain listener's rejected promise is otherwise invisible to the
 // emitter. Retain it as test evidence so pre-fix start failures become an
@@ -1673,6 +1687,39 @@ async function run() {
     'session:asking delegates screen classification to AgentRuntimes.classifyScreen',
     askingYes === true && askingNo === false,
     JSON.stringify({ askingYes, askingNo }),
+  );
+
+  // The selection buffer is its own object: a second argument to writeText is
+  // ignored by Electron, which would silently break middle-click paste.
+  await sender.executeJavaScript('window.api.copySelection("copied text")');
+  await waitFor(() => clipboardWrites.length >= 2, 'terminal selection copy');
+  const pasted = await sender.executeJavaScript('window.api.readClipboard()');
+  check(
+    'a terminal selection reaches both the clipboard and the primary selection',
+    JSON.stringify(clipboardWrites) ===
+      JSON.stringify([
+        ['clipboard', 'copied text'],
+        ['selection', 'copied text'],
+      ]) && pasted === 'pasted text',
+    JSON.stringify({ clipboardWrites, pasted }),
+  );
+
+  const writeClipboard = async (text) =>
+    ipcMain._invokeHandlers.get('clipboard:write')(eventFor(sender), text);
+  const rejectionsBeforeClipboard = unhandledRejections.length;
+  const settingsCopy = await writeClipboard('invite');
+  clipboardFailure = new Error('clipboard unavailable');
+  const failedCopy = await writeClipboard('invite').catch(() => 'rejected');
+  await sender.executeJavaScript('window.api.copySelection("lost")');
+  await sender.executeJavaScript('window.api.readClipboard()');
+  await settle();
+  clipboardFailure = null;
+  check(
+    'a failed clipboard write is reported to settings and never left unhandled',
+    settingsCopy === true &&
+      failedCopy === false &&
+      unhandledRejections.length === rejectionsBeforeClipboard,
+    JSON.stringify({ settingsCopy, failedCopy, rejections: unhandledRejections.map(String) }),
   );
 
   check(

@@ -10,9 +10,9 @@
     "format:check": "prettier --check .",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-    "build:editor": "esbuild renderer/files-entry.js --bundle --format=iife --global-name=TabDeskFiles --platform=browser --target=chrome126 --minify --legal-comments=none --outfile=renderer/files.bundle.js",
+    "build:editor": "esbuild renderer/files-entry.js --bundle --format=iife --global-name=TabDeskFiles --platform=browser --target=chrome156 --minify --legal-comments=none --outfile=renderer/files.bundle.js",
     "test:ui:files": "npm run build:editor && node test/ui-project-files.mjs",
-    "postinstall": "electron-rebuild -f -w node-pty && npm run build:editor",
+    "postinstall": "install-electron && electron-rebuild -f -o node-pty && npm run build:editor",
     "test": "npm run build:editor && node --test test/agent-runtimes.test.js test/agent-runtimes-sessions.test.js test/agent-runtimes-quota-stats.test.js test/agent-runtimes-portable-sync.test.js test/agent-runtimes-extensions.test.js test/agent-runtimes-updates.test.js test/activity-classify.test.js test/renderer-runtime-neutrality.test.js test/updates-renderer.test.js test/extensions-service.test.js test/extensions-skills.test.js test/extensions-plugins.test.js test/extensions-renderer.test.js test/main-lifecycle.test.js test/tray.test.js test/tabdesk-guard.test.js test/project-files.test.js test/session-ownership.test.js test/file-state.test.js test/navigation.test.js test/tmux-test-environment.test.js test/disk-usage.test.js test/recent-projects.test.js test/logger.test.js test/logging.test.js test/terminal-links.test.js && electron test/editor-controller.js && electron test/renderer-session-controller.js && electron test/renderer-tab-wrap.js && electron test/root-reload-lifecycle.js && electron test/projects-root-transition.js && electron test/settings-atomic.js && node test/main-pending-starts-runner.js && electron test/main.js",
     "dist": "npm run build:editor && electron-builder --linux deb tar.gz",
     "prepare": "husky",
@@ -25,11 +25,11 @@
   "license": "MIT",
   "devDependencies": {
     "@electron/asar": "^3.4.1",
-    "@electron/rebuild": "^3.6.0",
+    "@electron/rebuild": "^4.2.1",
     "@eslint/js": "^10.0.1",
     "@types/node": "^26.3.0",
-    "electron": "^31.0.0",
-    "electron-builder": "^26.15.3",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
     "esbuild": "^0.28.2",
     "eslint": "^10.9.1",
     "globals": "^17.11.0",
@@ -102,6 +102,7 @@
       "build/tray@2x.png",
       "node_modules/**"
     ],
+    "npmRebuild": false,
     "asarUnpack": [
       "node_modules/node-pty/**"
     ],

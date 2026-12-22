@@ -158,7 +158,11 @@ function registerExtensions(win) {
   ipcMain.handle('extensions:choose-source', async (event) => {
     if (event.sender !== win.webContents)
       return { ok: false, error: 'Unavailable outside the main window' };
-    const result = await dialog.showOpenDialog(win, { properties: ['openDirectory'] });
+    const result = await dialog.showOpenDialog(win, {
+      properties: ['openDirectory'],
+      // Without one, Electron opens Downloads rather than the last-used folder.
+      defaultPath: rootDir() || os.homedir(),
+    });
     if (result.canceled || !result.filePaths.length) return { ok: false, code: 'cancelled' };
     try {
       return extensions.rememberSource(result.filePaths[0]);
@@ -1757,7 +1761,7 @@ function registerPortableAndSyncIpc(win) {
     const res = await dialog.showOpenDialog(owner, {
       title: 'Private key',
       defaultPath: path.join(os.homedir(), '.ssh'),
-      properties: ['openFile', 'showHiddenFiles'],
+      properties: ['openFile'],
     });
     if (res.canceled || !res.filePaths.length) return null;
     return res.filePaths[0];
@@ -1838,11 +1842,16 @@ app.whenReady().then(async () => {
   // Copying a pairing string to the clipboard. Goes through main rather than
   // navigator.clipboard: these windows are file:// pages, where the async
   // clipboard API is not something to rely on.
-  ipcMain.handle('clipboard:write', (event, text) => {
+  ipcMain.handle('clipboard:write', async (event, text) => {
     const str = String(text || '');
     if (!str) return false;
-    clipboard.writeText(str);
-    return true;
+    try {
+      await clipboard.writeText(str);
+      return true;
+    } catch (err) {
+      console.error('clipboard write failed:', err);
+      return false;
+    }
   });
 
   // A terminal selection copies itself: to CLIPBOARD so Ctrl+Shift+V and any
@@ -1850,8 +1859,9 @@ app.whenReady().then(async () => {
   // paste is how a selection is expected to travel there.
   ipcMain.on('clipboard:copy-selection', (event, text) => {
     if (typeof text !== 'string' || !text) return;
-    clipboard.writeText(text);
-    if (process.platform === 'linux') clipboard.writeText(text, 'selection');
+    const writes = [clipboard.writeText(text)];
+    if (process.platform === 'linux') writes.push(clipboard.selection.writeText(text));
+    Promise.all(writes).catch((err) => console.error('selection copy failed:', err));
   });
 
   // Pasting into a terminal reads through main for the same file:// reason

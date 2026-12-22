@@ -72,7 +72,7 @@ and [skills and plugin manager](extensions/).
 ### Requirements
 
 For a source install on a Linux desktop with X11, you'll need Git, Python 3, Make
-and a C++ compiler. The commands below were tested with Node.js 24 and npm 11.
+and a C++ compiler. The commands below were tested with Node.js 24 and npm 12.
 The [development container](.devcontainer/Dockerfile) uses Node.js 22. On that
 release line, the locked development tools require 22.13 or later.
 
@@ -109,14 +109,17 @@ without an agent.
 
 ### Startup problems
 
-If `npm ci` fails with `EALLOWGIT`, check `npm --version`. The [lockfile](package-lock.json)
-pins `@electron/node-gyp` to a Git commit. [npm 12 blocks Git dependencies by default](https://docs.npmjs.com/cli/v12/using-npm/config/#allow-git).
-Use npm 11 for this checkout.
-
 If Electron exits with a `chrome-sandbox` error, check whether your system
 [restricts unprivileged user namespaces](https://documentation.ubuntu.com/release-notes/24.04/#unprivileged-user-namespace-restrictions).
 On Ubuntu, the [Debian package](#install-as-a-desktop-app) includes an AppArmor
 profile for the installed app and sets up Electron's sandbox during installation.
+In a source checkout, make the helper setuid root. Repeat this whenever an install
+or update brings a new Electron version, because the download replaces the file:
+
+```bash
+sudo chown root:root node_modules/electron/dist/chrome-sandbox
+sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
+```
 
 ## Projects and sessions
 
