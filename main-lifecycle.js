@@ -1,5 +1,6 @@
 'use strict';
 
+const { spawn } = require('child_process');
 const crypto = require('crypto');
 
 const ROOT_LEAVE_REQUEST = 'projects:root-leave-request';
@@ -405,14 +406,18 @@ function createWindowLeaveGuard({ leaveGate } = {}) {
 
   async function requestClose(action) {
     if (pending) return { ok: false, error: 'root-change-in-progress' };
-    pending = Promise.resolve(leaveGate.decide(sender));
-    let result;
-    try {
-      result = await pending;
-    } finally {
-      pending = null;
+    // A renderer that crashed or never loaded has nothing to ask about, and must
+    // not be able to block leaving.
+    if (leaveGate.isReady(sender)) {
+      pending = Promise.resolve(leaveGate.decide(sender));
+      let result;
+      try {
+        result = await pending;
+      } finally {
+        pending = null;
+      }
+      if (!result?.ok) return result || { ok: false, error: 'renderer-unavailable' };
     }
-    if (!result?.ok) return result || { ok: false, error: 'renderer-unavailable' };
     allowing = true;
     try {
       action();
@@ -460,6 +465,43 @@ function createWindowLeaveGuard({ leaveGate } = {}) {
       sender = null;
       allowing = false;
     },
+  };
+}
+
+// The exit status extras/tabdesk-guard.sh takes as "start me again".
+const RESTART_EXIT_CODE = 75;
+
+// Starts `command` once process `pid` is gone, so the new instance finds the
+// single-instance lock free. The wait is bounded: a parent that never reaps `pid`
+// leaves it visible forever, though its lock is long released.
+//
+// Not app.relaunch(): on Linux it starts the new process with no_new_privs set,
+// which bars Electron's setuid chrome-sandbox helper, and the app dies at launch.
+function startAfterExit(pid, command) {
+  const script =
+    'pid=$1; shift; n=0; while kill -0 "$pid" 2>/dev/null && [ $n -lt 100 ]; do sleep 0.1; n=$((n + 1)); done; exec "$@"';
+  spawn('/bin/sh', ['-c', script, 'sh', String(pid), ...command], {
+    detached: true,
+    stdio: 'ignore',
+  }).unref();
+}
+
+// Under the guard, TabDesk quits and lets the guard start it again: starting
+// itself would leave the new process outside the guard, without crash recovery.
+function createAppRestart({
+  app,
+  leaveGuard,
+  guarded,
+  exit = process.exit,
+  startAgain = () => startAfterExit(process.pid, [process.execPath, ...process.argv.slice(1)]),
+}) {
+  return async function restart() {
+    const result = await leaveGuard.requestClose(() => {
+      // `quit` comes after every will-quit cleanup, once nothing can cancel it.
+      app.once('quit', () => (guarded ? exit(RESTART_EXIT_CODE) : startAgain()));
+      app.quit();
+    });
+    return result.ok;
   };
 }
 
@@ -602,8 +644,10 @@ function findDisappearedSessions(prevSessions, nextSessions) {
 }
 
 module.exports = {
+  RESTART_EXIT_CODE,
   collectActiveRuntimeSessionCounts,
   commitRootTransition,
+  createAppRestart,
   createRendererLeaveGate,
   createWindowLeaveGuard,
   createRootTransitionFinalizer,
@@ -611,4 +655,5 @@ module.exports = {
   findDisappearedSessions,
   resolveInternalTerminalTask,
   rollbackRootTransition,
+  startAfterExit,
 };

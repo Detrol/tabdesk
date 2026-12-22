@@ -317,6 +317,7 @@
   "tray.untitled": "Namnlös",
   "tray.show": "Visa TabDesk",
   "tray.hide": "Dölj TabDesk",
+  "tray.restart": "Starta om TabDesk",
   "tray.quit": "Avsluta TabDesk",
   "settings.sync.stage": "Filer flyttas så fort det här är uppsatt — börja med servern, välj sedan vad som ska resa.",
   "settings.sync.host": "Server",

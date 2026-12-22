@@ -15,6 +15,7 @@ const path = require('path');
 let tray = null;
 let win = null;
 let strings = {};
+let onRestart = () => {};
 let snapshot = { tabs: [], activeId: null };
 
 function t(key, fallback) {
@@ -73,13 +74,27 @@ function buildMenu() {
 
   items.push({ type: 'separator' });
   items.push({
-    label: win && win.isVisible() && !win.isMinimized()
-      ? t('tray.hide', 'Hide TabDesk')
-      : t('tray.show', 'Show TabDesk'),
+    label:
+      win && win.isVisible() && !win.isMinimized()
+        ? t('tray.hide', 'Hide TabDesk')
+        : t('tray.show', 'Show TabDesk'),
     click: toggleWindow,
   });
   items.push({ type: 'separator' });
-  items.push({ label: t('tray.quit', 'Quit TabDesk'), click: () => { app.quit(); } });
+  items.push({
+    label: t('tray.restart', 'Restart TabDesk'),
+    click: () => {
+      // Unsaved edits are asked about in the window, which may be hidden here.
+      showWindow();
+      onRestart();
+    },
+  });
+  items.push({
+    label: t('tray.quit', 'Quit TabDesk'),
+    click: () => {
+      app.quit();
+    },
+  });
 
   return Menu.buildFromTemplate(items);
 }
@@ -92,9 +107,10 @@ function refresh() {
   tray.setToolTip(active ? `TabDesk — ${active.name}` : 'TabDesk');
 }
 
-function init(targetWindow, i18nStrings) {
+function init(targetWindow, i18nStrings, handlers = {}) {
   win = targetWindow;
   strings = i18nStrings || {};
+  if (handlers.onRestart) onRestart = handlers.onRestart;
 
   // A dedicated glyph, not the app tile. Squeezing the 1024px tile down to tray
   // size gave a dark navy square that disappeared into a dark panel; build/tray

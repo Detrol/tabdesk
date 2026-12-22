@@ -317,6 +317,7 @@
   "tray.untitled": "Untitled",
   "tray.show": "Show TabDesk",
   "tray.hide": "Hide TabDesk",
+  "tray.restart": "Restart TabDesk",
   "tray.quit": "Quit TabDesk",
   "settings.sync.stage": "Files move as soon as this is set up — start with the server, then pick what travels.",
   "settings.sync.host": "Server",

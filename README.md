@@ -283,6 +283,8 @@ entries both assume the checkout lives at `/srv/dev/tabdesk`. Adjust `Exec` and
 `Icon` for your checkout before copying them to `~/.local/share/applications/`
 and `~/.config/autostart/`, respectively. The [guard](extras/tabdesk-guard.sh)
 restarts TabDesk after a crash. Launching it again focuses the existing window.
+To load new code, choose **Restart TabDesk** in the tray icon's menu. Sessions
+keep running in tmux.
 
 In a Git checkout, the built-in updater follows `v*` release tags from `origin`.
 It requires a clean checkout, fast-forwards to the release tag and runs `npm install`

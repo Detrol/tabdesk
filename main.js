@@ -54,6 +54,7 @@ const {
 const {
   collectActiveRuntimeSessionCounts,
   commitRootTransition,
+  createAppRestart,
   createRendererLeaveGate,
   createRootTransitionFinalizer,
   createShutdownLifecycle,
@@ -180,6 +181,14 @@ const listTmuxSessions = createTmuxSessionLister({ execFile });
 const shutdownLifecycle = createShutdownLifecycle();
 const rendererLeaveGate = createRendererLeaveGate({ ipcMain });
 const windowLeaveGuard = createWindowLeaveGuard({ leaveGate: rendererLeaveGate });
+const restartApp = createAppRestart({
+  app,
+  leaveGuard: windowLeaveGuard,
+  guarded: process.env.TABDESK_GUARD === '1',
+});
+// Only this process answers to the guard. A TabDesk started from one of its
+// terminals would otherwise believe it does too, and quit instead of restarting.
+delete process.env.TABDESK_GUARD;
 
 // Where the rail's projects live — the user's stored choice, resolved (and
 // changeable) through projects-root.js. Null until first run has picked one.
@@ -1763,7 +1772,7 @@ app.whenReady().then(async () => {
 
   const win = createWindow();
   watchDesktopTheme(win);
-  tray.init(win, activeI18n.strings);
+  tray.init(win, activeI18n.strings, { onRestart: restartApp });
 
   // Sync boot payload: the renderer needs theme + strings before first paint,
   // otherwise the UI flashes untranslated in the wrong colours.
@@ -2621,14 +2630,7 @@ app.whenReady().then(async () => {
     return { ok: true };
   });
 
-  ipcMain.handle('update:restart', () =>
-    windowLeaveGuard
-      .requestClose(() => {
-        app.relaunch();
-        app.quit();
-      })
-      .then((result) => result.ok),
-  );
+  ipcMain.handle('update:restart', () => restartApp());
 
   // First check once the window has settled, then on a slow timer.
   const runScheduledUpdateChecks = () => {

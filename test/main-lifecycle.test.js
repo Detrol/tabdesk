@@ -1,8 +1,11 @@
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
+const { spawn } = require('node:child_process');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const { setTimeout: delay } = require('node:timers/promises');
 const vm = require('node:vm');
 
 let lifecycle = {};
@@ -563,6 +566,92 @@ test('normal window close asks once and closes only after approval', async () =>
   assert.equal(harness.reloads(), 0);
   guarded.guard.close();
   gate.close();
+});
+
+function restartHarness(harness, gate, { guarded, ready = true }) {
+  const effects = [];
+  const app = new EventEmitter();
+  app.quit = () => effects.push('quit');
+  const window = guardedWindow(harness, gate, { ready });
+  const restart = lifecycle.createAppRestart({
+    app,
+    leaveGuard: window.guard,
+    guarded,
+    exit: (code) => effects.push(`exit ${code}`),
+    startAgain: () => effects.push('start again'),
+  });
+  return { app, effects, restart, close: () => { window.guard.close(); gate.close(); } };
+}
+
+test('restart quits first and then starts the app itself when there is no guard', async () => {
+  const harness = leaveHarness();
+  const { app, effects, restart, close } = restartHarness(harness, createGate(harness), {
+    guarded: false,
+  });
+
+  assert.equal(await restart(), true);
+  assert.deepEqual(effects, ['quit']);
+  app.emit('quit');
+
+  assert.deepEqual(effects, ['quit', 'start again']);
+  close();
+});
+
+test('restart under the guard quits first and then exits with the restart status', async () => {
+  const harness = leaveHarness();
+  const { app, effects, restart, close } = restartHarness(harness, createGate(harness), {
+    guarded: true,
+  });
+
+  assert.equal(await restart(), true);
+  assert.deepEqual(effects, ['quit']);
+  app.emit('quit');
+
+  assert.deepEqual(effects, ['quit', `exit ${lifecycle.RESTART_EXIT_CODE}`]);
+  close();
+});
+
+test('keeping unsaved edits cancels the restart and a later quit stays a quit', async () => {
+  const harness = leaveHarness({ decision: 'cancel' });
+  const { app, effects, restart, close } = restartHarness(harness, createGate(harness), {
+    guarded: true,
+  });
+
+  assert.equal(await restart(), false);
+  app.emit('quit');
+
+  assert.deepEqual(effects, []);
+  close();
+});
+
+test('a crashed renderer cannot block a restart', async () => {
+  const harness = leaveHarness({ decision: 'pending' });
+  const { effects, restart, close } = restartHarness(harness, createGate(harness), {
+    guarded: false,
+  });
+  harness.sender.emit('render-process-gone');
+
+  assert.equal(await restart(), true);
+
+  assert.deepEqual(effects, ['quit']);
+  assert.equal(harness.sent.length, 0);
+  close();
+});
+
+test('the next instance starts only once the old process is gone, with its arguments intact', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tabdesk-start-after-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const out = path.join(dir, 'started');
+  const old = spawn('sleep', ['30'], { stdio: 'ignore' });
+  t.after(() => old.kill('SIGKILL'));
+
+  lifecycle.startAfterExit(old.pid, ['/bin/sh', '-c', 'printf %s "$1" > "$0"', out, 'two words']);
+  await delay(400);
+  assert.equal(fs.existsSync(out), false);
+
+  old.kill('SIGKILL');
+  for (let i = 0; i < 100 && !(fs.existsSync(out) && fs.statSync(out).size); i++) await delay(50);
+  assert.equal(fs.readFileSync(out, 'utf8'), 'two words');
 });
 
 test('canceling the normal window close keeps the renderer alive', async () => {
